@@ -120,5 +120,7 @@ R70 不动算法，只把无锁 MPMC 队列的 16 字节 CAS 对齐到三大工�
 `cmpxchg16b`）。`is_lock_free()` 现在是编译期常量，`check` 启动第一行会打印实际通道；
 定义 `MPMC_REQUIRE_LOCK_FREE` 后，退化会直接变成编译错误。机制与验证方式见
 `docs/COST-R70.md`，跨编译器验证用 `tools/verify_queue_backends.py`。
+已在 WSL 的 g++ 15.2 / 16.0-trunk 与 clang 21.1 上实测：带 `-mcx16` 时三条通道都内联出
+单条 `cmpxchg16b`（25 / 26 / 16 条），不带时退化在编译期或链接期显形。
 原始数据在 `results/msvc/`。
 

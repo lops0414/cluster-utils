@@ -5,21 +5,25 @@
 它**从 modules/utils.property.cppm 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
 所以验证的永远是真身，不会出现"测试文件跟实现漂移"。
 
-每个编译器跑两遍：
-    · 带 -mcx16      期望：is_lock_free() 为真、二进制里真有 cmpxchg16b、
-                          没有 libatomic 的 16 字节符号（有就说明退化成了带锁路径）
-    · 不带 -mcx16    期望：能编译就打印出 is_lock_free()=否（退化在编译期可见），
-                          或者链接期就因缺 libatomic 符号而失败 —— 两种都算"没悄悄退化"
+每个编译器四个用例：
+
+    用例            合格标准
+    +mcx16          is_lock_free() 为真、二进制里真有 cmpxchg16b、
+                    未定义符号里没有 __atomic_*_16 / pthread_mutex_lock
+    默认            退化必须显形：要么链接期因缺 libatomic 符号失败，
+                    要么跑起来报 lock_free=no 且确实引用了 libatomic
+                    （"报 yes 却仍引用 libatomic" 是唯一的失败，那才是假无锁）
+    强制 +mcx16     定义 MPMC_REQUIRE_LOCK_FREE，应当编译通过
+    强制 默认       定义 MPMC_REQUIRE_LOCK_FREE 且不给 -mcx16，应当被 static_assert 拦下
 
 用法：
-    python tools/verify_queue_backends.py            # 自动找 g++ / clang++
-    python tools/verify_queue_backends.py --keep     # 保留生成的 TU 便于人工看
+    python3 tools/verify_queue_backends.py           # 自动挑每个家族最新的编译器
+    python3 tools/verify_queue_backends.py --keep    # 保留生成的 TU 便于人工看
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shutil
 import subprocess
@@ -29,6 +33,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "modules" / "utils.property.cppm"
 OUT_DIR = ROOT / "build" / "queue-backends"
+
+# 每个家族按"最新到最旧"探测；Ubuntu 上装的是 g++-16 / clang++-21 这种带版本号的名字
+VERSION_ORDER = {
+    "g++": ["g++", "g++-17", "g++-16", "g++-15", "g++-14", "g++-13", "g++-12"],
+    "clang++": ["clang++", "clang++-21", "clang++-20", "clang++-19", "clang++-18"],
+}
 
 PROLOGUE = """\
 // 自动生成（tools/verify_queue_backends.py），请勿手改。
@@ -96,8 +106,7 @@ def extract_queue_source() -> str:
     text = MODULE.read_text(encoding="utf-8")
     start = text.index("namespace queue_detail {")
     end = text.index("//  控制块 / 令牌的裸内存池", start)
-    # 回退到该注释块的开头，保证截断在结构边界上
-    end = text.rindex("// =====", start, end)
+    end = text.rindex("// =====", start, end)   # 截断在结构边界上
     body = text[start:end]
     if "class mpmc_queue" not in body:
         raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue")
@@ -112,50 +121,67 @@ def write_tu() -> Path:
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-def has_tool(name: str) -> bool:
-    return shutil.which(name) is not None
+def which_optional(name: str) -> str | None:
+    return shutil.which(name)
 
 
 def disasm_flags(exe: Path) -> dict[str, object]:
     """二进制里到底有没有 cmpxchg16b、有没有引用 libatomic / 锁。"""
-    info: dict[str, object] = {"cmpxchg16b": None, "libatomic_symbols": None}
-    objdump = None
+    info: dict[str, object] = {"cmpxchg16b": None, "libatomic_symbols": []}
     for cand in ("objdump", "llvm-objdump", "gobjdump"):
-        if has_tool(cand):
-            objdump = cand
+        if which_optional(cand):
+            code, out = run([cand, "-d", "--no-show-raw-insn", str(exe)])
+            if code == 0:
+                info["cmpxchg16b"] = len(re.findall(r"\bcmpxchg16b\b", out))
             break
-    if objdump:
-        code, out = run([objdump, "-d", "--no-show-raw-insn", str(exe)])
-        if code == 0:
-            info["cmpxchg16b"] = len(re.findall(r"\bcmpxchg16b\b", out))
-    nm = None
     for cand in ("nm", "llvm-nm"):
-        if has_tool(cand):
-            nm = cand
+        if which_optional(cand):
+            code, out = run([cand, "-u", str(exe)])
+            if code == 0:
+                hits = re.findall(
+                    r"(__atomic_(?:load|store|exchange|compare_exchange)_16|pthread_mutex_lock)",
+                    out)
+                info["libatomic_symbols"] = sorted(set(hits))
             break
-    if nm:
-        code, out = run([nm, "-u", str(exe)])
-        if code == 0:
-            hits = re.findall(r"(__atomic_(?:load|store|exchange|compare_exchange)_16|"
-                              r"pthread_mutex_lock)", out)
-            info["libatomic_symbols"] = sorted(set(hits))
     return info
+
+
+def describe(flags: dict[str, object]) -> str:
+    cmpx = flags["cmpxchg16b"]
+    parts = [f"cmpxchg16b×{cmpx}" if cmpx is not None else "无 objdump"]
+    syms = flags["libatomic_symbols"]
+    if syms:
+        parts.append("libatomic=" + ",".join(syms))
+    return "  ".join(parts)
+
+
+def last_line(text: str) -> str:
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return lines[-1][:70] if lines else ""
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true", help="保留生成的 TU")
+    ap.add_argument("--compiler", action="append", default=None,
+                    help="指定编译器（可重复，如 g++-16 / clang++-21），默认每个家族选最新")
     args = ap.parse_args()
 
     tu = write_tu()
     print(f"[verify] 生成 TU：{tu.relative_to(ROOT)}"
           f"（{len(tu.read_text(encoding='utf-8').splitlines())} 行，直接来自模块）")
 
-    compilers = [c for c in ("g++", "clang++") if has_tool(c)]
+    compilers = list(args.compiler) if args.compiler else []
+    if not compilers:
+        for fam, order in VERSION_ORDER.items():
+            for cand in order:
+                if which_optional(cand):
+                    compilers.append(cand)
+                    break
     if not compilers:
         print("[verify] 本机没有 g++ / clang++，跳过。")
         print("         MSVC 通道由 check.exe 启动行打印："
@@ -164,41 +190,65 @@ def main() -> int:
 
     rows: list[tuple[str, str, str, str, str]] = []
     failures = 0
+
+    def note(cc: str, label: str, verdict: str, output: str, detail: str, ok: bool) -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        rows.append((cc, label, verdict, output, detail))
+
     for cc in compilers:
-        for label, extra in (("+mcx16", ["-mcx16"]), ("默认", [])):
-            exe = OUT_DIR / f"qb_{cc.replace('+','p')}_{'mcx16' if extra else 'plain'}"
-            cmd = [cc, "-std=c++20", "-O2", *extra, str(tu), "-o", str(exe), "-pthread"]
-            code, out = run(cmd)
-            if code != 0:
-                # 无 -mcx16 时链接失败于 libatomic 符号是预期内的"退化被暴露"
-                libatomic = "__atomic_" in out or "libatomic" in out
-                rows.append((cc, label, "链接失败" if libatomic else "编译失败",
-                             "退化被暴露" if libatomic else out.splitlines()[-1][:60], ""))
-                if not libatomic:
-                    failures += 1
-                continue
+        version_text = run([cc, "--version"])[1].splitlines() or [cc]
+        print(f"[verify] {cc}：{version_text[0][:78]}")
+        slug = cc.replace("+", "p")
+
+        # ---- 用例 1：带 -mcx16，必须真的是一条指令、且不碰 libatomic ----
+        exe = OUT_DIR / f"qb_{slug}_mcx16"
+        code, out = run([cc, "-std=c++20", "-O2", "-mcx16", str(tu), "-o", str(exe), "-pthread"])
+        if code != 0:
+            note(cc, "+mcx16", "编译失败", last_line(out), "", False)
+        else:
             rcode, rout = run([str(exe)])
-            first = rout.splitlines()[0] if rout else "(无输出)"
+            first = (rout.splitlines() or ["(无输出)"])[0]
             flags = disasm_flags(exe)
-            cmpx = flags["cmpxchg16b"]
-            syms = flags["libatomic_symbols"]
-            detail = f"cmpxchg16b×{cmpx}" if cmpx is not None else "无 objdump"
-            if syms:
-                detail += f"  libatomic={','.join(syms)}"
-            ok = rcode == 0 and "lock_free=yes" in first
-            if extra is None:
-                pass
-            if syms:
-                ok = False
-            if not ok:
-                failures += 1
-            rows.append((cc, label, "通过" if ok else "未达标", first, detail))
+            cmpx, syms = flags["cmpxchg16b"], flags["libatomic_symbols"]
+            ok = (rcode == 0 and "lock_free=yes" in first and not syms
+                  and (cmpx is None or cmpx > 0))
+            note(cc, "+mcx16", "通过" if ok else "未达标", first, describe(flags), ok)
+
+        # ---- 用例 2：默认（没 -mcx16），退化必须显形 ----
+        exe = OUT_DIR / f"qb_{slug}_plain"
+        code, out = run([cc, "-std=c++20", "-O2", str(tu), "-o", str(exe), "-pthread"])
+        if code != 0:
+            exposed = "__atomic_" in out or "libatomic" in out
+            note(cc, "默认", "链接期暴露" if exposed else "编译失败",
+                 "缺 libatomic 符号" if exposed else last_line(out), "", exposed)
+        else:
+            rcode, rout = run([str(exe)])          # 0 = lock-free，1 = 自己报"否"
+            first = (rout.splitlines() or ["(无输出)"])[0]
+            flags = disasm_flags(exe)
+            ok = (rcode in (0, 1) and "lock_free=no" in first
+                  and bool(flags["libatomic_symbols"]))
+            note(cc, "默认", "退化已显形" if ok else "未达标", first, describe(flags), ok)
+
+        # ---- 用例 3：强制开关 + -mcx16，应当编译通过 ----
+        code, out = run([cc, "-std=c++20", "-O2", "-mcx16", "-DMPMC_REQUIRE_LOCK_FREE", str(tu),
+                         "-o", str(OUT_DIR / f"qb_{slug}_req_mcx16"), "-pthread"])
+        note(cc, "强制+mcx16", "通过" if code == 0 else "未达标",
+             "编译通过" if code == 0 else last_line(out), "", code == 0)
+
+        # ---- 用例 4：强制开关 + 默认，应当被 static_assert 拦下 ----
+        code, out = run([cc, "-std=c++20", "-O2", "-DMPMC_REQUIRE_LOCK_FREE", str(tu),
+                         "-o", str(OUT_DIR / f"qb_{slug}_req_plain"), "-pthread"])
+        asserted = code != 0 and ("static assertion" in out or "static_assert" in out)
+        note(cc, "强制(默认)", "如期失败" if asserted else "未达标",
+             "static_assert 拦下" if asserted else last_line(out), "", asserted)
 
     width = max(len(r[0]) for r in rows) if rows else 4
     print()
-    print(f"{'编译器'.ljust(width)}  {'参数':<7} {'结果':<8} {'运行时输出':<44} 指令检查")
+    print(f"{'编译器'.ljust(width)}  {'用例':<10} {'结果':<8} {'运行时输出':<44} 指令检查")
     for cc, label, verdict, first, detail in rows:
-        print(f"{cc.ljust(width)}  {label:<7} {verdict:<8} {first:<44} {detail}")
+        print(f"{cc.ljust(width)}  {label:<10} {verdict:<8} {first:<44} {detail}")
 
     if not args.keep:
         shutil.rmtree(OUT_DIR, ignore_errors=True)
@@ -206,7 +256,7 @@ def main() -> int:
     if failures:
         print(f"[verify] {failures} 项未达标。")
         return 1
-    print("[verify] 三条通道均在编译期确定为 lock-free。")
+    print("[verify] 每条通道都在编译期确定为 lock-free，退化也都在编译/链接期显形。")
     return 0
 
 
