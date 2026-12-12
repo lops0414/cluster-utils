@@ -40,6 +40,9 @@ target_link_libraries(bench_core PRIVATE utils_modules)
 add_executable(bench_race bench/bench_race.cpp)
 target_link_libraries(bench_race PRIVATE utils_modules)
 
+add_executable(race_snapshot bench/race_snapshot.cpp)
+target_link_libraries(race_snapshot PRIVATE utils_modules)
+
 add_executable(bench_cost bench/bench_cost.cpp)
 target_link_libraries(bench_cost PRIVATE utils_modules)
 
