@@ -130,6 +130,7 @@ Result run_writers(int writers, int millis, bool sameProperty) {
 }  // namespace
 
 int main() {
+	bu::init_console();
 	std::printf("### 组 R1：1 写者 + N 读者（Property<wstring>，43 字符，200ms）\n");
 	std::printf("%-6s %14s %14s %10s %12s\n", "读者数", "写/秒", "读/秒(总)", "空读次数", "空读率");
 	for (int readers : { 1, 2, 4, 8 }) {

@@ -120,6 +120,12 @@ void read_section() {
 		keep(s);
 	}));
 
+	t.add("对照：裸拷贝一份 43 字符 wstring", timeit(N / 2, 7, [&](std::size_t n) {
+		std::size_t s = 0;
+		for (std::size_t i = 0; i < n; ++i) { const std::wstring copy = w[i & 7].Get(); s += copy.size(); }
+		keep(s);
+	}), "只有一次堆分配 + 172 字节拷贝");
+
 	t.add("PeekCopy wstring（跨线程，43 字符）", timeit(N / 2, 7, [&](std::size_t n) {
 		std::size_t s = 0;
 		for (std::size_t i = 0; i < n; ++i) { s += w[i & 7].PeekCopy().size(); }

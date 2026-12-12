@@ -42,6 +42,7 @@ constexpr std::size_t kCtorIters = 300000;
 }  // namespace
 
 int main() {
+	bu::init_console();
 	std::printf("=== 组 0：对象布局（这决定了 cache 压力）===\n");
 	std::printf("sizeof(Property<int>)            = %4zu B   alignof=%zu\n", sizeof(Property<int>), alignof(Property<int>));
 	std::printf("sizeof(Property<double>)         = %4zu B\n", sizeof(Property<double>));
@@ -55,8 +56,12 @@ int main() {
 	// ---------------------------------------------------------------- 构造
 	{
 		bu::table t("组 1：构造 + 析构（placement new / 显式析构，含全部重载）");
-		alignas(Property<int>) static unsigned char buf[sizeof(Property<int>) * 8];
-		alignas(Property<std::wstring>) static unsigned char wbuf[sizeof(Property<std::wstring>) * 8];
+		// 缓冲区的尺寸和对齐要按"最大的那个 Property"来算，而不是按 Property<int>：
+		// R64 把 Property<int> 从 80 B 压到 56 B、alignof 从 16 降到 8，原来的
+		// alignas(Property<int>) + sizeof(Property<int>)*8 缓冲区就既不够大也不够对齐，
+		// placement new 一个 Property<vector<int>> 会直接踩到界外。
+		alignas(64) static unsigned char buf[1024];
+		alignas(64) static unsigned char wbuf[1024];
 
 		t.add("默认构造 Property<int>()", timeit(kCtorIters, 7, [](std::size_t n) {
 			for (std::size_t i = 0; i < n; ++i) {

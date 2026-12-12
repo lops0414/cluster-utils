@@ -71,5 +71,19 @@ build/bin/bench_race   # 并发（会起线程，约 5 s）
 ## 当前的「代价」清单
 
 R63 用体积和一次分配换来了上面三件事，代价是 9 项回退，逐条数字见
-`docs/FIXES.html` 第 02 节与 `bench/bench_cost.cpp` 的输出。本机（MSVC）基线在
-`results/msvc/r63-baseline-bench_cost.txt`。这些是本仓库接下来要回收的东西。
+`docs/FIXES.html` 第 02 节与 `bench/bench_cost.cpp` 的输出。
+
+**R64 已经把这些代价收回来一大半**（本机 MSVC 前后对比）：
+
+| | R63 | R64 |
+| --- | --- | --- |
+| `sizeof(Property<int>)` | 80 B | **56 B** |
+| 同值写 wstring（UI 每帧主路径） | 41.5 ns | **4.2 ns** |
+| 1 订阅者派发 | 38.2 ns | **14.5 ns** |
+| churn=512 后派发 | 38.6 ns | **14.6 ns** |
+| `Property<int>(0, onDirty)` | 50.0 ns | **17.5 ns** |
+| 注册 8 个订阅者 | 3555 ns | **2464 ns** |
+
+机制、为什么安全、以及哪 4 项**故意没拿**（RCU 快照的分配、跨线程读的拷贝、
+注册的分配、队列的 128 KB），见 `docs/COST-R64.md`。原始数据在 `results/msvc/`。
+

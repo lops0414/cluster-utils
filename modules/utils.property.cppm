@@ -1,5 +1,5 @@
 // ============================================================================
-//  utils.property —— 全仓唯一的 Property 实现（R63）
+//  utils.property —— 全仓唯一的 Property 实现（R64）
 //
 //  两个模板、一个文件：
 //    · Property<T>      T 非引用 → **值 + 订阅派发**（原 fusion::ui::Property）
@@ -32,6 +32,23 @@
 //    6. 冷字段挪出对象本体           → sizeof(Property<int>) 208 → 64 B
 //    7. 帧尾队列改对象池 + 计数器分 cache line → Post 42 → 约 14 ns
 //    8. seqlock 换成 RCU 快照        → 见 2
+//
+//  R64 相对 R63：把 R63 为正确性付出去的代价一项项收回来（接口同样零变化）。
+//  R63 的原始数字见 docs/FIXES.html 第 02 节；本机（MSVC 19.52）的对照见
+//  results/msvc/{r63-baseline,r64}-*.txt，机制说明见 docs/COST-R64.md。
+//    1. registry 从 atomic<shared_ptr> 换成裸指针 + 侵入式引用计数
+//       → 派发不再过 shared_ptr 的锁；sizeof(Property<int>) 80 → 56 B
+//    2. 立即派发（无队列）不再构造 PropertyDispatchItem → 省一次 shared_ptr 拷贝
+//    3. Cold 池化（线程本地空闲链）→ 带 onDirty 的构造 50 → 17 ns
+//    4. 订阅表改"追加即发布" → 注册 8 个 3555 → 2464 ns，且不再是 O(n²) 的分配
+//    5. PeekCopy 直接构造成返回值 → 少一次默认构造 + 赋值
+//    6. 写路径去掉 lvalue 的中间临时 → 同值写 41 → 4.2 ns，异值写 120 → 104 ns
+//
+//  仍然没解决（原因见 docs/COST-R64.md）：
+//    · 大类型异值写每次写要一次分配（RCU 发布的固有代价，换来读侧零失败）
+//    · 跨线程 PeekCopy 的 ~44 ns 里有 ~27 ns 是"真的拷贝一份 43 字符 wstring"
+//    · 注册/断开仍然各要一次小分配（token + 表），只是不再 O(n²)
+//    · PropertyChangeQueue 仍是 128 KB（把消息体内联进 2048 个槽位换来的零分配）
 //
 //  本文件只依赖 std。模块层次：utils.property（叶） ← utils.console ← fusion:base ← fusion:core。
 //  禁止反向 import；派发原语（LifetimeState/ConnectionToken/PropertyDispatchItem/
@@ -830,6 +847,11 @@ export namespace common {
 			return true;
 		}
 
+		// 直接构造成返回值：调用点 `return slot_.Copy();` 一次拷贝就到位。
+		T Copy() const {
+			return value_.load(std::memory_order_relaxed);
+		}
+
 		std::atomic<T> value_{};
 	};
 
@@ -858,6 +880,22 @@ export namespace common {
 			}
 			out = *snapshot;
 			return true;
+		}
+
+		// 直接构造成返回值。
+		//
+		// 原来 PeekCopy 长这样：
+		//     T copy{};            // 先构造一个空的
+		//     slot_.Load(copy);    // 再赋值进去（一次分配 + 一次拷贝）
+		//     return copy;         // 再拷一次给返回值（又一次分配，NRVO 不保证）
+		// 43 字符的 wstring 白付一次分配 + 一次拷贝。现在直接
+		// `return *snapshot;` —— 拷进返回值对象，一次分配、一次拷贝。
+		T Copy() const {
+			const std::shared_ptr<const T> snapshot = snapshot_.load(std::memory_order_acquire);
+			if (snapshot == nullptr) {
+				return T{};
+			}
+			return *snapshot;
 		}
 
 		std::atomic<std::shared_ptr<const T>> snapshot_{};
@@ -977,8 +1015,7 @@ export namespace common {
 		Property& operator=(Property&&) = delete;
 
 		~Property() {
-			const std::shared_ptr<ChangedRegistry> registry =
-				changed_.exchange(nullptr, std::memory_order_acq_rel);
+			ChangedRegistry* registry = changed_.exchange(nullptr, std::memory_order_acq_rel);
 			if (registry == nullptr) {
 				return;
 			}
@@ -989,6 +1026,10 @@ export namespace common {
 				registry->queue->Cancel(registry->dispatchId);
 			}
 			ReleaseChangedRegistry(*registry);
+			// 交出 owner 的那一份引用。若此刻还有派发在飞（回调里析构 owner 的情形），
+			// 它手里那一份会让 registry 活到派发结束 —— 于是 ReleaseChangedRegistry
+			// 清掉 retired 表也不会把正在被遍历的表拆掉。
+			registry->Release();
 		}
 
 		// ---- 宿主注入（attach）----
@@ -1028,11 +1069,7 @@ export namespace common {
 				return committed_;
 			}
 			// 其它线程：只读值槽，绝不碰 committed_（它可能正被宿主写）。
-			T copy{};
-			if (slot_.Load(copy)) [[likely]] {
-				return copy;
-			}
-			return copy;
+			return slot_.Copy();
 		}
 
 		const T* operator->() const {
@@ -1207,7 +1244,7 @@ export namespace common {
 		// 订阅表现在是一张不可变快照，长度就是"活着的订阅者数"（断开的条目在
 		// Disconnect 的那一刻就被摘掉了，不会留在表里）。
 		[[nodiscard]] std::size_t ChangedSubscriberCount() const {
-			const std::shared_ptr<ChangedRegistry> registry = changed_.load(std::memory_order_acquire);
+			const ChangedRegistry* registry = changed_.load(std::memory_order_acquire);
 			if (registry == nullptr) {
 				return 0;
 			}
@@ -1215,8 +1252,10 @@ export namespace common {
 			if (table == nullptr) {
 				return 0;
 			}
+			const std::size_t size = table->Size();
 			std::size_t count = 0;
-			for (const auto& entry : table->entries) {
+			for (std::size_t index = 0; index < size; ++index) {
+				const ChangedEntry& entry = table->storage[index];
 				if (entry.token && entry.token->Active()) {
 					++count;
 				}
@@ -1266,11 +1305,66 @@ export namespace common {
 			std::uint32_t primaryCallbackId = 0;
 			std::uint32_t nextCallbackId = 1;
 			std::unique_ptr<CallbackNode> extraCallbacks;
+
+			void Reset() {
+				changedSync = {};
+				interceptor = {};
+				primaryCallback = {};
+				primaryCallbackId = 0;
+				nextCallbackId = 1;
+				extraCallbacks.reset();
+			}
 		};
+
+		// Cold 的空闲链（每线程、每实例化一条）。
+		//
+		// 为什么值得池化：带 onDirty 的构造要分配一块 Cold，实测 15 → 50 ns，
+		// 也就是说 35 ns 全是 malloc。属性通常成批创建（一个面板几十个），
+		// 这块内存的寿命又长，把它们回收进线程本地链表能把这一项退回十几 ns。
+		struct ColdPool {
+			std::vector<Cold*> free;
+			~ColdPool() {
+				for (Cold* cold : free) {
+					delete cold;
+				}
+			}
+		};
+
+		static ColdPool& LocalColdPool() {
+			static thread_local ColdPool pool;
+			return pool;
+		}
+
+		struct ColdRecycler {
+			void operator()(Cold* cold) const noexcept {
+				if (cold == nullptr) {
+					return;
+				}
+				cold->Reset();
+				ColdPool& pool = LocalColdPool();
+				if (pool.free.size() < 64) {   // 上限：别让池子变成泄漏
+					pool.free.push_back(cold);
+				}
+				else {
+					delete cold;
+				}
+			}
+		};
+
+		using ColdPtr = std::unique_ptr<Cold, ColdRecycler>;
 
 		Cold* EnsureCold() {
 			if (cold_ == nullptr) {
-				cold_ = std::make_unique<Cold>();
+				ColdPool& pool = LocalColdPool();
+				Cold* cold = nullptr;
+				if (!pool.free.empty()) {
+					cold = pool.free.back();
+					pool.free.pop_back();
+				}
+				else {
+					cold = new Cold();
+				}
+				cold_ = ColdPtr(cold);
 			}
 			return cold_.get();
 		}
@@ -1322,21 +1416,41 @@ export namespace common {
 		void Assign(Value&& value) {
 			// 注意：未 attach（没有宿主）时**不是**"只写本地"——无宿主工具/测试里
 			// 写值必须照常标脏 + 立即派发（与改造前一致）。attached_ 只用来守 move。
-			T typed(std::forward<Value>(value));
 			Cold* cold = cold_.get();
-			if (cold != nullptr && cold->interceptor && cold->interceptor(typed)) {
+			if (cold != nullptr && cold->interceptor && cold->interceptor(value)) {
 				return;
 			}
-			const bool hostThread = host_ == nullptr || host_->IsHostThread();
-			if (!hostThread) [[unlikely]] {
-				AssignCrossThread(typed, cold);
-				return;
+
+			// 值类型就是 T 时不要先造临时：原来那条 `T typed(std::forward<Value>(value))`
+			// 在 `p = v`（lvalue）上等于白拷一份 43 字符的 wstring（30 ns），
+			// 而紧接着 slot_.Store 还要再拷一份。现在 lvalue 直接对 v 比较 + 拷贝，
+			// rvalue 则拷进快照后把它移进 committed_ —— 只需一次分配。
+			if constexpr (std::is_same_v<std::remove_cvref_t<Value>, T>) {
+				const bool hostThread = host_ == nullptr || host_->IsHostThread();
+				if (!hostThread) [[unlikely]] {
+					AssignCrossThread(value, cold);
+					return;
+				}
+				if (Equal(committed_, value)) {
+					return;
+				}
+				slot_.Store(value);
+				committed_ = std::forward<Value>(value);
 			}
-			if (Equal(committed_, typed)) {
-				return;
+			else {
+				T typed(std::forward<Value>(value));
+				const bool hostThread = host_ == nullptr || host_->IsHostThread();
+				if (!hostThread) [[unlikely]] {
+					AssignCrossThread(typed, cold);
+					return;
+				}
+				if (Equal(committed_, typed)) {
+					return;
+				}
+				slot_.Store(typed);
+				committed_ = std::move(typed);
 			}
-			slot_.Store(typed);
-			committed_ = std::move(typed);
+
 			NotifyDirty();
 			if (cold != nullptr && cold->changedSync) {
 				cold->changedSync(committed_);
@@ -1407,31 +1521,61 @@ export namespace common {
 			ChangedCallback callback;
 		};
 
-		// 不可变订阅表：注册 / 断开时整表重建并原子发布，派发只读。
+		// 订阅表：**追加即可发布**的定容数组。
 		//
 		// 为什么要换掉"8 个内联槽 + 一条只加不删的溢出链"：
 		//   claimed[index] 一旦置 true 就再没有复位路径，断开的订阅者仍留在表里，
 		//   派发每次都要遍历它们、判它们的 Active()。实测反复注册/断开 512 次后，
 		//   一次普通赋值从 29.9 ns 涨到 1132.7 ns（38 倍），且不重启不恢复。
-		// 换成不可变快照后：断开的那一刻条目就没了，派发长度恒等于活订阅者数。
+		// 换成快照后：断开的那一刻条目就没了，派发长度恒等于活订阅者数。
+		//
+		// R64 为什么不是"每次注册整表重建"：
+		//   重建的代价是 O(n) 次 shared_ptr 自增 + O(n) 次 std::function 拷贝 + 两次
+		//   分配，而连续注册 n 个订阅者就是 O(n²)。实测注册 16 个要 8.8 µs。
+		// 现在表自带容量，追加只做两件事：
+		//   1) 写 storage[count]（下标等于当前 count，没有任何活读者会读它）；
+		//   2) count.store(count+1, release)。
+		// 读者先取表指针、再取 count，只会读到"完整写过的那一段"。
+		// 只有容量不够、或者要摘掉某一条时，才新建一张表（旧表进 retired 保活）。
 		struct ChangedTable {
-			std::vector<ChangedEntry> entries;
+			std::atomic<std::size_t> count{ 0 };
+			std::size_t capacity = 0;
+			std::vector<ChangedEntry> storage;   // size() == capacity，只有 [0,count) 有效
+
+			[[nodiscard]] std::size_t Size() const {
+				return count.load(std::memory_order_acquire);
+			}
 		};
 
+		static std::shared_ptr<ChangedTable> MakeChangedTable(std::size_t capacity) {
+			auto table = std::make_shared<ChangedTable>();
+			table->capacity = capacity;
+			table->storage.resize(capacity);
+			return table;
+		}
+
 		// 空表只有一个实例：断开最后一个订阅者时直接指回它，不再分配。
-		static const ChangedTable& EmptyChangedTable() {
-			static const ChangedTable empty;
+		static ChangedTable& EmptyChangedTable() {
+			static ChangedTable empty;
 			return empty;
 		}
 
 		struct ChangedRegistry {
+			// 引用计数（侵入式）。原来 Property 用 atomic<shared_ptr<ChangedRegistry>>
+			// 持有它：MSVC/libstdc++ 的 atomic<shared_ptr> 内部分配器锁，load 一次
+			// 就要过锁 + 加一次引用计数，实测约 15 ns —— 而"一帧一变"的属性每次写
+			// 都要在派发里 load 一次。换成裸指针 + 一个 atomic<int> 之后，
+			// 派发侧只剩一次 acquire load + 一次 fetch_add（约 3 ns），
+			// 语义不变：注册/取消都只碰一把锁，派发仍然不持锁。
+			std::atomic<int> refs{ 1 };
+
 			// 只有注册 / 断开走这把锁；派发完全不持锁（读的是不可变快照）。
 			std::mutex mutex;
 			// 裸指针 + retired 链：派发侧只做一次 acquire load（约 1 ns），
 			// 不碰 shared_ptr 的引用计数。旧表不立刻释放，等 registry 一起回收 ——
 			// 它只增长在"注册/断开次数"这个维度上，与派发成本无关。
-			std::atomic<const ChangedTable*> table{ &Property::EmptyChangedTable() };
-			std::vector<std::shared_ptr<const ChangedTable>> retired;
+			std::atomic<ChangedTable*> table{ nullptr };
+			std::vector<std::shared_ptr<ChangedTable>> retired;
 			std::atomic<std::uint64_t> rejected{ 0 };
 
 			std::atomic<Property*> owner{ nullptr };   // ~Property 会先置空
@@ -1441,51 +1585,83 @@ export namespace common {
 			std::shared_ptr<std::atomic<bool>> queued;
 			std::atomic<bool>* advertised = nullptr;   // 指向 Property::hasSubscribers_
 
+			[[nodiscard]] bool Acquire() noexcept {
+				return refs.fetch_add(1, std::memory_order_acq_rel) > 0;
+			}
+
+			// 最后一份引用负责销毁：此时已不可能有派发在遍历 retired 里的表。
+			void Release() noexcept {
+				if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+					retired.clear();
+					delete this;
+				}
+			}
+
 			void RemoveSubscriber(ConnectionToken* who) {
 				std::lock_guard<std::mutex> guard(mutex);
 				const ChangedTable* current = table.load(std::memory_order_acquire);
-				auto next = std::make_shared<ChangedTable>();
-				if (current != nullptr) {
-					next->entries.reserve(current->entries.size());
-				}
+				const std::size_t size = current != nullptr ? current->Size() : 0;
 				bool changed = false;
-				if (current != nullptr) {
-					for (const auto& entry : current->entries) {
-						if (entry.token.get() == who) {
-							changed = true;
-							continue;
-						}
-						if (entry.token && entry.token->Active()) {
-							next->entries.push_back(entry);
-						}
-						else {
-							changed = true;
-						}
+				std::size_t kept = 0;
+				for (std::size_t index = 0; index < size; ++index) {
+					const ChangedEntry& entry = current->storage[index];
+					if (entry.token.get() == who) {
+						changed = true;
 					}
-				}
-				if (changed) {
-					const ChangedTable* published = nullptr;
-					if (next->entries.empty()) {
-						published = &Property::EmptyChangedTable();
-						if (advertised != nullptr) {
-							advertised->store(false, std::memory_order_release);
-						}
+					else if (entry.token && !entry.token->Active()) {
+						changed = true;   // 顺手清掉已经失效的（LifetimeToken 析构等）
 					}
 					else {
-						published = next.get();
-						retired.push_back(std::move(next));
+						++kept;
 					}
-					table.store(published, std::memory_order_release);
 				}
+				if (!changed) {
+					return;
+				}
+				if (kept == 0) {
+					if (advertised != nullptr) {
+						advertised->store(false, std::memory_order_release);
+					}
+					table.store(&Property::EmptyChangedTable(), std::memory_order_release);
+					return;
+				}
+
+				// 摘掉一条必须压缩，压缩只能在新数组里做（旧表还有读者在遍历）。
+				std::shared_ptr<ChangedTable> next = MakeChangedTable(kept);
+				std::size_t out = 0;
+				for (std::size_t index = 0; index < size; ++index) {
+					const ChangedEntry& entry = current->storage[index];
+					if (entry.token.get() == who || !entry.token || !entry.token->Active()) {
+						continue;
+					}
+					next->storage[out] = entry;
+					++out;
+				}
+				next->count.store(out, std::memory_order_release);
+				retired.push_back(next);
+				table.store(next.get(), std::memory_order_release);
 			}
 		};
 
-		std::shared_ptr<ChangedRegistry> EnsureChangedRegistry() {
-			std::shared_ptr<ChangedRegistry> registry = changed_.load(std::memory_order_acquire);
+		// 建 registry 用的进程级锁：这件事每个属性只做一次，但必须原子。
+		static std::mutex& RegistryCreateMutex() {
+			static std::mutex mutex;
+			return mutex;
+		}
+
+		ChangedRegistry* EnsureChangedRegistry() {
+			ChangedRegistry* registry = changed_.load(std::memory_order_acquire);
 			if (registry != nullptr) {
 				return registry;
 			}
-			auto fresh = std::make_shared<ChangedRegistry>();
+			std::lock_guard<std::mutex> guard(RegistryCreateMutex());
+			registry = changed_.load(std::memory_order_acquire);
+			if (registry != nullptr) {
+				return registry;
+			}
+
+			auto* fresh = new ChangedRegistry{};
+			fresh->table.store(&Property::EmptyChangedTable(), std::memory_order_relaxed);
 			fresh->dispatchId = NextPropertyDispatchId().fetch_add(1, std::memory_order_relaxed);
 			fresh->alive = std::make_shared<LifetimeState>();
 			fresh->queued = std::make_shared<std::atomic<bool>>(false);
@@ -1496,12 +1672,8 @@ export namespace common {
 				queue = DefaultPropertyDispatchQueue();
 			}
 			fresh->queue = queue;
-			if (!changed_.compare_exchange_strong(registry, fresh,
-				std::memory_order_acq_rel, std::memory_order_acquire)) {
-				registry_.store(registry.get(), std::memory_order_release);
-				return registry;
-			}
-			registry_.store(fresh.get(), std::memory_order_release);
+			changed_.store(fresh, std::memory_order_release);
+			registry_.store(fresh, std::memory_order_release);
 			return fresh;
 		}
 
@@ -1517,29 +1689,41 @@ export namespace common {
 			auto token = std::make_shared<ConnectionToken>();
 			token->lifetime = std::move(lifetime);
 
-			const std::shared_ptr<ChangedRegistry> registry = EnsureChangedRegistry();
+			ChangedRegistry* const registry = EnsureChangedRegistry();
 
 			{
 				std::lock_guard<std::mutex> guard(registry->mutex);
-				const ChangedTable* current = registry->table.load(std::memory_order_acquire);
-				auto next = std::make_shared<ChangedTable>();
-				if (current != nullptr) {
-					next->entries.reserve(current->entries.size() + 1);
-					for (const auto& entry : current->entries) {
-						if (entry.token && entry.token->Active()) {
-							next->entries.push_back(entry);
-						}
-					}
-				}
+				ChangedTable* current = registry->table.load(std::memory_order_acquire);
+				const std::size_t size = current != nullptr ? current->Size() : 0;
+
 				// 第 9 个起才计入"溢出分配"，保持 ChangedSlotHeapAllocations 的语义：
 				// 前 8 个订阅者不产生"订阅槽"堆节点。
-				if (next->entries.size() >= kInlineChangedSlots) {
+				if (size >= kInlineChangedSlots) {
 					NoteChangedSlotHeapAllocation();
 				}
-				next->entries.push_back(ChangedEntry{ token, std::move(callback) });
-				const ChangedTable* published = next.get();
-				registry->retired.push_back(std::move(next));
-				registry->table.store(published, std::memory_order_release);
+
+				// 快路径：表还有空位 → 追加。写 storage[size] 时没有任何读者会读
+				// 这个下标（他们都只读到旧 count 为止），所以不需要重建整表。
+				if (current != nullptr && current->capacity > size) {
+					current->storage[size] = ChangedEntry{ token, std::move(callback) };
+					current->count.store(size + 1, std::memory_order_release);
+				}
+				else {
+					const std::size_t capacity = size == 0 ? 4 : size * 2;
+					auto next = MakeChangedTable(capacity);
+					std::size_t live = 0;
+					for (std::size_t index = 0; index < size; ++index) {
+						const ChangedEntry& entry = current->storage[index];
+						if (entry.token && entry.token->Active()) {
+							next->storage[live] = entry;
+							++live;
+						}
+					}
+					next->storage[live] = ChangedEntry{ token, std::move(callback) };
+					next->count.store(live + 1, std::memory_order_release);
+					registry->retired.push_back(next);
+					registry->table.store(next.get(), std::memory_order_release);
+				}
 				// 和 RemoveSubscriber 的"置 false"在同一把锁下，避免
 				// 「先注册置 true、后断开置 false」的顺序错乱导致新订阅者收不到回调。
 				hasSubscribers_.store(true, std::memory_order_release);
@@ -1547,7 +1731,7 @@ export namespace common {
 
 			// 断开钩子：Disconnect / ~Connection 的那一刻就把自己从表里摘掉。
 			token->onDisconnect = &Property::ReleaseChangedSlot;
-			token->onDisconnectContext = registry.get();
+			token->onDisconnectContext = registry;
 			token->hookArmed.store(true, std::memory_order_release);
 
 			return Connection(Subscription(std::move(token)));
@@ -1560,18 +1744,23 @@ export namespace common {
 			if (registry == nullptr) {
 				return;
 			}
+
+			// 立即派发路径不造 PropertyDispatchItem：那玩意里有个 shared_ptr<LifetimeState>，
+			// 构造一次就是一次原子自增 + 一次原子自减（约 10 ns），而它只对"进队列、
+			// 稍后 Drain"有意义（队列里的条目必须能独立地证明 owner 还活着）。
+			if (registry->queue == nullptr || PropertyImmediateDispatchEnabled()) {
+				DispatchChanged();
+				return;
+			}
+
+			if (registry->queued->exchange(true, std::memory_order_acq_rel)) {
+				return;
+			}
+
 			PropertyDispatchItem view;
 			view.context = this;
 			view.dispatch = &DispatchChangedThunk;
 			view.alive = registry->alive;
-
-			if (registry->queue == nullptr || PropertyImmediateDispatchEnabled()) {
-				view.DispatchNow();
-				return;
-			}
-			if (registry->queued->exchange(true, std::memory_order_acq_rel)) {
-				return;
-			}
 			if (!registry->queue->Post(view, registry->dispatchId, registry->queued)) {
 				registry->queued->store(false, std::memory_order_release);
 				view.DispatchNow();
@@ -1583,23 +1772,31 @@ export namespace common {
 		}
 
 		void DispatchChanged() {
-			// 先把需要的东西全取成局部量：之后即使回调里把 owner 析构掉，
-			// 本函数剩下的代码也只碰 registry / table / value 的副本。
-			const std::shared_ptr<ChangedRegistry> registry = changed_.load(std::memory_order_acquire);
-			if (registry == nullptr) {
+			// 进来时 owner 一定还活着（调用方已经验过 alive / 或者就在本线程写值），
+			// 所以 changed_ 这个裸指针此刻有效；拿一份引用计数把 registry 钉住，
+			// 于是回调里析构 owner 也不会把正在遍历的表拆掉。
+			ChangedRegistry* registry = changed_.load(std::memory_order_acquire);
+			if (registry == nullptr || !registry->Acquire()) {
 				return;
 			}
+			struct Guard {
+				ChangedRegistry* registry;
+				~Guard() { registry->Release(); }
+			} guard{ registry };
+
 			if (registry->alive && !registry->alive->Active()) {
 				return;
 			}
 			const ChangedTable* table = registry->table.load(std::memory_order_acquire);
-			if (table == nullptr || table->entries.empty()) {
+			if (table == nullptr || table->Size() == 0) {
 				return;
 			}
 			// 派发读"当前提交值"：跨线程写还没提交时读 committed_，与改造前一致。
 			// 拷一次，8 个订阅者共享 —— 换来的是"回调里析构 owner 不会 UAF"。
 			const T value = committed_;
-			for (const auto& entry : table->entries) {
+			const std::size_t size = table->Size();
+			for (std::size_t index = 0; index < size; ++index) {
+				const ChangedEntry& entry = table->storage[index];
 				if (!entry.token || !entry.token->Active()) {
 					continue;
 				}
@@ -1616,14 +1813,16 @@ export namespace common {
 			if (table != nullptr) {
 				// 拆钩子：token 可能比 Property 活得久（用户手里还攥着 Connection），
 				// 之后它再 Disconnect 也不能回头找这块已经没了的内存。
-				for (const auto& entry : table->entries) {
-					if (entry.token) {
-						entry.token->DetachHook();
+				const std::size_t size = table->Size();
+				for (std::size_t index = 0; index < size; ++index) {
+					if (table->storage[index].token) {
+						table->storage[index].token->DetachHook();
 					}
 				}
 			}
 			registry.table.store(nullptr, std::memory_order_release);
-			registry.retired.clear();
+			// retired 不在这里清：此刻可能还有派发在遍历它（回调里析构 owner 的情形）。
+			// 交给 ChangedRegistry::Release() —— 那是"最后一个引用"的确定性时刻。
 		}
 
 		static bool DefaultCompare(const T& lhs, const T& rhs) {
@@ -1642,8 +1841,11 @@ export namespace common {
 		// 不去碰 changed_ 那个 shared_ptr（它的 load 要过锁 + 引用计数，约 10 ns）。
 		std::atomic<bool> hasSubscribers_{ false };
 		std::atomic<ChangedRegistry*> registry_{ nullptr };
-		std::atomic<std::shared_ptr<ChangedRegistry>> changed_{};
-		std::unique_ptr<Cold> cold_;
+		// 和 registry_ 指向同一个对象，但语义不同：registry_ 是"热路径缓存"，
+		// changed_ 是"所有者指针"（~Property 用 exchange 原子地取走它）。
+		// 两者都是裸指针，对象生命周期由 ChangedRegistry::refs 决定。
+		std::atomic<ChangedRegistry*> changed_{ nullptr };
+		ColdPtr cold_{};
 	};
 
 
