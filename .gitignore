@@ -26,3 +26,6 @@ compile_commands.json
 .vs/
 .vscode/
 .workbuddy/
+
+# ---- 本机 ASan 构建目录 ----
+build-asan/

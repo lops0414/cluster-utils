@@ -378,6 +378,53 @@ int main() {
 		keep(fixed->value.size());
 	}
 
+	// P8：控制块"从哪块内存来"值不值得换。三种来源做同一件事：
+	// 构造 shared_ptr(ptr, deleter) → 原子发布 → 析构（归还）。
+	{
+		table pool("P8：控制块内存来源三方对比（同一节点，只发布不换对象）");
+		static ProbeNode* anchorNode = new ProbeNode{};
+		anchorNode->value = MakeText(L'z');
+
+		std::pmr::synchronized_pool_resource syncResource(
+			std::pmr::pool_options{ .max_blocks_per_chunk = 64, .largest_required_pool_block = 256 });
+		thread_local std::pmr::unsynchronized_pool_resource localResource(
+			std::pmr::pool_options{ .max_blocks_per_chunk = 64, .largest_required_pool_block = 256 });
+
+		using Ws = std::wstring;
+		std::atomic<std::shared_ptr<const Ws>> published{};
+		pool.add("A 默认 allocator（走 ::operator new）", timeit(200000, 5, [&](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				published.store(std::shared_ptr<const Ws>(&anchorNode->value, NoopReleaser{}),
+					std::memory_order_release);
+			}
+		}));
+
+		pool.add("B pmr synchronized_pool_resource", timeit(200000, 5, [&](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				published.store(std::shared_ptr<const Ws>(&anchorNode->value, NoopReleaser{},
+					std::pmr::polymorphic_allocator<const Ws>(&syncResource)),
+					std::memory_order_release);
+			}
+		}));
+
+		pool.add("C pmr unsynchronized（线程本地资源）", timeit(200000, 5, [&](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				published.store(std::shared_ptr<const Ws>(&anchorNode->value, NoopReleaser{},
+					std::pmr::polymorphic_allocator<const Ws>(&localResource)),
+					std::memory_order_release);
+			}
+		}));
+
+		pool.add("D 对照：只 operator new(48) + delete", timeit(400000, 5, [&](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				void* block = ::operator new(48);
+				::operator delete(block);
+			}
+		}));
+		pool.print();
+		keep(anchorNode->value.size());
+	}
+
 	publish.print();
 	alloc.print();
 	atomic.print();

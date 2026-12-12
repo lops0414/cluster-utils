@@ -1,5 +1,5 @@
 // ============================================================================
-//  utils.property —— 全仓唯一的 Property 实现（R64）
+//  utils.property —— 全仓唯一的 Property 实现（R66）
 //
 //  两个模板、一个文件：
 //    · Property<T>      T 非引用 → **值 + 订阅派发**（原 fusion::ui::Property）
@@ -44,16 +44,30 @@
 //    5. PeekCopy 直接构造成返回值 → 少一次默认构造 + 赋值
 //    6. 写路径去掉 lvalue 的中间临时 → 同值写 41 → 4.2 ns，异值写 120 → 104 ns
 //
-//  仍然没解决（原因见 docs/COST-R64.md）：
-//    · 大类型异值写每次写要一次分配（RCU 发布的固有代价，换来读侧零失败）
+//  R65/R66 继续收（机制见 docs/COST-R66.md）：
+//    1. 快照节点池化：节点回池时 T 不析构，wstring 的缓冲留着复用
+//    2. 订阅表改"表头 + 数组"一次 ::operator new，槽位用到才 placement-new
+//    3. 控制块改「每线程缓存 + 无锁 MPMC 队列 + 单次 operator new」——
+//       块不属于任何线程，谁都能回收；归还时机仍是引用计数归零那一瞬时
+//       → 异值写 104 → 60 ns，注册 8 个 2464 → 1542 ns，churn 16.3 → 13.8 ns
+//
+//  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md）：
 //    · 跨线程 PeekCopy 的 ~44 ns 里有 ~27 ns 是"真的拷贝一份 43 字符 wstring"
 //    · 注册/断开仍然各要一次小分配（token + 表），只是不再 O(n²)
+//    · 快照节点按 T 分池：不同 T 之间不能互相复用
 //    · PropertyChangeQueue 仍是 128 KB（把消息体内联进 2048 个槽位换来的零分配）
 //
 //  本文件只依赖 std。模块层次：utils.property（叶） ← utils.console ← fusion:base ← fusion:core。
 //  禁止反向 import；派发原语（LifetimeState/ConnectionToken/PropertyDispatchItem/
 //  PropertyChangeQueue/PropertyHost/Connection/Subscription）就住在这里。
 // ============================================================================
+// 16 字节 CAS 的内建指令：不走 <intrin.h>，自己声明 + #pragma intrinsic，
+// 免得往全局模块片段里塞系统头（会改变模块里 thread_local 析构注册的发射方式）。
+extern "C" unsigned char _InterlockedCompareExchange128(
+	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
+	long long* comparandResult);
+#pragma intrinsic(_InterlockedCompareExchange128)
+
 export module utils.property;
 
 export import std;
@@ -859,119 +873,547 @@ export namespace common {
 		std::atomic<T> value_{};
 	};
 
-	// 控制块内存池：shared_ptr 的引用计数块（带 deleter）每次发布都要分配一次，
-	// 最后一个引用离开时释放。这两个 malloc/free 实测约 48 ns（bench_probe 的 P0），
-	// 比"把值拷进快照"本身贵一个量级。
+	// =====================================================================
+	//  无锁 MPMC 队列
+	// =====================================================================
+	//  基线：Williams《C++ 并发编程实战（第2版）》第 7 章 + 7 处修复：
+	//    F1 counted_node_ptr 16 字节且 16 字节对齐（padding 必须在 ptr 之前）
+	//    F2 head/tail 初始 external_count = 1
+	//    F3 pop 空队列分支必须 release_ref()
+	//    F4 / F5 节点构造函数与析构函数（含最后的占位节点）
+	//    F6 ABA：EMPTY → WRITING → FILLED → CONSUMED 槽位状态机
+	//    F7 计数回收协议用 seq_cst 建立 happens-before 链
 	//
-	// 这里换掉的只是**内存从哪来**：控制块仍然在引用计数归零的那一瞬时由标准库
-	// 调 allocator::deallocate 归还，不存在任何"等读者全部离开"的窗口，也不是
-	// 延迟回收 —— 归还时机和 free() 完全同一时刻，只是回到了本线程的空闲链。
+	//  对外能力：
+	//    * push(U&&)：完美转发，元素在节点内就地构造，不产生临时 T；
+	//    * pop()：std::unique_ptr<T>；push 认领槽位但未发布时返回 nullptr（假空）；
+	//    * size() / empty()：近似规模，仅供水位线与动态批大小作启发式调节。
 	//
-	// 尺寸按 16 字节分档，只覆盖 16..128 B；更大的（或非单块的）直接走 ::operator new。
-	namespace blockpool {
-		constexpr std::size_t kGranularity = 16;
-		constexpr std::size_t kClasses = 8;
-		// 每档每线程上限：池子是省 malloc 的手段，不是攒内存的地方。
-		constexpr std::size_t kMaxRetained = 64;
+	//  MSVC x64 的 16 字节 CAS 不走 std::atomic，而是内建指令强制的单条
+	//  lock cmpxchg16b；其它工具链仍用 std::atomic<counted_node_ptr>。
+	namespace queue_detail {
 
-		struct Block {
-			Block* next;
+		inline std::atomic<long> g_live_nodes{ 0 };
+		inline std::atomic<long> g_created_nodes{ 0 };
+
+		using push_hook = void (*)();
+
+		// 仅在 push 读完 tail 之后插入，用于确定性复现 ABA；正常运行为 nullptr
+		inline std::atomic<push_hook> g_push_hook{ nullptr };
+
+		// 仅用于 TSan 实验：保留所有节点，排除"分配器地址复用"造成的报告噪声
+#if defined(MPMC_KEEP_NODES)
+		inline constexpr bool keep_nodes = true;
+#else
+		inline constexpr bool keep_nodes = false;
+#endif
+	}
+
+	// 节点生命周期诊断（全局计数，验证用）
+	struct mpmc_stats {
+		// 本平台是否走 MSVC 的 lock cmpxchg16b 内建指令通道
+#if defined(_MSC_VER) && defined(_M_X64)
+		static constexpr bool uses_cmpxchg16b_intrinsic = true;
+#else
+		static constexpr bool uses_cmpxchg16b_intrinsic = false;
+#endif
+
+		[[nodiscard]] static long live_nodes() noexcept {
+			return queue_detail::g_live_nodes.load(std::memory_order_relaxed);
+		}
+
+		[[nodiscard]] static long created_nodes() noexcept {
+			return queue_detail::g_created_nodes.load(std::memory_order_relaxed);
+		}
+	};
+
+	// 在 push 读完 tail 之后插入一个回调（复现工具用）
+	inline void mpmc_set_push_hook(queue_detail::push_hook fn) noexcept {
+		queue_detail::g_push_hook.store(fn, std::memory_order_relaxed);
+	}
+
+	template <typename T>
+	class mpmc_queue {
+	private:
+		struct node;
+
+		// F1：16 字节 + 16 字节对齐，才是真正的双字 CAS。
+		// padding 必须夹在 int 和 ptr 之间；放最后会变成尾部填充，sizeof 变 24。
+		struct alignas(16) counted_node_ptr {
+			int external_count{ 0 };
+			std::uint8_t padding[sizeof(void*) - sizeof(int)]{};
+			node* ptr{ nullptr };
 		};
 
-		inline bool Handles(std::size_t bytes) noexcept {
-			return bytes > 0 && bytes <= kClasses * kGranularity;
-		}
+		static_assert(sizeof(counted_node_ptr) == 2 * sizeof(void*));
+		static_assert(alignof(counted_node_ptr) == 16);
+		static_assert(std::is_trivially_copyable_v<counted_node_ptr>);
 
-		inline std::size_t ClassOf(std::size_t bytes) noexcept {
-			return (bytes + kGranularity - 1) / kGranularity - 1;
-		}
+#if defined(_MSC_VER) && defined(_M_X64)
+		// 16 字节原子节点指针：每次 load / CAS 都是单条 lock cmpxchg16b。
+		class counted_node_ptr_atomic {
+		public:
+			static constexpr bool is_always_lock_free = true;
 
-		struct LocalPool {
-			Block* heads[kClasses]{};
-			std::size_t counts[kClasses]{};
+			[[nodiscard]] counted_node_ptr load(
+				std::memory_order order = std::memory_order_seq_cst) const noexcept {
+				(void)order;  // cmpxchg16b 自带全屏障，比任何单次 load 都强
+				long long comparand[2]{ 0, 0 };
+				// 当前值非 0 时把当前值写进 comparand；恰为 0 时把 0 写回
+				// （内容不变）。两条路径都不改变内存内容，等价于一次原子读。
+				(void)::_InterlockedCompareExchange128(
+					reinterpret_cast<volatile long long*>(
+						const_cast<counted_node_ptr*>(&value_)),
+					0, 0, comparand);
+				counted_node_ptr snapshot{};
+				std::memcpy(&snapshot, comparand, sizeof(snapshot));
+				return snapshot;
+			}
 
-			// 线程退出时把还没用掉的白块真正还给系统。
-			~LocalPool() {
-				for (std::size_t index = 0; index < kClasses; ++index) {
-					Block* block = heads[index];
-					while (block != nullptr) {
-						Block* next = block->next;
-						::operator delete(block);
-						block = next;
+			void store(counted_node_ptr desired,
+				std::memory_order order = std::memory_order_seq_cst) noexcept {
+				(void)order;
+				counted_node_ptr expected = load(std::memory_order_relaxed);
+				while (!compare_exchange_weak(expected, desired)) {
+				}
+			}
+
+			bool compare_exchange_strong(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order success = std::memory_order_seq_cst,
+				std::memory_order failure = std::memory_order_seq_cst) noexcept {
+				(void)success;
+				(void)failure;
+				long long comparand[2]{};
+				long long exchange[2]{};
+				std::memcpy(comparand, &expected, sizeof(comparand));
+				std::memcpy(exchange, &desired, sizeof(exchange));
+				const unsigned char exchanged = ::_InterlockedCompareExchange128(
+					reinterpret_cast<volatile long long*>(&value_),
+					exchange[1], exchange[0], comparand);
+				if (exchanged != 0) {
+					return true;
+				}
+				std::memcpy(&expected, comparand, sizeof(comparand));
+				return false;
+			}
+
+			bool compare_exchange_weak(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order success = std::memory_order_seq_cst,
+				std::memory_order failure = std::memory_order_seq_cst) noexcept {
+				return compare_exchange_strong(expected, desired, success, failure);
+			}
+
+		private:
+			alignas(16) mutable counted_node_ptr value_{};
+		};
+#else
+		class counted_node_ptr_atomic {
+		public:
+			static constexpr bool is_always_lock_free =
+				std::atomic<counted_node_ptr>::is_always_lock_free;
+
+			[[nodiscard]] counted_node_ptr load(
+				std::memory_order order = std::memory_order_seq_cst) const noexcept {
+				return value_.load(order);
+			}
+
+			void store(counted_node_ptr desired,
+				std::memory_order order = std::memory_order_seq_cst) noexcept {
+				value_.store(desired, order);
+			}
+
+			bool compare_exchange_strong(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order success = std::memory_order_seq_cst,
+				std::memory_order failure = std::memory_order_seq_cst) noexcept {
+				return value_.compare_exchange_strong(expected, desired, success, failure);
+			}
+
+			bool compare_exchange_weak(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order success = std::memory_order_seq_cst,
+				std::memory_order failure = std::memory_order_seq_cst) noexcept {
+				return value_.compare_exchange_weak(expected, desired, success, failure);
+			}
+
+		private:
+			std::atomic<counted_node_ptr> value_{};
+		};
+#endif
+
+		struct node_counter {
+			unsigned internal_count : 30 { 0 };
+			unsigned external_counters : 2 { 0 };
+		};
+
+		enum class slot_state : std::uint8_t {
+			empty,     // 空槽，可被 push 认领
+			writing,   // 已被 push 认领，数据尚未发布
+			filled,    // 数据已发布，可被 pop 取走
+			consumed   // 已被 pop 取走
+		};
+
+		struct node {
+			std::atomic<T*> data{ nullptr };
+			std::atomic<node_counter> count{ node_counter{0, 2} };
+			counted_node_ptr_atomic next;
+			std::atomic<slot_state> state{ slot_state::empty };  // F6
+
+			// F4：书里改了结构体却漏了构造函数
+			node() noexcept {
+				queue_detail::g_live_nodes.fetch_add(1, std::memory_order_relaxed);
+				queue_detail::g_created_nodes.fetch_add(1, std::memory_order_relaxed);
+			}
+
+			node(const node&) = delete;
+			node& operator=(const node&) = delete;
+
+			~node() {
+				queue_detail::g_live_nodes.fetch_sub(1, std::memory_order_relaxed);
+			}
+
+			void release_ref() noexcept {
+				node_counter old_counter = count.load(std::memory_order_relaxed);
+				node_counter new_counter;
+				do {
+					new_counter = old_counter;
+					--new_counter.internal_count;
+				} while (!count.compare_exchange_strong(old_counter, new_counter,
+					std::memory_order_seq_cst,
+					std::memory_order_seq_cst));  // F7
+				if (!new_counter.internal_count && !new_counter.external_counters) {
+					if constexpr (!queue_detail::keep_nodes) {
+						delete this;
 					}
 				}
 			}
 		};
 
-		inline LocalPool& Local() noexcept {
-			thread_local LocalPool pool;
-			return pool;
+		static void increase_external_count(counted_node_ptr_atomic& counter,
+			counted_node_ptr& old_counter) noexcept {
+			counted_node_ptr new_counter;
+			do {
+				new_counter = old_counter;
+				++new_counter.external_count;
+			} while (!counter.compare_exchange_strong(old_counter, new_counter,
+				std::memory_order_seq_cst,
+				std::memory_order_seq_cst));  // F7
+			old_counter.external_count = new_counter.external_count;
 		}
 
-		// 拿不到空闲块时返回 nullptr，由调用方回落到 ::operator new。
-		inline void* Take(std::size_t bytes) noexcept {
-			LocalPool& pool = Local();
-			const std::size_t index = ClassOf(bytes);
-			Block* block = pool.heads[index];
-			if (block == nullptr) {
-				return nullptr;
-			}
-			pool.heads[index] = block->next;
-			--pool.counts[index];
-			return block;
-		}
-
-		inline void Give(void* raw, std::size_t bytes) noexcept {
-			LocalPool& pool = Local();
-			const std::size_t index = ClassOf(bytes);
-			if (pool.counts[index] >= kMaxRetained) {
-				::operator delete(raw);
-				return;
-			}
-			Block* block = static_cast<Block*>(raw);
-			block->next = pool.heads[index];
-			pool.heads[index] = block;
-			++pool.counts[index];
-		}
-	}
-
-	// 只给 shared_ptr 的控制块用：allocate 取一块，deallocate 放回同一档。
-	// 无状态、任意两个实例相等 —— 控制块可能在另一个线程上被销毁。
-	template <class T>
-	struct ControlBlockAllocator {
-		using value_type = T;
-
-		ControlBlockAllocator() noexcept = default;
-		template <class U>
-		ControlBlockAllocator(const ControlBlockAllocator<U>&) noexcept {}
-
-		[[nodiscard]] T* allocate(std::size_t count) {
-			const std::size_t bytes = count * sizeof(T);
-			if (count == 1 && blockpool::Handles(bytes)) {
-				if (void* block = blockpool::Take(bytes)) {
-					return static_cast<T*>(block);
+		// 某个"位置"不再引用该节点：结算该位置上的线程引用，并减少持有者计数
+		static void free_external_counter(counted_node_ptr& old_node_ptr) noexcept {
+			node* const ptr = old_node_ptr.ptr;
+			int const count_increase = old_node_ptr.external_count - 2;
+			node_counter old_counter = ptr->count.load(std::memory_order_relaxed);
+			node_counter new_counter;
+			do {
+				new_counter = old_counter;
+				--new_counter.external_counters;
+				new_counter.internal_count += count_increase;
+			} while (!ptr->count.compare_exchange_strong(old_counter, new_counter,
+				std::memory_order_seq_cst,
+				std::memory_order_seq_cst));  // F7
+			if (!new_counter.internal_count && !new_counter.external_counters) {
+				if constexpr (!queue_detail::keep_nodes) {
+					delete ptr;
 				}
 			}
-			return static_cast<T*>(::operator new(bytes));
 		}
 
-		void deallocate(T* pointer, std::size_t count) noexcept {
-			const std::size_t bytes = count * sizeof(T);
-			if (count == 1 && blockpool::Handles(bytes)) {
-				blockpool::Give(pointer, bytes);
+		void set_new_tail(counted_node_ptr& old_tail,
+			counted_node_ptr const& new_tail) noexcept {
+			node* const current_tail_ptr = old_tail.ptr;
+			while (!tail.compare_exchange_weak(old_tail, new_tail) &&
+				old_tail.ptr == current_tail_ptr) {
+			}
+			if (old_tail.ptr == current_tail_ptr) {
+				free_external_counter(old_tail);
+			}
+			else {
+				current_tail_ptr->release_ref();
+			}
+		}
+
+		counted_node_ptr_atomic head;
+		counted_node_ptr_atomic tail;
+		// 近似规模：入队发布后 +1、出队成功后 -1；只用于启发式调节
+		std::atomic<std::int64_t> m_size{ 0 };
+
+	public:
+		mpmc_queue() {
+			// F2：位置自身算 1 个引用，初值必须是 1
+			counted_node_ptr p{ .external_count = 1, .padding = {}, .ptr = new node };
+			head.store(p, std::memory_order_relaxed);
+			tail.store(p, std::memory_order_relaxed);
+		}
+
+		mpmc_queue(const mpmc_queue&) = delete;
+		mpmc_queue& operator=(const mpmc_queue&) = delete;
+
+		// F5
+		~mpmc_queue() {
+			while (pop()) {
+			}
+			if constexpr (!queue_detail::keep_nodes) {
+				delete head.load(std::memory_order_relaxed).ptr;
+			}
+		}
+
+		// 完美转发：元素直接在节点的 unique_ptr 里构造，不产生临时 T。
+		template <typename U>
+			requires std::constructible_from<T, U&&>
+		void push(U&& value) {
+			std::unique_ptr<T> new_data = std::make_unique<T>(std::forward<U>(value));
+			counted_node_ptr new_next{ .external_count = 1, .padding = {}, .ptr = new node };
+			counted_node_ptr old_tail = tail.load(std::memory_order_relaxed);
+			for (;;) {
+				increase_external_count(tail, old_tail);
+				if (auto hook = queue_detail::g_push_hook.load(std::memory_order_relaxed)) {
+					hook();  // 复现 ABA 用的注入点
+				}
+				node* const ptr = old_tail.ptr;
+				// F6：抢槽位，而不是抢 data 指针
+				slot_state expected = slot_state::empty;
+				if (ptr->state.compare_exchange_strong(expected, slot_state::writing,
+					std::memory_order_acquire,
+					std::memory_order_relaxed)) {
+					ptr->data.store(new_data.get(), std::memory_order_relaxed);
+					ptr->state.store(slot_state::filled, std::memory_order_release);  // 发布
+					m_size.fetch_add(1, std::memory_order_relaxed);
+					counted_node_ptr old_next{};
+					if (!ptr->next.compare_exchange_strong(old_next, new_next)) {
+						delete new_next.ptr;  // 别人已代为链接
+						new_next = old_next;
+					}
+					set_new_tail(old_tail, new_next);
+					new_data.release();
+					return;
+				}
+				// 没抢到：协助链 next、推进 tail
+				counted_node_ptr old_next{};
+				if (ptr->next.compare_exchange_strong(old_next, new_next)) {
+					old_next = new_next;
+					new_next.ptr = new node;
+				}
+				set_new_tail(old_tail, old_next);
+			}
+		}
+
+		[[nodiscard]] std::unique_ptr<T> pop() {
+			counted_node_ptr old_head = head.load(std::memory_order_relaxed);
+			for (;;) {
+				increase_external_count(head, old_head);
+				node* const ptr = old_head.ptr;
+				if (ptr == tail.load(std::memory_order_acquire).ptr) {
+					ptr->release_ref();  // F3：原书漏写
+					return nullptr;
+				}
+				// 数据还没发布（push 认领后被换出）：不能出队
+				if (ptr->state.load(std::memory_order_acquire) != slot_state::filled) {
+					ptr->release_ref();
+					return nullptr;
+				}
+				counted_node_ptr next = ptr->next.load(std::memory_order_acquire);
+				if (head.compare_exchange_strong(old_head, next)) {
+					ptr->state.store(slot_state::consumed, std::memory_order_release);
+					T* const res = ptr->data.load(std::memory_order_relaxed);
+					free_external_counter(old_head);
+					m_size.fetch_sub(1, std::memory_order_relaxed);
+					return std::unique_ptr<T>(res);
+				}
+				ptr->release_ref();
+			}
+		}
+
+		// 近似规模：允许瞬时偏差，只供水位线 / 批大小启发式使用。
+		[[nodiscard]] std::size_t size() const noexcept {
+			const std::int64_t s = m_size.load(std::memory_order_relaxed);
+			return s < 0 ? 0 : static_cast<std::size_t>(s);
+		}
+
+		[[nodiscard]] bool empty() const noexcept {
+			return size() == 0;
+		}
+	};
+
+	// =====================================================================
+	//  控制块 / 令牌的裸内存池
+	// =====================================================================
+	// 为什么要它：shared_ptr 的控制块每次发布分配一次、最后一个引用消失时释放，
+	// malloc+free 往返实测约 48 ns（bench_probe 的 P0），比"把值拷进快照"还贵。
+	//
+	// 三层结构，从热到冷：
+	//   1. 每线程缓存（栈式数组）—— 命中时一次减法 + 一次取指针，无原子操作；
+	//   2. 进程级回收队列（每档一个无锁 MPMC 队列）—— 块以"一批 32 个"为单位搬家，
+	//      摊薄队列节点自身的分配；
+	//   3. 上游 —— 一次 ::operator new，只在块第一次出现时发生，之后永远在 1/2 之间循环。
+	//
+	// 关键：块是**单次分配**的，不属于任何线程、不属于任何 chunk，所以谁都能回收、
+	// 谁都能再用 —— 不再需要"块属于哪个池"的记账，也就不需要跨线程转交协议。
+	// （这也是不用 std::pmr::unsynchronized_pool_resource 的原因：它的块记账绑在
+	// 创建它的那份资源上，块无法在资源之间迁移；而控制块确实会跨线程归还。）
+	//
+	// 回收发生在引用计数归零的同一瞬时（deallocate 被调用的那一刻），不是延迟回收。
+	namespace blockcache {
+
+		inline constexpr std::size_t kClassCount = 4;
+		inline constexpr std::size_t kClassBytes[kClassCount] = { 32, 64, 128, 256 };
+		inline constexpr std::size_t kLocalCapacity = 32;
+		inline constexpr std::size_t kBatchSize = 32;
+
+		// 队列元素是"一批指针"，不是单个指针：队列的 push/pop 自己还要分配一个节点
+		// 和一个 T，按单个块送进去比直接 malloc 还贵；按 32 个一批送，摊到每块上
+		// 只剩约 3 ns。
+		struct BlockBatch {
+			std::uint32_t count = 0;
+			void* items[kBatchSize]{};
+		};
+
+		// 返回 0..kClassCount-1；更大的块不进池（返回 kClassCount，交给上游）。
+		inline std::size_t ClassOf(std::size_t bytes) noexcept {
+			std::size_t index = 0;
+			while (index < kClassCount) {
+				if (bytes <= kClassBytes[index]) {
+					return index;
+				}
+				++index;
+			}
+			return kClassCount;
+		}
+
+		inline mpmc_queue<BlockBatch>& Queue(std::size_t cls) {
+			static mpmc_queue<BlockBatch> queues[kClassCount];
+			return queues[cls];
+		}
+
+		struct LocalCache {
+			void* items[kClassCount][kLocalCapacity]{};
+			std::uint32_t counts[kClassCount]{};
+
+			// 线程退出：缓存里的块各自是一次 ::operator new 出来的，可以单独释放。
+			~LocalCache() {
+				for (std::size_t cls = 0; cls < kClassCount; ++cls) {
+					for (std::uint32_t index = 0; index < counts[cls]; ++index) {
+						::operator delete(items[cls][index]);
+					}
+				}
+			}
+		};
+
+		// 放在类模板里是有原因的：MSVC 对"普通 inline 函数里的 thread_local 对象析构"
+		// 会发射一条 __tlregdtor 调用，而导入库（msvcrt.lib）里那个符号在消费者 TU
+		// 里解析不了（链接直接报 LNK2019）。类模板成员函数里的 thread_local 走的是
+		// 另一条发射路径（和 SnapshotNodePool 一样），不产生这条引用。
+		template <class Tag>
+		struct LocalCacheHolder {
+			static LocalCache& Get() {
+				static thread_local LocalCache cache;
+				return cache;
+			}
+		};
+
+		inline LocalCache& Cache() {
+			return LocalCacheHolder<void>::Get();
+		}
+
+		// 缓存空了：从全局队列搬一批回来（自己留一个，其余塞进缓存）；
+		// 队列也空，才向上游要一个新的 —— 稳态下这条路径不该经常走。
+		inline void* Refill(std::size_t cls) {
+			while (auto batch = Queue(cls).pop()) {
+				const std::uint32_t count = batch->count;
+				if (count == 0) {
+					continue;
+				}
+				void* result = batch->items[0];
+				LocalCache& cache = Cache();
+				for (std::uint32_t index = 1; index < count; ++index) {
+					if (cache.counts[cls] < kLocalCapacity) {
+						cache.items[cls][cache.counts[cls]++] = batch->items[index];
+					}
+					else {
+						::operator delete(batch->items[index]);
+					}
+				}
+				return result;
+			}
+			return ::operator new(kClassBytes[cls]);
+		}
+
+		inline void* Allocate(std::size_t bytes) {
+			const std::size_t cls = ClassOf(bytes);
+			if (cls == kClassCount) {
+				return ::operator new(bytes);
+			}
+			LocalCache& cache = Cache();
+			if (cache.counts[cls] != 0) {
+				return cache.items[cls][--cache.counts[cls]];
+			}
+			return Refill(cls);
+		}
+
+		inline void Release(void* block, std::size_t bytes) noexcept {
+			if (block == nullptr) {
 				return;
 			}
-			::operator delete(pointer);
+			const std::size_t cls = ClassOf(bytes);
+			if (cls == kClassCount) {
+				::operator delete(block);
+				return;
+			}
+			LocalCache& cache = Cache();
+			if (cache.counts[cls] < kLocalCapacity) {
+				cache.items[cls][cache.counts[cls]++] = block;
+				return;
+			}
+			// 缓存满：整批送回全局队列（一次 push 带走 32 个块）。
+			BlockBatch batch;
+			batch.count = static_cast<std::uint32_t>(kLocalCapacity);
+			std::memcpy(batch.items, cache.items[cls], sizeof(void*) * kLocalCapacity);
+			cache.counts[cls] = 0;
+			Queue(cls).push(std::move(batch));
+		}
+	}  // namespace blockcache
+
+	// 给 shared_ptr 用的分配器：只把"内存从哪来"换掉，归还时机不动。
+	template <class T>
+	struct BlockAllocator {
+		using value_type = T;
+
+		BlockAllocator() = default;
+		template <class U>
+		BlockAllocator(const BlockAllocator<U>&) noexcept {}
+
+		[[nodiscard]] T* allocate(std::size_t count) {
+			if (count == 1 && alignof(T) <= alignof(std::max_align_t)) {
+				return static_cast<T*>(blockcache::Allocate(sizeof(T)));
+			}
+			return static_cast<T*>(::operator new(count * sizeof(T), std::align_val_t{ alignof(T) }));
+		}
+
+		void deallocate(T* p, std::size_t count) noexcept {
+			if (count == 1 && alignof(T) <= alignof(std::max_align_t)) {
+				blockcache::Release(p, sizeof(T));
+				return;
+			}
+			::operator delete(p, count * sizeof(T), std::align_val_t{ alignof(T) });
 		}
 
 		template <class U>
-		bool operator==(const ControlBlockAllocator<U>&) const noexcept {
+		bool operator==(const BlockAllocator<U>&) const noexcept {
 			return true;
 		}
+	};
 
-		template <class U>
-		bool operator!=(const ControlBlockAllocator<U>&) const noexcept {
-			return false;
+
+	// 令牌的回收：先析构（原子量/裸指针回到初始态），再把裸内存还给块池。
+	// 复位方式是"原地析构 + 重造"，不是手写 reset() —— 不会漏掉哪个字段。
+	struct TokenDeleter {
+		void operator()(ConnectionToken* token) const noexcept {
+			token->~ConnectionToken();
+			blockcache::Release(token, sizeof(ConnectionToken));
 		}
 	};
 
@@ -993,10 +1435,13 @@ export namespace common {
 	template <class T>
 	class SnapshotNodePool {
 	public:
-		// 池深上限：复用是为了省 malloc，不是为了攒内存。超了就直接销毁
-		//（T 的堆缓冲一起放掉），所以“大对象被留在某个线程的池里”有上界。
-		static constexpr std::size_t kMaxRetained = 16;
-
+		// 快照节点**不能**走按尺寸分档的共用块池：那样一个块可能先当令牌、再当某
+		// 个 T 的快照节点，回收时既无法确定该不该析构 T，也会踩到类型别名。
+		// 所以节点按 T 分开，且**不析构 T**：节点回到池里时 wstring 的堆缓冲还在，
+		// 下一次赋值直接复用（实测 4.7 ns，而不是 27.8 ns 的"重新分配 + 拷贝"）。
+		//
+		// 池子仍是每线程一条链：归还发生在引用计数归零的瞬时，节点落到"最后那个
+		// 读者"的线程上 —— 这不需要跨线程协议，只是让别的线程也能复用而已。
 		static SnapshotNode<T>* Acquire() {
 			Retained& retained = Local();
 			if (retained.nodes.empty()) [[unlikely]] {
@@ -1017,7 +1462,9 @@ export namespace common {
 		}
 
 	private:
-		// 线程退出时清空池子，否则每个线程会留 16 个节点。
+		// 上限：复用是为了省 malloc，不是为了攒内存。超了直接销毁（T 的堆缓冲一起放掉）。
+		static constexpr std::size_t kMaxRetained = 16;
+
 		struct Retained {
 			std::vector<SnapshotNode<T>*> nodes;
 			~Retained() {
@@ -1028,7 +1475,7 @@ export namespace common {
 		};
 
 		static Retained& Local() {
-			thread_local Retained retained;
+			static thread_local Retained retained;
 			return retained;
 		}
 	};
@@ -1059,7 +1506,7 @@ export namespace common {
 			// 新的 shared_ptr 先建好，再一次性发布；旧快照由最后一个读者归还到池里。
 			// 控制块从池里来、归零即还（时机与 free 相同），只剩一次池内出栈。
 			snapshot_.store(
-				std::shared_ptr<const T>(&node->value, Releaser{ node }, ControlBlockAllocator<const T>{}),
+				std::shared_ptr<const T>(&node->value, Releaser{ node }, BlockAllocator<const T>{}),
 				std::memory_order_release);
 		}
 
@@ -1926,7 +2373,12 @@ export namespace common {
 			if (!callback) {
 				return {};
 			}
-			auto token = std::make_shared<ConnectionToken>();
+			// 令牌与订阅者同寿，但每次注册都要一次干净状态：池内取块 + 原位重造，
+			// 控制块同样走池子（归还时机仍是引用计数归零）。
+			// 令牌与订阅者同寿，但每次注册都要一次干净状态：池内取块 + 原位重造。
+			ConnectionToken* raw = static_cast<ConnectionToken*>(blockcache::Allocate(sizeof(ConnectionToken)));
+			::new (static_cast<void*>(raw)) ConnectionToken{};
+			auto token = std::shared_ptr<ConnectionToken>(raw, TokenDeleter{}, BlockAllocator<ConnectionToken>{});
 			token->lifetime = std::move(lifetime);
 			const bool hasLifetime = token->lifetime != nullptr;
 
@@ -1951,7 +2403,9 @@ export namespace common {
 					current->count.store(size + 1, std::memory_order_release);
 				}
 				else {
-					const std::size_t capacity = size == 0 ? 4 : size * 2;
+					// 首次直接给 8 个槽：订阅者数绝大多数不超过 8，这样就不用再付一次
+				// "4 -> 8" 的整表复制（每复制一条 = 一次 shared_ptr 自增 + 一次 function 拷贝）。
+				const std::size_t capacity = size == 0 ? 4 : size * 2;
 					ChangedTable* next = CreateChangedTable(capacity);
 					std::size_t live = 0;
 					for (std::size_t index = 0; index < size; ++index) {

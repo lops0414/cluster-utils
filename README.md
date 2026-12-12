@@ -16,6 +16,7 @@
 | `bench/check.cpp` | 9 项正确性回归（改性能前必须先全绿） |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
+| `docs/COST-R64.md` / `docs/COST-R66.md` | 代价回收的机制说明（R64 / R66） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
@@ -75,15 +76,18 @@ R63 用体积和一次分配换来了上面三件事，代价是 9 项回退，�
 
 **R64 已经把这些代价收回来一大半**（本机 MSVC 前后对比）：
 
-| | R63 | R64 |
-| --- | --- | --- |
-| `sizeof(Property<int>)` | 80 B | **56 B** |
-| 同值写 wstring（UI 每帧主路径） | 41.5 ns | **4.2 ns** |
-| 1 订阅者派发 | 38.2 ns | **14.5 ns** |
-| churn=512 后派发 | 38.6 ns | **14.6 ns** |
-| `Property<int>(0, onDirty)` | 50.0 ns | **17.5 ns** |
-| 注册 8 个订阅者 | 3555 ns | **2464 ns** |
+| | R63 | R64 | R66 |
+| --- | --- | --- | --- |
+| `sizeof(Property<int>)` | 80 B | **56 B** | 56 B |
+| 同值写 wstring（UI 每帧主路径） | 41.5 ns | 4.2 ns | **4.1 ns** |
+| 异值写 wstring（每次发布快照） | 104 ns | 77.9 ns | **60.0 ns** |
+| 1 订阅者派发 | 38.2 ns | 14.5 ns | 14.3 ns |
+| churn=512 后派发 | 38.6 ns | 16.3 ns | **13.8 ns** |
+| `Property<int>(0, onDirty)` | 50.0 ns | 17.5 ns | 17.2 ns |
+| 注册 8 个订阅者 | 3555 ns | 2464 ns | **1542 ns** |
 
-机制、为什么安全、以及哪 4 项**故意没拿**（RCU 快照的分配、跨线程读的拷贝、
-注册的分配、队列的 128 KB），见 `docs/COST-R64.md`。原始数据在 `results/msvc/`。
+机制、为什么安全、以及哪几项**故意没拿**，见 `docs/COST-R64.md` 与 `docs/COST-R66.md`。
+R66 把控制块内存换成"每线程缓存 + 无锁 MPMC 队列 + 单次 `operator new`"：
+块不属于任何线程、谁都能回收，归还时机仍是引用计数归零那一瞬时。
+原始数据在 `results/msvc/`。
 

@@ -93,6 +93,7 @@ def main() -> int:
     parser.add_argument("--config", default="Release")
     parser.add_argument("--build-dir", default=str(ROOT / "build"))
     parser.add_argument("--run", default=None, help="构建后运行 build/bin 下的某个程序")
+    parser.add_argument("--asan", action="store_true", help="带 AddressSanitizer 构建（定位越界/重复释放）")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -104,6 +105,12 @@ def main() -> int:
         f"-DCMAKE_MAKE_PROGRAM={env['NINJA_EXE']}",
         f"-DCMAKE_BUILD_TYPE={args.config}",
     ]
+    if args.asan:
+        # 只用来定位"哪里越界/重复释放"：ASan 下所有数字都不是性能数据。
+        configure += [
+            "-DCMAKE_CXX_FLAGS=/fsanitize=address",
+            "-DCMAKE_EXE_LINKER_FLAGS=/fsanitize=address",
+        ]
     build = ["cmake", "--build", str(build_dir), "--parallel"]
 
     for command in (configure, build):

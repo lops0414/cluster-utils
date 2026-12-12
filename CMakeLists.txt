@@ -10,6 +10,9 @@ set(CMAKE_CXX_MODULE_STD ON)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+# 生成 MAP：ASan 报的地址要能落到函数名上，否则只能靠猜。
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /MAP")
+
 if(MSVC)
 	# 源码里有中文注释，必须按 UTF-8 解析，否则 /W4 下会刷 C4819。
 	# /wd4324：PropertyChangeQueue 用 alignas(64) 隔离计数器，填充是故意的；
@@ -30,6 +33,13 @@ target_sources(utils_modules
 				modules/utils.property.cppm
 )
 target_compile_features(utils_modules PUBLIC cxx_std_23)
+
+if(MSVC)
+	# 模块里的 thread_local 对象（Cold 池、块池的每线程缓存）需要注册线程退出时
+	# 析构，那份注册代码引用 __tlregdtor，而它只在 msvcrt.lib / libcmt.lib 里。
+	# 默认库列表没有把它拉进来时，消费者 TU 一实例化那些内联函数就报 unresolved。
+	target_link_options(utils_modules INTERFACE /DEFAULTLIB:msvcrt)
+endif()
 
 # ---------------------------------------------------------------------------
 #  压测程序

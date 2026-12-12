@@ -7,6 +7,8 @@
 | --- | --- |
 | `r63-baseline-*.txt` | R63 原样（只做了构建系统迁移），作为优化的起点 |
 | `r64-*.txt` | R64：把 R63 的代价回收之后 |
+| `r65-*.txt` | R65：快照节点池 + 订阅表一次分配 + 控制块池 |
+| `r66-cost-run{1,2,3}.txt` | R66：控制块改「每线程缓存 + 无锁 MPMC 队列」 |
 
 两边都包含 `check`（9 项回归）、`bench_core`、`bench_race`、`bench_cost`
 （`r63-baseline` 那份叫 `r63-baseline-bench_cost.txt`，`r64` 那份叫 `r64-cost.txt`）。
