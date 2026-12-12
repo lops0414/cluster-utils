@@ -117,3 +117,20 @@ python3 tools/verify_queue_backends.py --compiler g++-16 --compiler clang++-21 -
   调 `_InterlockedCompareExchange128`；该 intrinsic 在 clang-cl 下需要目标支持 cx16）；
 - 32 位 x86 / ARM64 上 `__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16` 的可用性取决于目标
   （ARMv8.1 LSE 的 `casp` 才有 16 字节 CAS），届时 `is_lock_free()` 会如实报 false。
+
+## 6. 验收
+
+R70 被接受。验收标准与 R69 同一条：不看数字，看**有没有把判断责任推给使用方**。
+
+- 三条通道各自在编译期成立，不存在"看起来无锁、实际带锁"的第三态 ——
+  `is_lock_free()` 是 `constexpr`，能不能锁自由在编译期就有答案；
+- 退化有明确信号，不靠"记得加 `-mcx16`"：`is_lock_free()` 报 false、
+  `atomic_backend()` 打印实际通道、`MPMC_REQUIRE_LOCK_FREE` 可以把退化变成构建失败；
+- 算法与接口零改动 —— `push` / `pop` / `size` / `empty` 自 R66 起一行未动，这次只换了
+  "怎么原子地读写那 16 字节"；
+- 三条通道都在真编译器上跑过（MSVC 19.52、g++ 15.2.0、g++ 16.0.1、clang 21.1.8），
+  验证物是从模块里抠出来的真身，不是副本。
+
+留给下一轮的仍是第 5 节那三条。其中最硬的一条不在队列上，而在整份实现上：
+**内存序只在 x86-64（TSO）上验证过** —— 快照发布与队列共用这条缺口，换平台之前
+必须补 TSan（或 ARM64 实机）复核，否则 TSO 会替我们把 `relaxed` 用错的地方藏起来。
