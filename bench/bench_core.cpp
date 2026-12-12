@@ -2,16 +2,10 @@
 //  bench_core.cpp —— Property<T> 值模式：构造 / 读 / 写 / 订阅 / 批量
 //  每个用例都保证「条件成立」，不会触发 aver::verify 终止。
 // ============================================================================
-#include "bench_util.hpp"
-#include "property.hpp"
+import std;
+import utils.property;
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
-#include <new>
-#include <string>
-#include <vector>
+#include "bench_util.hpp"
 
 using namespace common;
 using bu::keep;

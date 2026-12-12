@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 4.5)
+
+project(property_lab LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+# 让 `import std;` 可用：CMake 负责把标准库模块（MSVC: std.ixx）先编出来。
+set(CMAKE_CXX_MODULE_STD ON)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(MSVC)
+	# 源码里有中文注释，必须按 UTF-8 解析，否则 /W4 下会刷 C4819。
+	# /wd4324：PropertyChangeQueue 用 alignas(64) 隔离计数器，填充是故意的；
+	# C4996：模块里用了 std::getenv（跨平台写法），MSVC 只是嫌它"不安全"。
+	add_compile_options(/utf-8 /W4 /wd4324 /wd4996)
+	add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
+# ---------------------------------------------------------------------------
+#  模块库：两个接口单元（utils.aver 是 utils.property 的下层依赖）
+# ---------------------------------------------------------------------------
+add_library(utils_modules)
+target_sources(utils_modules
+	PUBLIC
+		FILE_SET CXX_MODULES
+			FILES
+				modules/utils.aver.cppm
+				modules/utils.property.cppm
+)
+target_compile_features(utils_modules PUBLIC cxx_std_23)
+
+# ---------------------------------------------------------------------------
+#  压测程序
+# ---------------------------------------------------------------------------
+add_executable(bench_core bench/bench_core.cpp)
+target_link_libraries(bench_core PRIVATE utils_modules)
+
+add_executable(bench_race bench/bench_race.cpp)
+target_link_libraries(bench_race PRIVATE utils_modules)
+
+add_executable(bench_cost bench/bench_cost.cpp)
+target_link_libraries(bench_cost PRIVATE utils_modules)
+
+add_executable(check bench/check.cpp)
+target_link_libraries(check PRIVATE utils_modules)

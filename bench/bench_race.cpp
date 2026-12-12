@@ -5,15 +5,10 @@
 //   1) 读者在写压力下 PeekCopy() 的吞吐，以及**读到 T{}（读失败）的次数**；
 //   2) 多写者同时写同一个 Property 时，写者令牌 CAS 的争用代价。
 // ============================================================================
-#include "bench_util.hpp"
-#include "property.hpp"
+import std;
+import utils.property;
 
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <string>
-#include <thread>
-#include <vector>
+#include "bench_util.hpp"
 
 using namespace common;
 using bu::keep;
