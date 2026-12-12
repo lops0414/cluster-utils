@@ -1,0 +1,19 @@
+
+### 组 Q1：Post / Drain 基本吞吐
+case                                                      ns/op     Mops/s  note
+构造 + 析构 PropertyChangeQueue                    2933.624        0.3  初始化 2048 个槽位
+Drain 空队列                                           7.582      131.9  
+Post 1 条（内联槽位，零分配）                 36.238       27.6  每帧一条的典型情况
+Post 1 条 + Drain 1 条（成对）                     36.227       27.6  
+Post 满 2048 后继续 Post（拒绝路径）            6.947      143.9  满队列直接拒绝，不做任何分配
+Cancel(id)（每次一个 CancelNode 分配 + CAS）     29.965       33.4  
+
+### 组 Q2：带 sink 的批量派发
+case                                                      ns/op     Mops/s  note
+Post 512 条 + Drain（sink 回调，摊到每条）     27.759       36.0  每条 = Post + 1/512 次 Drain
+Post 512 条 + Drain（直接 DispatchNow，摊到每条）     28.026       35.7  
+
+### 组 Q3：4 生产者 Post / 1 消费者 Drain（MPSC 实测）
+producers=1: 14.05 M成功/s   attempted=14.05M   posted=400000 drained=400000 rejected=29654
+producers=2: 8.97 M成功/s   attempted=8.97M   posted=800000 drained=800000 rejected=178825
+producers=4: 4.89 M成功/s   attempted=4.89M   posted=1600000 drained=1600000 rejected=1347794

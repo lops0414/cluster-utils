@@ -1,0 +1,4 @@
+--- (1) 原版 aver.hpp（失败路径内联） ---
+(1) 原版 aver.hpp get=  4.93 ns   StoreSilently=  5.16 ns   CommitPending=  5.42 ns
+--- (2) 冷路径外提 aver_fast.hpp ---
+(2) 冷路径外提 aver_fast.hpp get=  1.09 ns   StoreSilently=  1.12 ns   CommitPending=  5.43 ns

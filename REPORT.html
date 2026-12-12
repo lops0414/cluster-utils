@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html data-page-node-id="qe50VlOr4hh1IWcM5c3tDD" lang="zh-CN">
+<head data-page-node-id="RXI05lrWKbveAj4PfKNVMN">
+<script data-page-node-id="nAWxnyMncevdYvTpf3KS3u" src="/page/page_comm/inject.js"></script>
+<meta data-page-node-id="P1UhUsBon3F3pyyq8F1Vxk" charset="utf-8">
+<meta data-page-node-id="5inSmNcj7Huq2prNsdvE5q" content="width=device-width, initial-scale=1" name="viewport">
+<title data-page-node-id="kDwf64El7NF9jQ5IT1pp7n" data-pnid-children="ezcXiutpIPCFDxcmHsgGKv">utils.property 全接口压测与逐层解剖</title>
+<style data-page-node-id="k3kzHMKBJtove70FA2eor0" data-pnid-children="P05i2ZwtVXCCrnQ2bJXc8u">
+:root{
+  --bg:#fbfaf7; --panel:#ffffff; --ink:#191817; --muted:#6d6a64;
+  --line:#e4e1da; --accent:#a4342a; --accent2:#1f5f8b; --ok:#2c6b4a;
+  --warn:#b8791a; --code:#1d1d20;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:920px;margin:0 auto;padding:56px 24px 120px}
+header{border-bottom:1px solid var(--line);padding-bottom:28px;margin-bottom:40px}
+h1{font-size:31px;line-height:1.3;margin:0 0 12px;letter-spacing:-.3px}
+.sub{color:var(--muted);font-size:15px;margin:0}
+.meta{display:flex;gap:18px;flex-wrap:wrap;margin-top:18px;font-size:13px;color:var(--muted)}
+.meta b{color:var(--ink);font-weight:600}
+h2{font-size:23px;margin:52px 0 6px;letter-spacing:-.2px;padding-top:10px}
+h2 .n{color:var(--accent);font-variant-numeric:tabular-nums;margin-right:10px;font-size:19px}
+h3{font-size:17px;margin:32px 0 8px}
+h4{font-size:15px;margin:22px 0 6px;color:#33312d}
+p{margin:10px 0}
+ul,ol{margin:10px 0;padding-left:22px}
+li{margin:5px 0}
+code{font:13.5px/1.5 "SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  background:#efeee9;padding:1.5px 5px;border-radius:4px;color:#3a3833}
+pre{background:var(--code);color:#e6e4df;padding:16px 18px;border-radius:9px;overflow:auto;
+  font:13px/1.62 "SF Mono",Menlo,Consolas,monospace;margin:14px 0}
+pre code{background:none;padding:0;color:inherit;font-size:13px}
+.lead{font-size:17px;color:#33312d}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:20px 22px;margin:22px 0}
+.panel h4{margin-top:0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:700px){.grid{grid-template-columns:1fr}}
+.kv{font-size:14px}
+.kv b{display:block;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600;margin-bottom:3px}
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:14px}
+th{text-align:left;font-weight:600;color:var(--muted);font-size:12.5px;letter-spacing:.03em;
+  border-bottom:1px solid var(--line);padding:7px 8px;white-space:nowrap}
+td{padding:7px 8px;border-bottom:1px solid #f0eee9;vertical-align:top}
+td.barcell{width:150px;padding-top:12px}
+td.num{text-align:right;font-variant-numeric:tabular-nums;font-family:"SF Mono",Menlo,monospace;font-size:13px;white-space:nowrap}
+tr:hover td{background:#faf9f6}
+.bar{height:9px;border-radius:5px;background:linear-gradient(90deg,#d8d4cb,#c9c4b9);min-width:2px;display:inline-block;vertical-align:middle}
+.bar.hot{background:linear-gradient(90deg,#e0a49c,#c46356)}
+.bar.ok{background:linear-gradient(90deg,#9dc4ad,#5f9b78)}
+.tag{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:20px;letter-spacing:.02em}
+.tag.fatal{background:#f7e3e0;color:#8e2a1f}
+.tag.warn{background:#fbeed2;color:#8a5a10}
+.tag.note{background:#e3ecf4;color:#1f5175}
+.tag.good{background:#e0efe6;color:#2a6245}
+.finding{border-left:3px solid var(--accent);padding:2px 0 2px 16px;margin:26px 0}
+.finding.warn{border-color:var(--warn)}
+.finding.note{border-color:var(--accent2)}
+.finding h4{margin:0 0 6px;font-size:16px}
+.finding .what{color:var(--muted);font-size:13.5px;margin:0 0 8px}
+figcaption{font-size:13px;color:var(--muted);margin-top:8px;text-align:center}
+figure{margin:22px 0}
+.callout{background:#f6f3ec;border:1px solid #e8e3d7;border-radius:9px;padding:14px 16px;font-size:14.5px;margin:16px 0}
+.callout b{color:#8a5a10}
+hr{border:0;border-top:1px solid var(--line);margin:40px 0}
+.small{font-size:13.5px;color:var(--muted)}
+.toc{columns:2;column-gap:28px;font-size:14.5px}
+@media(max-width:700px){.toc{columns:1}}
+.toc a{color:var(--ink);text-decoration:none;display:block;padding:3px 0;border-bottom:1px dotted transparent}
+.toc a:hover{color:var(--accent);border-color:var(--line)}
+a{color:var(--accent2)}
+.diagram{background:#fff;border:1px solid var(--line);border-radius:11px;padding:8px}
+</style>
+</head>
+<body data-page-node-id="4R9G1iNtFHJKEqDbpA2dOx">
+<div data-page-node-id="7sF2fUIXRRj3zJKGK77EDv" class="wrap">
+
+<header data-page-node-id="3GDSPE3FjVXWksZoJgWeGv">
+  <h1 data-page-node-id="t15O9cvcvvOaY7y17eXnIU"><!--pnid:QU03ZRb0EPgK3tUEBrXIAk-->utils.property：全接口压测与逐层解剖</h1>
+  <p data-page-node-id="NlAhNgjsj7Wbh0unkUT6xa" class="sub"><!--pnid:U0bfLozR96oZGu81Tw8SLZ-->一个把「值容器 + 跨线程同步 + 观察者 + 帧合并」塞进同一个模板的 Property 实现 —— 它做了什么、怎么做的、每处设计的真实代价。</p>
+  <div data-page-node-id="NxAMhz93SumtkZX9X4JuhF" class="meta">
+    <span data-page-node-id="a8mN7udYLNDDmvgNjMXWqM"><!--pnid:f2StYnnZI6sJqyPrOavlCK-->代码 1740 行 · 2 个模板 · 约 40 个公开接口</span>
+    <span data-page-node-id="iRSeESN30s9zItPuyVR2nD"><b data-page-node-id="4J5L4OSQyEmkQGgVTAqQ25"><!--pnid:kgFDCO5eD3bUZSBQls9TCV-->环境</b><!--pnid:Y4N8q0gWeV3MIKQDjzEnNm--> AMD EPYC 9K65 / 5 vCPU 容器 · GCC 13.3 · -O2 · libstdc++</span>
+    <span data-page-node-id="pY7pJed9ZNW4uRdKWYRCYI"><b data-page-node-id="8PiDtm7SBt5K1Xf1icm0wG"><!--pnid:V43BAOQ3MbMck5NaqMfw6i-->方法</b><!--pnid:bV5o9dmiMEGAixKNidEOdu--> 中位数 × 7 轮 · 防 DCE · 容器内抖动 ±10~20%</span>
+  </div>
+</header>
+
+<div data-page-node-id="HmTVyYYZ1tiZPop1EM9Xm5" class="panel">
+<h4 data-page-node-id="G3ljB6q43dlJ5SVWQ5qxNX"><!--pnid:5uJ8D9X25BCTtEfNw0TLBf-->先看结论（5 条）</h4>
+<ol data-page-node-id="8WsmTJp1WNcGeP4e4z38C6" style="margin-bottom:0">
+<li data-page-node-id="T7KMjlftC4JAH5Vp40TC94"><b data-page-node-id="WX4tdgaOzCeBgHOgEgr4Q4"><!--pnid:LLAJDEF7t4iII0snDvIqYj-->跨线程读会拿到默认值。</b><!--pnid:2cmO0mqRFBvEOcVL4yqqSY-->当写线程高频写 <code data-page-node-id="329Np3Kd8EHX5wTxsyRLhD" data-pnid-children="s2chlfujQ8sz6cUnKDy4Nl">wstring</code><!--pnid:HyK3bnCo8BbDMmupLW9qZv--> 时，<code data-page-node-id="SXHA4RoV30A3495IMxhxTt" data-pnid-children="cqNeua5ikbR40qetVHKnh9">PeekCopy()</code><!--pnid:Q7yVqpvObLo77M02fiUbEz--> 有 <b data-page-node-id="uBD7APzkHrXs7aSvAacYl2"><!--pnid:WKK3Tg84R5O2rtpylkIVFy-->88%~99%</b><!--pnid:Gt9rJBYX7Bw6qmSNqd8DKR--> 的概率返回空串 <code data-page-node-id="b5zfbBFtgxNEgTry8fLovG" data-pnid-children="oJxEvlveZY8fefRqT7RLZ3">T{}</code><!--pnid:pBuXjugaCXGyXNMHAGpAGF--> 而不是真实值 —— 注释承诺的「回落上次快照」并没有实现。</li>
+<li data-page-node-id="HopU6ZF4bFS5IHOmZRbGTr"><b data-page-node-id="GzQEXbNEePVM8nNgAPVqtz"><code data-page-node-id="Tk2pZnZK2bwGGbRZfKOhLx" data-pnid-children="Fe8ih3oCwBmDl2ahDuI4DB">Get()</code><!--pnid:InoxdpuzqkyzsXHbpDoGDh--> 不是零成本。</b><!--pnid:9cM1jDq0pbH4rERhi4SuyB-->实测 4.9 ns，而裸读一个 int 是 0.27 ns。原因是 <code data-page-node-id="Y0owc9DAlIrRwSngptFnf6" data-pnid-children="4COq4kmx5gVNyM6gYjs65E">aver::verify</code><!--pnid:uVKF17azWIIR5hNg4hMI8N--> 把整条失败路径（含 <code data-page-node-id="bPQGAl75bWCImylKAWsBmx" data-pnid-children="n9YinGxu72Ied61ngAkKe7">std::cerr</code><!--pnid:oPVAXcTla5x3cNPoCYg8d6--> 链）内联进了 <code data-page-node-id="98FKIVYp4pNSkDThBLN4XD" data-pnid-children="HZ7NqxYA87YjQw6bUIYLbK">Get()</code><!--pnid:ikNscnmnejL6ov7IOWUqWO-->，函数体从 68 字节涨到 347 字节。</li>
+<li data-page-node-id="3AuJvcCVie6SSKqt4Hgn4b"><b data-page-node-id="RT5L4qcnqxIK9SA5hTFQhv"><!--pnid:b6TDxW6hnddFjTHQAwr3qa-->订阅槽只增不减。</b><!--pnid:ihTVVI3yVaBjqX66SPQFYB-->反复注册/断开 512 次后，一次普通赋值从 30 ns 涨到 <b data-page-node-id="piaY9Kzy0sqIKBshmCws1W"><!--pnid:tYGgamtxVSFb9YyJsvNVfr-->1133 ns</b><!--pnid:WBoFSCJu6xUL7aXcqMY24q-->（38 倍），且永不恢复。</li>
+<li data-page-node-id="wQPOmzjXWOHDZWOyivV2gO"><b data-page-node-id="ZIapToBqq1VIsdL5w9ceaI"><!--pnid:GY1f10d8uhsLNr4zbUH9hl-->派发很贵。</b><!--pnid:TZxk9elntGJWZxuHgnJrFA-->每多一个订阅者，一次写多花 ~9 ns（<code data-page-node-id="ErQe8Fdjs6jZ2RSiHkjrsw" data-pnid-children="l0ncOjVOgM8IwTrnBexc4y">shared_ptr</code><!--pnid:rJxmB2xl3iMUVbn7gp7xS1--> + <code data-page-node-id="n1gPz2XPi1GtIw4AZa932M" data-pnid-children="aKWAfDvWECAgNzvS9VfgM5">std::function</code><!--pnid:Xlfpyi0UXyyPYXUHDmh48A--> 各拷贝一份）；队列派发每条 42~75 ns（一次 <code data-page-node-id="DyylcfkxIPdvLmJ8jqzKW9" data-pnid-children="BuRx8iseHrfxDuioWYmbZT">make_shared</code><!--pnid:YPTwyfYEw8hjGea0OEGU8R-->）。</li>
+<li data-page-node-id="EkLvNgdHih6aeUeOZPEuCv"><b data-page-node-id="Q46wcA2v1kA8tIpZ2YawLl"><!--pnid:gF1w8Bxaz8ogkW0KOJ5E4e-->对象很大。</b><code data-page-node-id="ezvdTw3Y99rOOdrCZeuETr" data-pnid-children="NppnploIg8c27M5Ixjog3f">sizeof(Property&lt;int&gt;) == 208 B</code><!--pnid:nQYRsqI9RWuVm2NuFymNFD-->，其中 64 B 是两个几乎永远为空的 <code data-page-node-id="wDbYYX8q5gFmRux0JXfW4U" data-pnid-children="kJYhqgFe7yASPSjS6iQ01T">std::function</code><!--pnid:qRNJocL1TDrDSUs0hDHwOf-->。</li>
+</ol>
+</div>
+
+<h2 data-page-node-id="dH2U6uFkeRrREnWnsrnOIG"><span data-page-node-id="dxECt9ipw6Txmnu79AQ9b9" class="n"><!--pnid:fbCifIdHKWQ1xtkB5rLfZv-->01</span><!--pnid:ZILDBFQWodQQDUaJbfwLlE-->这文件在干什么</h2>
+
+<p data-page-node-id="ByHkBnxOEngdsAjhg3rmlo" class="lead"><!--pnid:ZwnLiewQtHdBJHl8ZvA5NZ-->一句话：它要在 UI 框架里同时扮演 <b data-page-node-id="t6afiOBVMNaAhQSFDhT6JO"><!--pnid:SLPygm0flXlkIFSW6mjYEu-->值</b><!--pnid:sbgRIomCpO0CwfPrGDtphY-->、<b data-page-node-id="PpKQz3KJW64xDrHT1qg3K4"><!--pnid:6FGirzBtotG9eTrrD9cEhM-->线程安全的信箱</b><!--pnid:15y34tLE1PgsY5LQWaBvsN-->、<b data-page-node-id="L59ytyj2lLDWuEevvN5EeD"><!--pnid:sDBZyL2yy4r4RSIhd2IFay-->发布订阅中心</b><!--pnid:afbcuo6VgIt56rVaxNvrwq-->、<b data-page-node-id="UZKhYgd8BBM1kxz9VGjeHV"><!--pnid:0d5qvvajTG8ScCUNWGKNfp-->帧合并器</b><!--pnid:rokHbjiogra4dMkTDo6SMg--> 四个角色，并且让用户只写 <code data-page-node-id="atCgzGgIqzi8gCJmbbMvdr" data-pnid-children="XS3AbD3yYouy4eAzMK9D4K">p.text</code><!--pnid:YvJeFmdPI4xmSm8rmlBxDR--> 就够了。</p>
+
+<p data-page-node-id="nt9l0AbOvfLjCmgVvt5c9I"><!--pnid:0cQnfkuX2MumK1uZ8WrJEA-->把需求摊开看，一个「属性」在 UI 里要满足这些互斥的诉求：</p>
+
+<table data-page-node-id="ulSO0KmyCaKsVovYFIYGXq">
+<tr data-page-node-id="LAPgy5hO0eDwhuegTFY8LT"><th data-page-node-id="LfPL4d4f5qsvMQRGYr2DeM" style="width:26%"><!--pnid:UnxkwSzkq0eTcuidIUk4kK-->诉求</th><th data-page-node-id="t2DPC7OsK5zvzcj2AJLfLx"><!--pnid:jaYubA0oKzLwrvG6UcWZ4N-->为什么难</th><th data-page-node-id="8nSiRHsmXTsz0XISNzGVjJ" style="width:30%"><!--pnid:8KFt14Br1tT0afktyT0kXF-->本实现的手段</th></tr>
+<tr data-page-node-id="4X9YAniW5dfkrx6bhmmOib"><td data-page-node-id="0CxXuQ7hNYWk87vGmy7LRO"><!--pnid:zLG9ixY9afgxZ8Oxhs8vC8-->渲染线程要能零拷贝读</td><td data-page-node-id="g9Oq4vS8RaejcdtTH9NfPh"><!--pnid:qz9ipsYAbSydAIIBXHh4tD-->每帧读几百个属性，拷贝字符串就是灾难</td><td data-page-node-id="wQpx6S3vtFLY33RZqwSQG7"><code data-page-node-id="OUWWEeKSzkqu7XViLqjSLd" data-pnid-children="4ANjxqV4eNH0zdvL8LULRy">const T& Get()</code><!--pnid:i7YrtgjudWQTIxAGLj2PH9--> 直接返回成员引用</td></tr>
+<tr data-page-node-id="QxbsiqQaaAkDN2umKB4YSu"><td data-page-node-id="c9bcWVen3D0qQjGOKwcsDp"><!--pnid:Di4XwEbrdrQlpkUsXSIY4H-->输入/动画线程要能写</td><td data-page-node-id="4R6yoyXEoKxMTPlOdrg5Jc"><!--pnid:ISPGoMamHoCDj8b7hqXkLw-->写的同时渲染线程在读，不能撕裂</td><td data-page-node-id="yFNz0NAT5KGe63aVEwQR0C"><!--pnid:Ja5jwCUGhTDqKMsbcgkP0n-->≤8B 用 <code data-page-node-id="EVfvIGHBvy06ggxq4SNa4Z" data-pnid-children="jpP8sJeKZilrpYeCJmnFpy">atomic&lt;T&gt;</code><!--pnid:NYdjYu2Vb6TEpi2sGq5KVv-->；大的用 seqlock 双槽</td></tr>
+<tr data-page-node-id="Fk8fXwjtJyKirJEzfL8bfp"><td data-page-node-id="S7Ua4W4gK2rcOe65pgtOS6"><!--pnid:BjcFBK1nzaQvWYxuFEvzOb-->变了要通知别人</td><td data-page-node-id="D05A9x11169KraoSwcWhgb"><!--pnid:1ek5RrUTwdVfeFtmdUfbo6-->订阅者数量不定，还要能安全注销</td><td data-page-node-id="1jd4Maje3zS4aRlJFLi2RP"><!--pnid:Lm7Q1vS6Qqi8S2gBFKbHwE-->8 个内联槽 + 溢出堆链；<code data-page-node-id="Yr0ThTSJL1zJFn5vk17Wdr" data-pnid-children="tbsL9PjzwKkdsGeUmd4QSh">Connection</code><!--pnid:ez6YjoO1tp6Lca07gkTywH--> 析构自动断开</td></tr>
+<tr data-page-node-id="Hz2cYOPPaAObmKAFCJ6bgm"><td data-page-node-id="zCZjSZZsgEEZt19IAc6ubT"><!--pnid:MinRDjd63auNnku1pTOVMM-->一帧改十次只能刷一次</td><td data-page-node-id="op3T4s3yLEkObsMkwRF82y"><!--pnid:LdrHIthslwXfzLe5imu2Mv-->每帧最后统一派发，避免递归重入</td><td data-page-node-id="OmDfkdbWyUPQUYVZhHNgDY"><code data-page-node-id="zpI0guMgH48foVbs7p9aVK" data-pnid-children="4jutDcbwfArsEhqHM5Gi8W">PropertyChangeQueue</code><!--pnid:DFIg5NDUYpDRKw1Y1ZE8N8--> + 帧尾 <code data-page-node-id="OtpP9QD4RwobYYpn3IY4XZ" data-pnid-children="zBAWGv7JqiCNlqHSEMajyF">Drain()</code></td></tr>
+<tr data-page-node-id="pdxB6kw7SrbPwARwEi9DYC"><td data-page-node-id="SB3v5MptEK5z1weyHrZ50L"><!--pnid:DMiPp8GCh3rCUjZFWHzf7D-->订阅者先死，回调后到</td><td data-page-node-id="LdpBvrBZhNmRjrq6Zuq20Q"><!--pnid:gf6Tt2rovaqoFMsC7Y8h7D-->悬垂指针 / 回调里析构自己</td><td data-page-node-id="vZaFtn9RUcTO5TeXeGzRfu"><code data-page-node-id="OVTXSUvrFd0unz0BRS4H9Y" data-pnid-children="q038PrgmF9MP3038fJOJS5">LifetimeToken</code><!--pnid:Y0ZXMdcWcb96rTBPAxYirX--> + <code data-page-node-id="dyJSe6hLtjowIo50JZuInz" data-pnid-children="fnq4lVCBVpxMlUF2CYO2H2">inFlight</code><!--pnid:2DFv0s3QK9AFdKkwrX9Dwz--> 计数</td></tr>
+<tr data-page-node-id="LUs5HEP9S1aj6RR48316tz"><td data-page-node-id="7lRpVE6YLIG2Eu9IE5ay4f"><!--pnid:PZU3LMMIEaz1CokvwkGXiE-->有的属性不存值，只转发</td><td data-page-node-id="mLkEOUBkDa7YCNoAbyKYSG"><!--pnid:KEcK443TxiJyOoUtu0neAx-->同一个名字要能表达「我拥有」和「我转发」</td><td data-page-node-id="77B9r716uwnvCiRUG7pD8X"><code data-page-node-id="HJsdcc35s6k7b4Dz3UYTb8" data-pnid-children="UzKNq3lgjfzIGIQNEYtGJD">Property&lt;T&gt;</code><!--pnid:VpwLG23ZzGLyjMHaoIOHuU--> / <code data-page-node-id="3IxCROsF9ZewsVn4zHlqnY" data-pnid-children="obGt715n6ihypZM3He9Yuy">Property&lt;T&amp;&gt;</code><!--pnid:jaOYtbDv2AtZzjuf0dzQNG--> 两个偏特化</td></tr>
+</table>
+
+<p data-page-node-id="oBJF4ftWU8LB1ZkvHtDNVu"><!--pnid:sXuf1wd4jm0U1smapZDTwu-->这六个诉求被压进一个类模板，代价就是 208 字节的对象和一条又长又分叉的写路径。下面逐层拆。</p>
+
+<h2 data-page-node-id="PqgZPaiOamEjsr33kKGhQR"><span data-page-node-id="s5VJAKsMFCKtV29T7zfiY3" class="n"><!--pnid:a1zz2nOiCMBQ0vg8v5Mfbq-->02</span><!--pnid:icXkF6vv3B5ZcbN2VbC7Ma-->六个机制，逐层拆</h2>
+
+<h3 data-page-node-id="pMKLvT2tQ9xR4CmdlMvP00"><!--pnid:gFmF27DNJLGRnGY5uc4wRP-->2.1 为什么是「一个名字、两个模板」</h3>
+
+<p data-page-node-id="7yTAKoH0x72BUFVYm5Rgld"><!--pnid:0DUXHCjCzkpukPekkrHI4v-->文件开头解释得很清楚，但值得翻译成人话：</p>
+
+<pre data-page-node-id="aZlrkZci3SllM5X8YVVpal"><code data-page-node-id="AAHbW8WrvDC2L2Y3cfOizJ" data-pnid-children="8LaOJH8WjaYsy3koHaytah">Property&lt;std::wstring&gt;  text;   // 我拥有这个值：存起来、能订阅、能跨线程
+Property&lt;std::wstring&amp;&gt; alias;  // 我在转发：不存值，只调 getter/setter</code></pre>
+
+<p data-page-node-id="rtiWDsg8pPpRzXYeSMLuRS"><!--pnid:DMNktHLO7zKyTrTdgRF3fd-->它们共用一个名字，是因为调用方写 <code data-page-node-id="Vi1MypH5kyV0vceOAKZVH3" data-pnid-children="MibiycnXBsj79yrxaH4LCL">p.text</code><!--pnid:IdKTt3IUh4mHQASNGi0AOf--> 时不该关心底层是哪种。实现上靠偏特化分流（第 841、1511 行）：</p>
+
+<ul data-page-node-id="sEipVMSLUWo2VvBGGBLD6f">
+<li data-page-node-id="vROAcQU8XOItY0Gra9wVxS"><code data-page-node-id="dc6gfcl0mNerN2sgECEztO" data-pnid-children="pekq8hxmZAv75MOMNBX31y">Property&lt;T, false&gt;</code><!--pnid:1xZGjkTvXPHMDWgNA8yZwQ-->：值模式。有 <code data-page-node-id="xt2vfg7W6F7WDQxf5DLYCY" data-pnid-children="aycAntR5gbSGko017qsPQW">committed_</code><!--pnid:HFKqNRIZ1pY1f2rIOVfdSw-->、有槽、有订阅表。</li>
+<li data-page-node-id="LHLi8dDESlrFvyVycG6nfb"><code data-page-node-id="1kSDPxkD7Bntq2pWO4W9GM" data-pnid-children="aCKxMLiftvnDYQZRpsQ0zs">Property&lt;T&amp;, true&gt;</code><!--pnid:fkVag9awfkd5TGY0YocWvy-->：视图模式。只有两个 <code data-page-node-id="3nkCNksQa4G0VgxWK1ImN5" data-pnid-children="ohuwcO5rEqnA9vz1N5oPdB">std::function</code><!--pnid:K0ICCv8QkKr6vmuBl4JTiX-->（getter/setter）和一个拦截器。</li>
+</ul>
+
+<p data-page-node-id="WCEh1qmuTY1jAe63UtfAP9"><!--pnid:yjjSaXxVK9Awxj0AqRzlWX-->注意注释里那条 MSVC 经验（第 837 行）：<b data-page-node-id="TTDiBAfjeGr1KEgBb1jL8p"><!--pnid:UXCoyARwjI15VSuSomIHnr-->带约束的主模板 + 无约束的偏特化会被忽略</b><!--pnid:NtXaR9QFrpf9gX6y5Bv49P-->，所以主模板只声明，两种形态各自写完整定义。这是踩过坑才会留下的注释。</p>
+
+<h3 data-page-node-id="AC9G3Oxl6Bx1HSsVTXl7rc"><!--pnid:sXDrVZW2eBHz2Wq7DPG0q4-->2.2 值模式的三层存储</h3>
+
+<figure data-page-node-id="WQEcw0PyiMGNbTLSKgCvhE" class="diagram">
+<svg data-page-node-id="SJyORgZjDlVho8jXbcQFgk" font-family="-apple-system,Segoe UI,sans-serif" viewBox="0 0 860 244" xmlns="http://www.w3.org/2000/svg">
+  <defs data-page-node-id="89zzYlxqCOkVd0uf0OkFbY"><marker data-page-node-id="9sKxGuvYW3qJTSX44XTfpi" id="ar" markerHeight="9" markerWidth="9" orient="auto" refX="8" refY="3">
+    <path data-page-node-id="cja5K2gzftOkLPw11I3L3i" d="M0,0 L0,6 L8,3 z" fill="#8d8981"/></marker></defs>
+  <rect data-page-node-id="vs6jjiopjFWMSo0JdMRJYM" fill="#f4f1ea" height="54" rx="8" stroke="#d9d4c8" width="186" x="10" y="22"/>
+  <text data-page-node-id="7fPqu1OVVvcEr5LmFXpNRd" fill="#2b2a27" font-size="13" text-anchor="middle" x="103" y="45"><!--pnid:WVMttkE5ihKv1NTzqqCKvr-->写入一个 T</text>
+  <text data-page-node-id="jTJat9bzsOJgSfEUVOyo1V" fill="#6d6a64" font-size="11" text-anchor="middle" x="103" y="64"><!--pnid:mhqFdgXYjqUJCiOVZAXE9L-->operator= / Mutate</text>
+
+  <path data-page-node-id="hJv3QaiWK1IKcu1iK7ILvd" d="M196 49 L250 49" marker-end="url(#ar)" stroke="#8d8981" stroke-width="1.2"/>
+  <rect data-page-node-id="E4kHtjxCPK4BA40f2JYtCk" fill="#fff" height="64" rx="8" stroke="#d9d4c8" width="248" x="252" y="18"/>
+  <text data-page-node-id="QB7eQ4ChMmpXdzqp9mgAxM" fill="#2b2a27" font-size="12" text-anchor="middle" x="376" y="40"><!--pnid:HfU1mlzV5a88xde9rOns9y-->sizeof(T) ≤ 8</text>
+  <text data-page-node-id="qjAPZ1dlprZMqaFLzZWBd7" fill="#2b2a27" font-size="12" text-anchor="middle" x="376" y="57"><!--pnid:zGiN0SQF8qFcviE3dflPyw-->且 trivially copyable ?</text>
+  <text data-page-node-id="wGSxCJRKtaaMJDlAS09Rn6" fill="#6d6a64" font-size="10.5" text-anchor="middle" x="376" y="73"><!--pnid:nfR3cqMKR9Lni8urgoG3Ba-->kAtomicValueSlot&lt;T&gt;</text>
+
+  <path data-page-node-id="G6dtiO7rnZGX5IvFBBNEfE" d="M500 34 L552 22" marker-end="url(#ar)" stroke="#8d8981" stroke-width="1.2"/>
+  <text data-page-node-id="8k3hqpwZPpC5tGwsJyabgJ" fill="#2c6b4a" font-size="11" x="516" y="20"><!--pnid:DcGSdpUi1lUXAqv0Xpj4p4-->是</text>
+  <rect data-page-node-id="6fcVBmkiczUeodv69UEB5G" fill="#eef5f0" height="44" rx="7" stroke="#bcd8c7" width="292" x="554" y="2"/>
+  <text data-page-node-id="lU1zWoN1NxxPptmEAH1d2j" fill="#245740" font-size="12" text-anchor="middle" x="700" y="21"><!--pnid:QhV2EtR5fGgzzy8TfTC5pw-->std::atomic&lt;T&gt; 单槽</text>
+  <text data-page-node-id="TGnHiwLqkyE3lxQSHORO2f" fill="#4a7a60" font-size="10.5" text-anchor="middle" x="700" y="38"><!--pnid:YLc9KQj6jedHtL8bhBLhRP-->无锁、无重试、读永不失败</text>
+
+  <path data-page-node-id="nNfvtORqA6gRvbDF87oFgN" d="M500 68 L552 82" marker-end="url(#ar)" stroke="#8d8981" stroke-width="1.2"/>
+  <text data-page-node-id="gaUbafby03mwl9tzPeG1fd" fill="#a4342a" font-size="11" x="516" y="92"><!--pnid:Fe8N7XFTHomExMi5mFOBlU-->否</text>
+  <rect data-page-node-id="iiH8ooIBYq7pleVcIelwFj" fill="#fbf0ee" height="44" rx="7" stroke="#e2c0b9" width="292" x="554" y="62"/>
+  <text data-page-node-id="Ib2PzE0wggMs3MUU3WtZ5Q" fill="#7d2b21" font-size="12" text-anchor="middle" x="700" y="81"><!--pnid:LMS6xCtc3zeVdOttf8SKkF-->SeqValueSlot：seq + 双槽</text>
+  <text data-page-node-id="dkAuq0CaCcNE34f2fEEVbX" fill="#a4544a" font-size="10.5" text-anchor="middle" x="700" y="98"><!--pnid:owoklqvvRcEb6g3Y8maHqs-->写者 CAS 令牌，读者最多重试 3 次</text>
+
+  <rect data-page-node-id="6GkjUgxgqKuCtttiaXwJdu" fill="#f7f6f2" height="46" rx="7" stroke="#e4e1da" stroke-dasharray="4 3" width="836" x="10" y="126"/>
+  <text data-page-node-id="mY5Y4dGczrMvZPyMn6Yv5Z" fill="#2b2a27" font-size="12" x="26" y="146"><!--pnid:e783Omn90ZLfqQUA7zigIh-->另有 <tspan data-page-node-id="RYNgS1c0adNGsItlAvhCJ1" fill="#a4342a" font-family="monospace"><!--pnid:NbKK0V4nnx7xxwnwOxyEjr-->committed_</tspan><!--pnid:VDwmM60SfrdLfIctJj6Ift-->：宿主线程的快照。</text>
+  <text data-page-node-id="Wsd59J20ukdPI2REawMxe7" fill="#6d6a64" font-size="11" x="26" y="164"><!--pnid:KbfMcfl7DX5Z57WYD19wpA-->Get() 返回它的引用（零拷贝）；跨线程写只更新槽，等宿主线程帧首 CommitPending 再搬进 committed_。</text>
+
+  <rect data-page-node-id="0uQPulDkAA8HlcsGYOZxV0" fill="#fff" height="46" rx="7" stroke="#e4e1da" width="836" x="10" y="190"/>
+  <text data-page-node-id="w3o2IoOeWXrKBkNgBbddtY" fill="#2b2a27" font-size="11.5" x="26" y="210"><!--pnid:iEl9qbi1ZGjz9Dvmn9FjPZ-->实测：<tspan data-page-node-id="zm1MYWUsyijncpgMyYWh1s" font-family="monospace"><!--pnid:mosqFbVm9XtE36EZM32Mmd-->atomic&lt;int&gt;</tspan><!--pnid:pR79I96GVeD4zUx4jYmXqG--> 槽 4 B，<tspan data-page-node-id="ZG6ekU7R1OybEUMeXxfeGx" font-family="monospace"><!--pnid:gmqiz3lUBhv117ob1p0mJN-->SeqValueSlot&lt;wstring&gt;</tspan><!--pnid:tu0HXKANPlrid4BQMM0CQh--> 约 80 B（seq 8 + 两个 string 各 32）。</text>
+  <text data-page-node-id="ZSS0b9yK5kL8VaMdrJutr5" fill="#6d6a64" font-size="11" x="26" y="228"><!--pnid:uvmLjzoBOa1qc13Yoisp2r-->所以 <tspan data-page-node-id="1g37YVO5bpwymY9qsO1TVt" font-family="monospace"><!--pnid:x3K6hhT40inNN9KWrOFzqy-->Property&lt;int&gt;</tspan><!--pnid:QaXnArlXgk1hQHGLNxahCX--> 占 208 B，<tspan data-page-node-id="XBXnblBJacTkn1dYMKnyIs" font-family="monospace"><!--pnid:AGaNGxxJ2kaE0QeMmvXuzX-->Property&lt;wstring&gt;</tspan><!--pnid:mNmQTZ1xzASjSQiFZFMG6s--> 是 304 B。</text>
+</svg>
+<figcaption data-page-node-id="gZHlDwhuoLdB5zFFnJ41uj"><!--pnid:uxdnIWmDJ5TBusfPQUA07F-->图 1 · 值模式的存储选择。判断条件在 <code data-page-node-id="2ufd9yEkzy1ysYt6WoAh0m" data-pnid-children="oX8w0Kb4GSWXY3hyoNWMFa">kAtomicValueSlot</code><!--pnid:ZP3gjygTDhF620SsIrHLfa-->（第 765 行）。</figcaption>
+</figure>
+
+<p data-page-node-id="kW1MgWj07xiYi6Vr3GBgko"><!--pnid:tydlweGKgOxYWMFm4o2Fj3-->这里有个容易忽略的细节：<b data-page-node-id="kmSPByFln56esoszI0cSPh"><code data-page-node-id="2nPHM3yUfDAYqNpQXHJGWT" data-pnid-children="yBoFT9mcRn9zf9jyV8tvml">committed_</code><!--pnid:d6tkW4vMDx6RoBfyopy4nk--> 与值槽是两份数据</b><!--pnid:PywGTx7Jt4mfwdyT4wwjrf-->。宿主线程读 <code data-page-node-id="4ULfgGSMZt7SxwAO2yvTO5" data-pnid-children="hMZXrDq6T67ldIQ9ftfObm">committed_</code><!--pnid:76c3C32juVRf4LK043LzFb-->，其它线程读槽，写者两边都写（同线程时）或只写槽（跨线程时）。注释说「单一存储、不再需要 WidgetCell」，指的是<b data-page-node-id="7Zi5MtRD602Epc4uextwac"><!--pnid:P72P6aD2vRDxOOVjjE2EXB-->逻辑上</b><!--pnid:oUm7mXG47LOizcg7OdwMET-->只有一份真相，物理上仍是两份内存。</p>
+
+<h3 data-page-node-id="F3nEIP8my4fqzQkbEVkf4v"><!--pnid:FlvouMcsKuFFlRMhivWO4i-->2.3 seqlock 到底怎么跑</h3>
+
+<figure data-page-node-id="R9yAFAVwGtomWZw1jX0GDx" class="diagram">
+<svg data-page-node-id="H58xf4tzascbJdGyPC6VjS" font-family="-apple-system,Segoe UI,sans-serif" viewBox="0 0 860 300" xmlns="http://www.w3.org/2000/svg">
+  <text data-page-node-id="vgikCEU2Q5YrHVkBxxFmLK" fill="#6d6a64" font-size="11.5" x="60" y="20"><!--pnid:uJ1RHlXihmvPwNksD6k22f-->写者线程</text>
+  <text data-page-node-id="eYpulukizaZxgljYmxgj8x" fill="#6d6a64" font-size="11.5" x="60" y="180"><!--pnid:EwgiSxX6gdS1XPsitpUC9i-->读者线程</text>
+  <line data-page-node-id="866z6K5x9wVeCmgE6SOFdQ" stroke="#e4e1da" x1="20" x2="840" y1="34" y2="34"/>
+  <line data-page-node-id="LSNtDqxY33JB7yAvWMGcso" stroke="#e4e1da" x1="20" x2="840" y1="196" y2="196"/>
+  <line data-page-node-id="AR07k0zHyRE1zATTrh2XFH" stroke="#e4e1da" x1="20" x2="20" y1="34" y2="250"/>
+
+  <rect data-page-node-id="WOcuOiWD6j638xJhhKnQ48" fill="#eef5f0" height="26" rx="5" stroke="#bcd8c7" width="96" x="40" y="44"/>
+  <text data-page-node-id="fKWE1tnfGMhtdr3P8QUQwC" fill="#245740" font-size="11" text-anchor="middle" x="88" y="61"><!--pnid:j6dsGXipPKJHeWM3vXc6GS-->CAS seq 2→3</text>
+  <rect data-page-node-id="wMqGbk3lzmdMfUBLS4OzMv" fill="#fbf0ee" height="26" rx="5" stroke="#e2c0b9" width="150" x="142" y="44"/>
+  <text data-page-node-id="4urer5kWKKOV99SdGcoRx2" fill="#7d2b21" font-size="11" text-anchor="middle" x="217" y="61"><!--pnid:6Nu4x0SiMeYHdsy7Ah8XAt-->slots_[1] = 新值（慢）</text>
+  <rect data-page-node-id="KhvwXj1KAqZrbsFZ40mv0G" fill="#eef5f0" height="26" rx="5" stroke="#bcd8c7" width="96" x="298" y="44"/>
+  <text data-page-node-id="p8TDSFNMVsh5nCxwdlbrRp" fill="#245740" font-size="11" text-anchor="middle" x="346" y="61"><!--pnid:2WbRIZ6BVJFAJS6Ck3VolS-->seq.store(4)</text>
+  <text data-page-node-id="hbRSlhQyXWAOdLSFpMBGzL" fill="#8d8981" font-size="10.5" x="404" y="61"><!--pnid:B65reJK7RpbklKRMXI3lVq-->← 写者持有令牌的整段时间，读者都不能读</text>
+
+  <rect data-page-node-id="cCZ7evcfubkqTc31zhPfZJ" fill="#eef2f7" height="26" rx="5" stroke="#c3d3e2" width="120" x="40" y="206"/>
+  <text data-page-node-id="SyTLlj9daVtIkuEaipp1K4" fill="#1f5175" font-size="11" text-anchor="middle" x="100" y="223"><!--pnid:dnwwssBI49AmdIdzvBLEke-->读 seq = 2（偶）</text>
+  <rect data-page-node-id="kbfawB2jkLCsS9TqGOc1wT" fill="#f2f0ea" height="26" rx="5" stroke="#d9d4c8" width="140" x="166" y="206"/>
+  <text data-page-node-id="e2icPvfpZPTf9zFrINlY4B" fill="#2b2a27" font-size="11" text-anchor="middle" x="236" y="223"><!--pnid:Zx9ydMz0dE2GL16V17jS4P-->拷贝 slots_[1]</text>
+  <rect data-page-node-id="4UOtToVfUkv0VUfLHtO5cc" fill="#eef2f7" height="26" rx="5" stroke="#c3d3e2" width="140" x="312" y="206"/>
+  <text data-page-node-id="ER3eQk0ns8GgxXhgO7MlJa" fill="#1f5175" font-size="11" text-anchor="middle" x="382" y="223"><!--pnid:sl9bBqX6ykpbMHG9SeP3mi-->再读 seq，必须仍 = 2</text>
+
+  <line data-page-node-id="JEpm9s6kuKvxetQ9FjTsm8" stroke="#c46356" stroke-dasharray="3 3" stroke-width="1" x1="166" x2="166" y1="70" y2="200"/>
+  <line data-page-node-id="aXa0cwLjm64z1YPZd8hyk8" stroke="#c46356" stroke-dasharray="3 3" stroke-width="1" x1="292" x2="292" y1="70" y2="200"/>
+
+  <text data-page-node-id="xftFPMAnO3kQodPezijGYx" fill="#2b2a27" font-size="12" x="20" y="270"><!--pnid:yLwZGn7j2QLu9qBGbbnC0D-->正确性靠的是：写者总写「另一个槽」，读者总读「当前提交槽」—— 两槽不重叠。</text>
+  <text data-page-node-id="vkJXKUtR2DmBvULgjKYJKN" fill="#a4342a" font-size="12" x="20" y="289"><!--pnid:IaF36tQp8NUNst8EzFxCJ5-->但读者只在 seq 完全没变时才认账，于是写者只要写一次，这一读就白做。</text>
+</svg>
+<figcaption data-page-node-id="dK8yYRyWRrkGDNEeECsy5m"><!--pnid:9HT0hR3HI5pYT7eE14p4kZ-->图 2 · 双槽 seqlock 的时序。写者持令牌期间读者空转；读者复核失败就重试（上限 3 次）。</figcaption>
+</figure>
+
+<p data-page-node-id="22tgrfDrxWOBb4O10rrzk8"><!--pnid:UzmXCfnZsRXuCD8OUxTtiX-->代价在任何走 seqlock 的类型上都看得见（<code data-page-node-id="jox26ywcrLdhrfYfYqu2CA" data-pnid-children="lFcdADXwcJKfjBPui7qkBa">Property&lt;wstring&gt;</code><!--pnid:AASJuSjDtc7Pq83NrF6BrO--> 的读）：</p>
+
+<table data-page-node-id="GQuDqKokQG0TYXLOIF8Fws">
+<tr data-page-node-id="DHMDt6QNsZTPQGNWl6E2Yo"><th data-page-node-id="SHlpJd9YEubROAhyNzOVCj"><!--pnid:59eFeH9Nl1l6MxyG6yYvNY-->场景</th><th data-page-node-id="KCzMjZnLXaJbHbMY4YFyvT"><!--pnid:ZpQx8pdHVFukWUrUKdZkY7-->耗时</th><th data-page-node-id="HKxRTWLiovgoTpKp88Ko9u"><!--pnid:jKe3Dw2pusTVZdrHXudXV5-->说明</th></tr>
+<tr data-page-node-id="1J4iHNQdXPlYifdbrL7iWa"><td data-page-node-id="meCIQGW8ZgNJx3Rk6Y06RJ"><!--pnid:aqi46sScwxJFWMOol5egtv-->宿主线程 <code data-page-node-id="SpiuRQ7shTmqFfH6jc5Y5C" data-pnid-children="Tn1hQWHIyCO5IP7DxuX8My">PeekCopy()</code></td><td data-page-node-id="4ggWgmEpzjQ2h3mPBaklNY" class="num"><!--pnid:l8dAV574iyx5dZnYiEihDm-->10.5 ns</td><td data-page-node-id="SM5tpq00CNYHaKuaB6VSqp"><!--pnid:SJKVZkiJFn3Jhzn1fSabDd-->直接拷贝 <code data-page-node-id="awiXuXK7nE5YJkXXoueLek" data-pnid-children="tLMO72gUvGLuVhtVT4xgw4">committed_</code><!--pnid:0jHXUzWWccMpp8mZ5SfqaP-->，一次堆分配</td></tr>
+<tr data-page-node-id="JSpU7oUve7a3XXuiamcnv6"><td data-page-node-id="rnuJSGhbSMaPVbFXC4PFJs"><!--pnid:KQsUxg8F717rl7XfM1TuEc-->非宿主线程 <code data-page-node-id="bcCGN70iiooMsXhllxSNNC" data-pnid-children="6VmX18etzWBG5GdcdSJC3F">PeekCopy()</code></td><td data-page-node-id="aR2IZRceqmtdSbIxJMwUEv" class="num"><!--pnid:ne1ribFsoS7zmby4SAZ5Cu-->21.4 ns</td><td data-page-node-id="M88YLWngnrhuIH0toticxV"><!--pnid:mAq4JD61Z0z6yV3Gq7rhY7-->seqlock 路径：多两次 acquire load，且可能重试</td></tr>
+<tr data-page-node-id="Noh4cG9ORYZO6VOqf2C4HJ"><td data-page-node-id="Mc1f2CAHw2k7e318SVHVZa"><!--pnid:hJlk8UXee8pEUBQW5bnPht-->同值写（比较 43 字符）</td><td data-page-node-id="v4PM6JwkBnRQDre8Ljn8LA" class="num"><!--pnid:mGamQbFQyxie4PsNzJ2Dgl-->26.7 ns</td><td data-page-node-id="fuNi2G3VdN8NduUjhgioIg"><!--pnid:3X5aoCdQA2ycRcbnTsUPkb-->只在比较阶段就返回，不碰槽</td></tr>
+<tr data-page-node-id="8usKHGKxL7VXG3b8aPvyzG"><td data-page-node-id="420n5E4zyKokYCg6l5TnEv"><!--pnid:QflJAOdBoWxurBAIfunoCe-->异值写（双槽复制）</td><td data-page-node-id="GKgOULts6h9pDjD28zQ3oL" class="num"><!--pnid:L6MPszaQxnJ6C67oTagXSl-->41.4 ns</td><td data-page-node-id="iqnt9NrF2Mmh34Uqp6ZZbH"><!--pnid:noLD8TCTEIumv5NaGOhPS8-->CAS + 一次 string 赋值 + 提交</td></tr>
+</table>
+
+<p data-page-node-id="82ol8H3KaLvAJDquO8DVD9" class="small"><!--pnid:5CKsTTzFimfX8MACmqVx9q-->对比 <code data-page-node-id="yxeQlXeuCkHWsPJR6Jeif2" data-pnid-children="K19Zp1rfwAgI1QW3UENOPU">Property&lt;int&gt;</code><!--pnid:cjD1H2UCOoeVLGMM2xIBCQ-->：读 0.9~1.1 ns，写 3.3~5.3 ns。差了一个数量级，全在「拷贝」上。</p>
+
+<h3 data-page-node-id="znVelLIq3D0OlEzplpmHgf"><!--pnid:viRbs5iyKu3gKoEkgsokzU-->2.4 读的三个入口，三种契约</h3>
+
+<table data-page-node-id="JJD6LEWRrM9EbcobyIgpoK">
+<tr data-page-node-id="v8AHbxgugKyHevoXXj1lIt"><th data-page-node-id="ebwvlP1bWQbZSK5BqDsA9x" style="width:20%"><!--pnid:nQRHtcdXKtswRye9tKvBAl-->接口</th><th data-page-node-id="IYQml5MBYLE9PQRzMu8D4M" style="width:16%"><!--pnid:1fpWd9fteM1nnTOuyjX6MV-->允许线程</th><th data-page-node-id="3Q2LudEuZWUmiyDOPopm9f"><!--pnid:0ShP4fvIzqFx4BLonlCjsy-->行为</th><th data-page-node-id="V1fqXNbQTx5UuW9xVGsUMW" style="width:22%"><!--pnid:PEFUIVcu3eDMuUiQMT31ot-->实测</th></tr>
+<tr data-page-node-id="nwZ9k6OYr04vhiIjZctQ7W"><td data-page-node-id="lrhZC8vpE7uPfftPpAb01s"><code data-page-node-id="JbZuUVV4vm29qF814SZRBu" data-pnid-children="dlZev97BQuWxjgHyLQlA0D">const T&amp; Get()</code></td><td data-page-node-id="Ra6EewwIID8CPeB097ovJk"><!--pnid:ywfU0wvQXPiBaLj1G8A4JE-->仅宿主线程</td><td data-page-node-id="bOqEcVJzVsJMW9aI4Bz76v"><!--pnid:zP54ObscgyS8c0cwF71GqT-->返回 <code data-page-node-id="sdC0QEvolGT7y9W7hWF97M" data-pnid-children="KXgkDUM0i0SzWj7mehKbWO">committed_</code><!--pnid:wy5hBNnBChzgfmdqFMLWov--> 引用。<b data-page-node-id="si9Iuv7r37kIaNVBHQRgqq"><!--pnid:XaNBSmvku74oKCdTJ1sNw5-->零拷贝</b><!--pnid:h2cCCzdMCcnFaky17iHfnD-->，但会调 <code data-page-node-id="hsFx6k03trqsIHreJkBLDy" data-pnid-children="aYmDoHsJJoVAzbDkdOmi6W">verify(host==null || host->IsHostThread())</code></td><td data-page-node-id="2J9VG5AiORfPakzKn5pfsA" class="num"><!--pnid:pGdjzzfUIbzKHNF4jF6HEM-->4.9 ns</td></tr>
+<tr data-page-node-id="K6rXJPN4F7O4dRe4bcAHVJ"><td data-page-node-id="td3HKKESGhDSWzVn4BhN1g"><code data-page-node-id="ETAijOSmUndGnNrKiIXTDm" data-pnid-children="xrxFb7K7mGvzCVEHI0xA7l">T PeekCopy()</code></td><td data-page-node-id="qP01kAbgH626GPeNFOFl3E"><!--pnid:Hsj1CuCvGtzys7RubXbgXv-->任意</td><td data-page-node-id="nw5y5wwHFfne9CtCJj2iBi"><!--pnid:ToLH8qGWnLHrJwJr1iOt17-->宿主线程直接拷贝快照；其它线程走 seqlock。<b data-page-node-id="q7CGOzO2m2WaNjKmGt469c"><!--pnid:xjL5fPd64UwVwpR4jWcA7W-->失败返回 <code data-page-node-id="TpRDe0QkAHUxoylnT9BEAz" data-pnid-children="nzQ4EPIWmky12oftBlSmAL">T{}</code></b></td><td data-page-node-id="2v4IJP4DYCsUf4FXy7ps7W" class="num"><!--pnid:VYAvBlTqt7f7iajBJDrbVQ-->1.1 / 21.4 ns</td></tr>
+<tr data-page-node-id="OecMVHhAdKNUiuRsXHtx6u"><td data-page-node-id="DTJBYO21eqhMl5dbfiP6RH"><code data-page-node-id="KBt5vPWlQuYUmdUpUeQKwl" data-pnid-children="aDD63gKcqC0DVIU8GelFzo">operator T()</code></td><td data-page-node-id="FqKtQ7T1aGGvrEF97xGYGU"><!--pnid:zPSzBssk818GtXIKdzVA5S-->任意</td><td data-page-node-id="I8lfsQGVoHJyDcxRY0whPO"><!--pnid:Okq1V9TPBHd9g3xUvTVfMt-->等价于 <code data-page-node-id="OkD0VlV2MEXEvxKjx9paRH" data-pnid-children="SepEyWSFKLCXUIn4NJmInV">PeekCopy()</code><!--pnid:D91Lm8Ql8xjbsB7M5WPBK5-->，语法糖</td><td data-page-node-id="FRTDiVwcaifUw8t7g0GpvZ" class="num"><!--pnid:lJvCdtb3hYNRPWhTtZqZeB-->同左</td></tr>
+<tr data-page-node-id="JHnw3Qi32PSjaSwgvclxW5"><td data-page-node-id="2ZFp4HBIwCinFuc3SkKbuD"><code data-page-node-id="p1dJOxzbkKTuj0jRMxN5tu" data-pnid-children="D99MTzvhYKHQicUgr0dPiq">operator-&gt;()</code></td><td data-page-node-id="IRSNNcTjzYrTFNmTqFdB2L"><!--pnid:8W0ZNjZKjQ7H1NuuA0cGFL-->仅宿主线程</td><td data-page-node-id="NWR7e9Bz2EFhKUhQT9xLq9"><code data-page-node-id="xsc1B8u3e1KsOzPZVIPEQi" data-pnid-children="pOWUoUQWPg0RpNufgcOOrk">&amp;Get()</code></td><td data-page-node-id="H2yKZHHxYhmWpa7apTMy3g" class="num"><!--pnid:Vl7lCtasX2j4074DcOqalS-->4.9 ns</td></tr>
+</table>
+
+<p data-page-node-id="Wbc82HGwqP88x2tqH6dXFw"><b data-page-node-id="g0pmgz6q3ac9PHhXIFffGK"><!--pnid:yByzeUcq4e20GctMQHei3j-->为什么 <code data-page-node-id="ERNx5k4mkXBYcShCVDVZGI" data-pnid-children="vGT4eGYCy543mezP5481VQ">Get()</code><!--pnid:7jKAelhYUVPIvZdYFPsMn4--> 要 4.9 ns？</b><!--pnid:VNnIAPYEEc2XXf5z0xk3p5-->不是因为读内存，而是因为那句 <code data-page-node-id="p0XWQ6M0X0FDoJ5pzmB6BZ" data-pnid-children="7B60YJ16Ml8MEfyPPZeAaV">verify</code><!--pnid:gZ78B3w83WxxNbgy2xoDVK-->。把 <code data-page-node-id="oygJHKcbQpFsFLfapvqqUf" data-pnid-children="dIWh7XE25Ss5OolAy5FuLl">Get()</code><!--pnid:cWHGbuBGVROw3bfquwWJV8--> 编出来看汇编，函数体里有完整的 <code data-page-node-id="0h1vbFB59wkEiudrrILjpV" data-pnid-children="WBs1zEgU1VtkcQOknLjvfH">find_last_of("\\/")</code><!--pnid:7gwuWu7gXm98qRHuarxraM--> 循环和 <code data-page-node-id="N654nysRLtnOtAvHMMUbfH" data-pnid-children="wingPqcJPQUQ6uqnIENucf">std::cerr &lt;&lt; ...</code><!--pnid:kOYbqgQNrTORF6BnsTzseg--> 调用链 —— 失败路径被整个搬进了热路径，函数从 68 字节膨胀到 347 字节。</p>
+
+<pre data-page-node-id="JsU88U8GM8UsX0XgNTGXqs"><code data-page-node-id="UyCPezINEd1xMyy1Bfnu2u" data-pnid-children="BInHsXyMpUTxkMXxfAehI3"># 原版：Get() 一个函数里塞下了打印、取 basename、terminate
+$ nm --print-size -C obj | grep "get("
+000000000000015b ... get(common::Property&lt;int,false&gt;&amp;)      # 347 字节
+# 把失败路径挪成 [[gnu::cold,gnu::noinline]] 之后
+0000000000000044 ... get(...)                                #  68 字节
+0000000000000046 ... get(...) [clone .cold]                  #  70 字节（挪到 .text.unlikely）</code></pre>
+
+<div data-page-node-id="PCrEzpoRXPGTTZiG5tUGw8" class="callout">
+<b data-page-node-id="zNHLm8ESa4i4z9eEI5VQ0B"><!--pnid:aEnZsQX8JNfwyEmRhtaBFx-->顺手可得的 4.5 倍：</b><!--pnid:2k4ZEwc19u3mW8U2Kgmdw7-->只改 <code data-page-node-id="sayZWcfb4Yf3sWDl1G51g0" data-pnid-children="ib3zGcvBLdI8Ub7wQs2FfX">aver::verify</code><!--pnid:wK36DAHAHuv067VqcLmweo--> 的失败分支（加 <code data-page-node-id="sPIosLgRTYrqQZFbB6Dvg2" data-pnid-children="4iitczbeK06XkRaEFH6tiu">[[unlikely]]</code><!--pnid:puQUgfsTMl2VrE9LFyNvZn--> + 拆成 cold 函数），<code data-page-node-id="mrd8lyBc8dZNVVU9223Akl" data-pnid-children="7RiD1Abte4oTHEIhEzENDh">Get()</code><!--pnid:otFiu3n86NO41QKA4hGcC6--> 从 <b data-page-node-id="cEhnkQjNbDA7fDVgaikBKn"><!--pnid:PCswC4yKhdaxsTRisnEBiF-->≈4.9 → 1.09 ns</b><!--pnid:dYG7QJzO8vC99sdlNkiysU-->，<code data-page-node-id="xGNW7hm28LP8BAQ0AtXiYh" data-pnid-children="YGSfJKouHVHa9YRbAeIBwg">StoreSilently()</code><!--pnid:XH7KDUDtf0Qa6FAOhsIjuA--> 从 <b data-page-node-id="az4XYtNL83wBbCx5wl9y5V"><!--pnid:gQoSJmP2GW8C98XKd0YhqA-->≈5.2 → 1.1 ns</b><!--pnid:Jkr8I2oeui9phzZyqB7Upl-->。作为对照，不含 verify 的 <code data-page-node-id="nKvhYOyUgyPnUYjFyxsQ1j" data-pnid-children="Z8oJHSozgvserWBPc5MFbo">CommitPending()</code><!--pnid:Dxe3MpBWemHku8K5vrjf8g--> 两次都是 5.4 ns —— 说明差异确实来自 verify，不是测量噪声。
+</div>
+
+<h3 data-page-node-id="z4YXa98227uDFY1eKr9VFk"><!--pnid:O5hGZ3q4L4IfYcrIddKN13-->2.5 写路径：一条有五个出口的路</h3>
+
+<figure data-page-node-id="Q9umkLNiEe1e30RLTE3iFz" class="diagram">
+<svg data-page-node-id="gzIhL3D6tqFkZytPUCnGYT" font-family="-apple-system,Segoe UI,sans-serif" viewBox="0 0 860 404" xmlns="http://www.w3.org/2000/svg">
+  <defs data-page-node-id="pvFOTy8msLBP4fG8BaJ0nz"><marker data-page-node-id="nYHoOt6OS99aisMGNwHfry" id="ar2" markerHeight="9" markerWidth="9" orient="auto" refX="8" refY="3">
+    <path data-page-node-id="eZG16nA6BanIlPRtPZTsYO" d="M0,0 L0,6 L8,3 z" fill="#8d8981"/></marker></defs>
+
+  <rect data-page-node-id="A8iAFVbggoXTT5vD4AUSi4" fill="#f4f1ea" height="36" rx="6" stroke="#d9d4c8" width="116" x="14" y="14"/>
+  <text data-page-node-id="aO0msEAsviz1XknkaUuuCS" fill="#2b2a27" font-size="12" text-anchor="middle" x="72" y="37"><!--pnid:QeJXqdA63uvvsuazsckZhW-->p = value</text>
+  <path data-page-node-id="Cx03G4MZ2fOiDxjnQLhNP9" d="M130 32 L166 32" marker-end="url(#ar2)" stroke="#8d8981"/>
+
+  <rect data-page-node-id="aaU9XE7Eos3qVwVj8viiMb" fill="#fff" height="48" rx="6" stroke="#d9d4c8" width="176" x="168" y="8"/>
+  <text data-page-node-id="UW8Qdeify34I9LhZE1VCqE" fill="#2b2a27" font-size="11.5" text-anchor="middle" x="256" y="27"><!--pnid:8Ixvp3QJFj5dzrc3OiQK1s-->构造 T typed(value)</text>
+  <text data-page-node-id="dM5fe3CCii14PBqCec9U11" fill="#a4342a" font-size="10.5" text-anchor="middle" x="256" y="44"><!--pnid:Vw9YTZ8pyg9QRNahGoPGQX-->+4.0 ns（大类型含堆分配）</text>
+  <path data-page-node-id="GkV4283JrmdcYhOz9Xl7LK" d="M344 32 L378 32" marker-end="url(#ar2)" stroke="#8d8981"/>
+
+  <rect data-page-node-id="b7dcIROHbVKwTZronR8of0" fill="#fff" height="48" rx="6" stroke="#d9d4c8" width="184" x="380" y="8"/>
+  <text data-page-node-id="F62xuD9fbpvNg2GWecapFt" fill="#2b2a27" font-size="11.5" text-anchor="middle" x="472" y="27"><!--pnid:9v9uzhnq8Yiizds17Y0uC3-->interceptor_ 拦截？</text>
+  <text data-page-node-id="SEb7LxeeKhkYn0fjimXXyF" fill="#6d6a64" font-size="10.5" text-anchor="middle" x="472" y="44"><!--pnid:WJxsUPNOgXHYsABYBr4Gue-->std::function 间接调用</text>
+
+  <path data-page-node-id="HVGJsBQaaUWDriECOb6jgu" d="M564 26 L604 20" marker-end="url(#ar2)" stroke="#8d8981"/>
+  <text data-page-node-id="JbMEyedtPBl5hZQ6B9rdc3" fill="#2c6b4a" font-size="10.5" x="572" y="14"><!--pnid:i4chwBs2aihui2AYz3nJBw-->是</text>
+  <rect data-page-node-id="FKIoIkYw5vRlTBl9TW0ke5" fill="#eef5f0" height="32" rx="6" stroke="#bcd8c7" width="238" x="606" y="4"/>
+  <text data-page-node-id="zG8LogdAipUWG3zeXzDhBc" fill="#245740" font-size="11" text-anchor="middle" x="725" y="25"><!--pnid:ncJQPDSfXXqRO7iH2WUw5q-->直接 return，什么都不写</text>
+
+  <path data-page-node-id="O29LGTLsYQlJFKbrnoh7Qh" d="M472 56 L472 88" marker-end="url(#ar2)" stroke="#8d8981"/>
+  <text data-page-node-id="E89vYyxj5Kv2GvEJw4nlVJ" fill="#a4342a" font-size="10.5" x="480" y="76"><!--pnid:kayrdWMjzmBddlzIpahxUv-->否</text>
+
+  <rect data-page-node-id="mYzNCFgLxQ32Pw1NtcCgii" fill="#fff" height="40" rx="6" stroke="#d9d4c8" width="184" x="380" y="90"/>
+  <text data-page-node-id="2jzYBQWkgeMC5f5haLoC3H" fill="#2b2a27" font-size="11.5" text-anchor="middle" x="472" y="115"><!--pnid:LuXGRN0mXG9zZ6vdLNYAS5-->宿主线程？</text>
+
+  <path data-page-node-id="Lm5kCspWFoIm9VmF2LClCq" d="M420 130 L286 166" marker-end="url(#ar2)" stroke="#8d8981"/>
+  <text data-page-node-id="W4QzxOOQSHGxIGB9rWtO1s" fill="#2c6b4a" font-size="10.5" x="316" y="152"><!--pnid:gzQ7SK8rGjjmKQgqTF9Gax-->是</text>
+  <path data-page-node-id="puyCpUWzMlMaBjMHFjzNjP" d="M524 130 L648 166" marker-end="url(#ar2)" stroke="#8d8981"/>
+  <text data-page-node-id="3THLGxHcyruf33ftz6MMhx" fill="#a4342a" font-size="10.5" x="600" y="152"><!--pnid:pmXQywlBioHCQj5IPnbGAy-->否</text>
+
+  <rect data-page-node-id="02sP6tSgjM6maHsylQTBaH" fill="#f7f6f2" height="118" rx="7" stroke="#ddd9cf" width="470" x="46" y="168"/>
+  <text data-page-node-id="fq3zZ54MM3SV4ULi6PCUHL" fill="#2b2a27" font-size="11.5" x="62" y="190"><!--pnid:8eyIUvSni0ESNrUQ82FEP3-->compare_(committed_, typed) 相等？</text>
+  <text data-page-node-id="ntHHG5DaiBJ6QKBTblVJ2s" fill="#2c6b4a" font-size="11" x="62" y="212"><!--pnid:67Ik9thqtX3Tug30GFcuqK-->相等 → 直接 return（最热的一支，3.5 ns）</text>
+  <text data-page-node-id="r0sGbeAiSLx8gVBdq3QqqR" fill="#7d2b21" font-size="11" x="62" y="234"><!--pnid:2rd9Miq8HxHZ9S62dsRl5x-->不等 → 写槽 + 写 committed_</text>
+  <text data-page-node-id="AUmg00jkBL6DPyVn0jQAGi" fill="#7d2b21" font-size="11" x="62" y="252"><!--pnid:IVfVhuwWEssv0cQYJ4yaiL-->　　 → NotifyDirty + changedSync_</text>
+  <text data-page-node-id="dJlWh8hLckH5SoY7JXQs5Y" fill="#7d2b21" font-size="11" x="62" y="270"><!--pnid:AAk7WHm4hRPJnTjfTSe4Hi-->　　 → PublishChangedSlow（有订阅者才走）</text>
+
+  <rect data-page-node-id="aPDVM4UgiUaPQ6CAuAT6Bc" fill="#fbf0ee" height="118" rx="7" stroke="#e2c0b9" width="308" x="536" y="168"/>
+  <text data-page-node-id="GdTXhbd1LIxPUIsdA4OraJ" fill="#2b2a27" font-size="11.5" x="552" y="190"><!--pnid:YeNvlOhAYyymxLI0KLo2Zv-->只写槽，不改 committed_</text>
+  <text data-page-node-id="0zk4eBrVDP86qtVbBNYXyA" fill="#a4544a" font-size="11" x="552" y="212"><!--pnid:ffMYJf6A6bjt2QKpFHyiq6-->foreignWriter_ = true</text>
+  <text data-page-node-id="VwMkaXysR91Gu1SGbtxgtP" fill="#a4544a" font-size="11" x="552" y="232"><!--pnid:E8A9EmGutBTwA0wy4YYbWs-->host_-&gt;RequestFrame()</text>
+  <text data-page-node-id="8rFgQgIOToIZB2chN60ryb" fill="#a4544a" font-size="11" x="552" y="252"><!--pnid:gJoZvRA3yljG9xMv84A9nx-->dirty_ = true</text>
+  <text data-page-node-id="UwMk8ArbsYPz3NyVS8KFD3" fill="#a4544a" font-size="11" x="552" y="272"><!--pnid:RiWhwfi4rPUCgqkDdREg5Q-->回调仍在写线程同步触发</text>
+
+  <rect data-page-node-id="Ec6Es02viiRnIHlRljzSk1" fill="#fff" height="88" rx="7" stroke="#e4e1da" width="798" x="46" y="306"/>
+  <text data-page-node-id="kWCx0o0p06VnWUEsahSUtr" fill="#2b2a27" font-size="11.5" x="62" y="327"><!--pnid:68iIloBhEGIVS0AQ6vUjU9-->另一条路：StoreSilently / MutateSilently —— 宿主线程专用，不标脏不派发（5.2 → 1.1 ns，全靠 verify 优化）</text>
+  <text data-page-node-id="NKUMLTfcRLoHmpX4Evd6vD" fill="#2b2a27" font-size="11.5" x="62" y="349"><!--pnid:WMWv9aylWLYwg5QThYFXm0-->另一条路：CommitPending —— 帧首把槽里的值搬进 committed_，一次 atomic exchange（5.5 ns）</text>
+  <text data-page-node-id="da3kPG3PUi00LKcMA5ub2Z" fill="#2b2a27" font-size="11.5" x="62" y="371"><!--pnid:TihkxXe9IQaLh33WkRdBs3-->另一条路：Mutate —— 先 PeekCopy 再 Assign，读写各一次（5.8 ns）</text>
+</svg>
+<figcaption data-page-node-id="7sa4xJMVvIJBBem4MrHsBj"><!--pnid:XEEoceHdqZyt7EzSN3ZG1u-->图 3 · <code data-page-node-id="Uj5aA20tAn3qXEdol59SoD" data-pnid-children="zthSU6aWDz78ujptf9ce1v">Assign()</code><!--pnid:m4gG6V7wpBLG2WyAx8p3ub-->（第 1226 行）的决策路径。注意「同值短路」是最热的一支。</figcaption>
+</figure>
+
+<p data-page-node-id="8mlidnZyrVDx9rfaU3jtNt"><b data-page-node-id="N8bMMB6CekeZqf6DGas9EY"><!--pnid:zXtjSZQsmWJHdZZmjaHrQl-->同值短路是整个设计的性能地基。</b><!--pnid:n0wpg6za4CillRNaDlYnav-->UI 每帧要把模型值同步到几百个属性上，绝大多数时候值没变；<code data-page-node-id="purOXqABVGlaQmkZqpMTLY" data-pnid-children="s1PsHHEiJD4ly0Z91IgbU3">compare_</code><!--pnid:df7TMyLPDWDCTUQaOrpNHz--> 命中就直接 return，实测 3.5 ns，比全路径（5.3 ns）省 34%，比带 8 个订阅者的全路径（115 ns）省 33 倍。</p>
+
+<p data-page-node-id="ojqF6HicSa1iQuU0i0oXUr"><!--pnid:2m880mmpNn6B4zMP8A1w3L-->但这里有个结构性成本：<code data-page-node-id="P1DaU2nZTeBhHX0jBgauUb" data-pnid-children="G73AJEPN0nukuopU8pUGCb">compare_</code><!--pnid:GsY3BwNmgWN8IskhXMF7EU--> 是<b data-page-node-id="rXycXmQaCQDHYRKBXigoP5"><!--pnid:UVo3ppwIgGEo0cbYufGNqr-->函数指针</b><!--pnid:SnXPDHj15RByZlXhHide0C-->（<code data-page-node-id="EOn0SbZ6aMIkl35eO9X7xo" data-pnid-children="V6ty650xzrhL3EcFMwdwF8">bool(*)(const T&amp;,const T&amp;)</code><!--pnid:qqCkdoFCva5k03lU53ItU5-->），编译器无法内联，每次写都要一次间接调用。如果默认比较走 <code data-page-node-id="zgwMecZzqLLZcGxw00vK86" data-pnid-children="1T4M8o5l8Gdn8vvUWsGjgH">if constexpr (requires { a == b; })</code><!--pnid:nKsSxxpDBY5fZXd2jcakJO--> 的模板分支，同值写可以再降到 1 ns 量级。</p>
+
+<h3 data-page-node-id="gWmxQxUbuUij1uUpKcYEga"><!--pnid:U4dpDwce5UaIz2GIxsnwM6-->2.6 订阅：8 个内联槽 + 一条永不回收的溢出链</h3>
+
+<p data-page-node-id="sXEAUybSiNdmuPgdvaFnXj"><!--pnid:LQMZMDPo7ydpqhXUhiyDt9-->设计意图是好的：8 个订阅者以内零堆分配（实测确实是 0），第 9 个才 <code data-page-node-id="HFGqD6uwHrKT5TaXwewBeX" data-pnid-children="UV1l38PbjCPT4U6DSJhOGi">make_shared</code><!--pnid:7mJBeuysoct5U8rJV25ymt--> 一个节点（实测 +1）。<code data-page-node-id="rIcnVdQjzjgKvg5P7nMgT0" data-pnid-children="7BYbJLRNTE1vvwPst4GwUQ">OnChanged</code><!--pnid:sOGg6qyWzGsQrch0fPlQiy--> 返回 <code data-page-node-id="BJQAPae9k1JY0yLxqyfM32" data-pnid-children="BS4SzAveGP0l76i8BC4a40">Connection</code><!--pnid:KOsWmW2YlwkoZSjrL5eDIT-->，析构自动断开。</p>
+
+<p data-page-node-id="SQfTazqemvc1Hyeb9bJoWL"><!--pnid:U62brueyDAJErvBEhl2nFf-->问题在断开之后：<b data-page-node-id="GlOfwIHY1StsuBiD26fCMI"><!--pnid:ny4zX9KmK6i5YR0pZfCvKn-->槽位不会回收</b><!--pnid:nzWMi05C1snzUeossOsRXO-->。看 <code data-page-node-id="ifGeK7fyR92lfaliQao0Ov" data-pnid-children="JGv7ujPfrvbCiS1c4HVP8O">AddChangedSubscriber</code><!--pnid:ng83mqItjI3rzudR1k51ym-->（第 1359 行）—— <code data-page-node-id="z9k3hw8znA38nNFMi0xGmA" data-pnid-children="rnBQWK7E7q9sSUQutjKbkV">claimed[index]</code><!--pnid:JY3k0eEbjHcggCEwHkuntG--> 一旦置 true 就再也不会置回 false；<code data-page-node-id="08Xz4vSKDUlIAs5SiFctuw" data-pnid-children="MaOkguUwsnRrcbKY0iuO14">ReleaseChangedRegistry</code><!--pnid:Pnl0m4F53WuBaE9cacwGtY--> 只在 Property 析构时跑一次。所以：</p>
+
+<ul data-page-node-id="AlqplrzVihjcPOdgtGiy6V">
+<li data-page-node-id="3qn2BuxGuJyrAeOJUcSDxd"><code data-page-node-id="4MQaCA9bweMQPsOhHGuhlI" data-pnid-children="0I1hkW4rSJvCWCloYt11jn">Connection</code><!--pnid:2T4HXCpRGkMJ5tYWOBQfMC--> 析构 → token 标记 inactive，但槽还占着。</li>
+<li data-page-node-id="vameIvqlKBgw7aBANafEWo"><!--pnid:oV2dtVqODyKtFIKQxJ85da-->下次 <code data-page-node-id="HWcV4J9nYE6BGpCtWdmuTq" data-pnid-children="Ntn5BtsklprtKS7DS7tnMH">OnChanged</code><!--pnid:6l98mRUGOlO8Ag8nQj02yc--> 找不到空槽 → 走溢出链 <code data-page-node-id="SYiNRRGGv1IWJSicHa5ntv" data-pnid-children="xtuUOx9DmaZFQ05R62CLPg">make_unique</code><!--pnid:UWXGDZe3NfwKaUprcY8rIy-->。</li>
+<li data-page-node-id="dRHE5P517XNwJ7psPTkM0J"><code data-page-node-id="sCJV4iPpWoBqqpVar8t02q" data-pnid-children="PTjAwyjU5ObQPW17rI4e9z">DispatchChanged</code><!--pnid:gui0MKhCiZw5icEf5mn4iE--> 每次仍遍历所有槽和整条溢出链，只是对每个死节点做一次 <code data-page-node-id="0BMOJouR9MQWvs35AaDVAC" data-pnid-children="xwv8zKC11bpObLcZ8NBC5O">Active()</code><!--pnid:g84paMxKDkPcwfp9Iz46Cp--> 检查然后跳过。</li>
+</ul>
+
+<p data-page-node-id="ReJ6M9qpSUnVYoJKHXlSVm"><!--pnid:ZHGEqdl9OPaOB90NZjJDti-->实测这条链的代价是<b data-page-node-id="zCZ8mTpTAw1EH7TdMa7KIO"><!--pnid:zvqHXqRz1fgCZvGi6s89Nw-->线性增长</b><!--pnid:zp3fjhscUG7X0tkBC5zKd1-->的：</p>
+
+<table data-page-node-id="eiHHLOpJUeGBagsEaEDi4e">
+<tr data-page-node-id="6692cufgXSmt26mQ0DJfyV"><th data-page-node-id="sac3esjaDUqXVUKnajbQIH"><!--pnid:DhjIdGW7H8VgV5IFYGA4uy-->累计注册/断开次数</th><th data-page-node-id="vesGcNr0jCka87uCxBoR1t"><!--pnid:XqwHhjk88f0Ldos71lpqZf-->一次普通赋值的成本</th><th data-page-node-id="AChY4UmrVwV6uxGM6xkcIv"><!--pnid:NNTMFh7UkyLfgdXihptmrb-->相对干净状态</th><th data-page-node-id="hOSoeUX1QCmWG8kMmmicau"><!--pnid:uVYSQOmW90tZ4tD6vX0icx-->bar</th></tr>
+<tr data-page-node-id="5NQhDTeW44XNxiwyWeAEy2"><td data-page-node-id="3FBT4HFEzvV1HjN9UxixYL"><!--pnid:hMZFtuzAyu86LeIvKKQXac-->0</td><td data-page-node-id="lI1jy5p55sw9IYV4WjMERR" class="num"><!--pnid:4YUb6PQfZPnRjr1zYsCUhf-->29.9 ns</td><td data-page-node-id="C50MyodprVB06rQ9n8qV1i" class="num"><!--pnid:dlbWwB9bT5WjcBLgtJtTNl-->1.0×</td><td data-page-node-id="QwOjSb4TFzzJeZ8feCqpgJ" class="barcell"><span data-page-node-id="myLTWak0stxKizcfhpZZrU" class="bar ok" style="width:3%"></span></td></tr>
+<tr data-page-node-id="F7eL4DcLBLPkeL4cPm522n"><td data-page-node-id="nTKFvhdfXcZIfjU9lbX3K5"><!--pnid:mtHuVSfQ7Bc8eWToln8Hi1-->8（内联槽被吃光）</td><td data-page-node-id="qSTJhQYDEXuZ9wLrOjisYd" class="num"><!--pnid:kPgu28ushS7uN1EGmTJ5e8-->41.7 ns</td><td data-page-node-id="HjDuHvxVr3BOXr1P4CJMwl" class="num"><!--pnid:1UeXhRZLe4cexnEFMMdhxD-->1.4×</td><td data-page-node-id="TpC1zrdOoI4HgbLHNrVIm8" class="barcell"><span data-page-node-id="643ovA6P3WH7TAHYrKpDxi" class="bar" style="width:4%"></span></td></tr>
+<tr data-page-node-id="Tt7b8ltsvgSkysLBx51fUt"><td data-page-node-id="tj0c0hKJ8UBl7qcIJwfsVX"><!--pnid:3n06BJk539up4FB0g7VWm8-->64</td><td data-page-node-id="99YiTaGqfh3EDA5bqAK75a" class="num"><!--pnid:anpQJUKjZXdLdXQ1Br2zsj-->154.9 ns</td><td data-page-node-id="se2U0RObZXWR1R87QyLB46" class="num"><!--pnid:CN2L7MSjvgaQoH0W9dGTeC-->5.2×</td><td data-page-node-id="UGL0HdDRWeSAHVRQ6iZUkT" class="barcell"><span data-page-node-id="Ryfzphlihvs50RciBfdHAL" class="bar hot" style="width:14%"></span></td></tr>
+<tr data-page-node-id="AIoL5PURmAmU95f5lT6lMv"><td data-page-node-id="bl4sFEZzi65QZqWM0PQXlp"><!--pnid:gXnY7C6oZ9oZLQSjkC2JNG-->512</td><td data-page-node-id="RO0esOKcmEbkCUNYVUtWNC" class="num"><!--pnid:2WJaF95qixkAWO09ZSyy7V-->1132.7 ns</td><td data-page-node-id="BrhFp0D3iW6yhL8RwElzoy" class="num"><!--pnid:rAnyO5jLrkl1AsclllKJ6V-->37.9×</td><td data-page-node-id="7j12k4M7y63Ar27qMdm2ql" class="barcell"><span data-page-node-id="9UJWxGt3TUZrP8KujxUAE9" class="bar hot" style="width:100%"></span></td></tr>
+</table>
+
+<p data-page-node-id="28tBNWsmp7RvafwzZ79L48"><!--pnid:EOCHup7GeuKmgSbCgD9W6B-->对长时间运行的界面（列表项复用、面板反复开关、主题切换重建控件），这是一个缓慢劣化的定时炸弹：越用越卡，且不重启不恢复。</p>
+
+<h3 data-page-node-id="aeFBUFSPG1ellbfq0OfO9h"><!--pnid:VSOQSoehwulqkwpRxRltiN-->2.7 派发：每多一个订阅者，多 9 ns</h3>
+
+<p data-page-node-id="Q0ed8YsRTutmCZlK4UdrMv"><code data-page-node-id="pQsLacsUprt7BSCM9ADeH6" data-pnid-children="zPJZijEsh5pg2oKYzYN972">DispatchSlot</code><!--pnid:zWWCKKzaYXH6NumZIn47MR-->（第 1448 行）里有两行看起来无害的代码：</p>
+
+<pre data-page-node-id="WBlXxlMNadqGRclt8k6lEX"><code data-page-node-id="LLK4zfqqhYbDYJyo1ffIEI" data-pnid-children="JmaxJPxa7TmNnXlJmyBcw7">std::shared_ptr&lt;ConnectionToken&gt; token = slot.token;     // 原子 +1
+ChangedCallback callback = slot.callback;                // std::function 拷贝</code></pre>
+
+<p data-page-node-id="a6ehW7gvzMRV4iqiBnEG0C"><!--pnid:aXJ5bOWMPtixtuSqjaIGL0-->它们把 shared_ptr 和 std::function 各<b data-page-node-id="BfMgxxozXQulGiSpoKN8Dz"><!--pnid:jhU3BdBpXIMuNKgDgWtVDR-->拷贝</b><!--pnid:oUJ0tjkeRKDuYYqC4mWjP4-->一份再调用 —— 目的是防止回调里注销自己导致迭代器失效（合理），代价是每个订阅者每次派发都要做一次原子自增 + 一次 std::function 拷贝（捕获体大于 16 字节时还会堆分配）。</p>
+
+<table data-page-node-id="xuiunEdMkKQOkKJw61mioY">
+<tr data-page-node-id="NUW2fdxWlyZYydaQ7jYuYT"><th data-page-node-id="Ap06eDdS6Wjxc2pIQEf4M4"><!--pnid:lOfPU8rPoQzzYlT0vAygbf-->订阅者数</th><th data-page-node-id="rqjD4W15h72svuZUb7Smhe"><!--pnid:8qrBuxBqDoE5G8wxyRwe19-->一次异值写</th><th data-page-node-id="q6EmLrr1RtGVGEKIs6jXfB"><!--pnid:7edXjmTuNiY1fZPYOxPgNw-->分摊到每订阅者</th><th data-page-node-id="OOQTlBejkmJ6QB33ocXlpe"><!--pnid:bfJRTrwGsBk8BJM3rs8g07-->bar</th></tr>
+<tr data-page-node-id="G0v0lELLVe0VQcYM7t4ly5"><td data-page-node-id="HG3bDKqUfs6qPbNVCp2eVf"><!--pnid:cEt8euItcah034IGW58wdD-->0</td><td data-page-node-id="IITg1vOuNYaWIHiILHL8Zr" class="num"><!--pnid:dgENK3Rh8yIVdwBC9c3sAF-->5.3 ns</td><td data-page-node-id="k5ilzWWnyI4IWxxMG7AfHk" class="num"><!--pnid:Ph9ylZWZRUQ14N6v6Gt5nd-->—</td><td data-page-node-id="uhGncNrN6sKowtrH1naECb" class="barcell"><span data-page-node-id="FR2mzPugHq9MoTDSnGYGfw" class="bar ok" style="width:2%"></span></td></tr>
+<tr data-page-node-id="L1Ygt9jOdZ47qAkEu7mxW1"><td data-page-node-id="RmU8KtDNxF4kH2JMNKguUA"><!--pnid:mDqZaXKiyxpuoqrWeRjGHC-->1</td><td data-page-node-id="OfBYwEGi5jOyrsXfdwibru" class="num"><!--pnid:Q5QBcUdpFGHAutevkSVVeP-->30.2 ns</td><td data-page-node-id="ZWbrmtzdcNwfwtKf4m04up" class="num"><!--pnid:AfJ8WrblvNplzHpAANBG2H-->~25 ns</td><td data-page-node-id="WdxlJUX8nlGd3ZGUYzMApg" class="barcell"><span data-page-node-id="T7rik3Gmp5NDAQHHbVp00J" class="bar" style="width:20%"></span></td></tr>
+<tr data-page-node-id="sAFlLJz6fPoYDedUrleo3m"><td data-page-node-id="qj6niPozko7BrGFhZtHHgE"><!--pnid:pXBWQ8SRZUpGKC9O7ocRjO-->8</td><td data-page-node-id="38gozqsahxyoGyWMXJsQIf" class="num"><!--pnid:cGm0F65H1VCzWrtAkBl6B1-->115.2 ns</td><td data-page-node-id="Z4wBjLAZ5H1Ly5xDEiM9TI" class="num"><!--pnid:rQyk1jlrFBbChIuMAJdiBf-->~14 ns</td><td data-page-node-id="vQI7qK3GKmCxCMfcO5x6dd" class="barcell"><span data-page-node-id="B5Pn9PJwqQI7ayDnegJVFN" class="bar hot" style="width:78%"></span></td></tr>
+<tr data-page-node-id="f43FSuOdOCTJpoPSUMVusp"><td data-page-node-id="6IvrBsRNb3Ka94JrPRmZWa"><!--pnid:C9iK2O05Xjv9rGkDCb8Jd7-->9（1 个在堆链）</td><td data-page-node-id="zdu36ibVZjiJIEjk4VJyDN" class="num"><!--pnid:GKdkIPSAb90EX7PEmX7jMK-->130.1 ns</td><td data-page-node-id="8KLKqnWpGkTzeiNnBvKs9c" class="num"><!--pnid:P6qPBOhY9cGTQleYdM2tgg-->~14 ns</td><td data-page-node-id="Exn6g11UUcZGlFqb5oc3Dk" class="barcell"><span data-page-node-id="1QQ1a7nfzASAqa03vtKm5a" class="bar hot" style="width:88%"></span></td></tr>
+<tr data-page-node-id="5lmlgWkvcPIuwm3PRzsm5h"><td data-page-node-id="1aWN22Su75enwL6ImuyIAU"><!--pnid:uHSNwISNARFpsmXLsP6NnQ-->同值 + 8 订阅</td><td data-page-node-id="b5CIFkvrlVT9GQBOckzTzP" class="num"><!--pnid:j3ImaygDoJNbeSnXkVBj3S-->3.3 ns</td><td data-page-node-id="v7FX8946DlFSc93yDKMhCZ" class="num"><!--pnid:exLphHLdTTDRV8dnhelNAM-->0（短路）</td><td data-page-node-id="3EnlJzhNL9WmkRZumBP8yE" class="barcell"><span data-page-node-id="JAb6IJvyy9zzhWVqyMQFbP" class="bar ok" style="width:2%"></span></td></tr>
+</table>
+
+<p data-page-node-id="LhLJXTQo4J1xGS5TeQBH6E"><!--pnid:lRzvQDClbffEeDtKn1TAwv-->所以「同值短路」不只是省写，它同时把整条派发链省掉了 —— 这是它 3.3 ns vs 115 ns 的原因。</p>
+
+<h3 data-page-node-id="CaheQz9Xn107wOKsoXBdsY"><!--pnid:IdUTbNytaSY6h3KlloLJ4P-->2.8 帧合并队列：一条消息 42 ns</h3>
+
+<p data-page-node-id="eSjgQuEMbXyJslUNwVRcP5"><!--pnid:TXRzcPRHuZDOTWXj1m8cT2-->跨线程写要「一帧只刷一次」，靠 <code data-page-node-id="R368NYTOO4O46bMeDlvFO8" data-pnid-children="tefvEnAKfbZM1jOT129fM0">PropertyChangeQueue</code><!--pnid:9EWa5HYmvr9fBshvLWVUrK-->：写线程 <code data-page-node-id="vMeOJwq6XYHyIgOSG0mGDe" data-pnid-children="CORSGGQFjo1f6O7jVMMYXU">Post</code><!--pnid:wON3gDTT6tKPqkrJkuA6u6-->，宿主线程帧尾 <code data-page-node-id="encPEf2Tn3Xh0lZ2vZifBH" data-pnid-children="yABdCZ4446hVDqMxU5aEOu">Drain</code><!--pnid:fmbBSbyPM1kfo4qQ3kXx27-->。队列本身是 Vyukov 有界 MPMC（2048 槽），设计是对的，但每次 <code data-page-node-id="0AWyYrE11bas5k7KSTFqZV" data-pnid-children="0Sd0sYgQm3d0jwjhCY7wmg">Post</code><!--pnid:kY9JohlyjmbVQ286zPstAI--> 都 <code data-page-node-id="44Y3UvTvanGTN6DkzztyWN" data-pnid-children="WF3EWoPeZlVWqdXc5DcIlj">make_shared&lt;Pending&gt;</code><!--pnid:TqK8biDrmHeO2opVvzoPPN-->：</p>
+
+<table data-page-node-id="f8QZMGaa8LZCTK0wqwtNOD">
+<tr data-page-node-id="qmHXUTPG5gbUUHN3eBoheR"><th data-page-node-id="KC8QtDJcJ1kkax5R8IIh8F"><!--pnid:PoEr40EhohwmKyxK8gVhhK-->操作</th><th data-page-node-id="ZaeIXRK0YbSTShpdb8RIFC"><!--pnid:FxoJmhlMSUaKokZmVbUmdv-->耗时</th><th data-page-node-id="YCqixkN0qcpRkSD1Lhsb0P"><!--pnid:qOSiiJKxc6VYymsIGnGO91-->说明</th></tr>
+<tr data-page-node-id="cfoWHCfvwhtZzDWYep0qlO"><td data-page-node-id="wG9ojuAXsDqqnElGuuwE8y"><!--pnid:ucdJUMW3mJsQX48ucjbMXW-->构造队列（2048 个 atomic）</td><td data-page-node-id="VhAitLzolRRMtJxfjjFJcH" class="num"><!--pnid:WtdhvUh9OwBvJzps4bBujq-->1531 ns</td><td data-page-node-id="R0kuCMGSJMujF8gQxQqIrQ"><!--pnid:0JPcSU4Fj4Xi9Ta9tsGTQo-->49 KB，别每帧建</td></tr>
+<tr data-page-node-id="8dsJTC3dFBH30iFaSQGwnl"><td data-page-node-id="fdNlBh1maiSzYso6clGDV3"><code data-page-node-id="9tvB8nv4FQC6mSwOHdKGDa" data-pnid-children="F2zhCJLLeXjX0D6kTiKqyR">Drain()</code><!--pnid:BRiN8cgDz0mnz8yxm6F7k1--> 空队列</td><td data-page-node-id="jsESZj5hrTENEKFIwD6Z1P" class="num"><!--pnid:RvuK8Vfd7WlbtA9jLVXIyp-->7.4 ns</td><td data-page-node-id="3CQxeLpokNKdWLO7wDUUQf"><!--pnid:nf3b60SPCqL7rBfMQYD3YL-->含一次 <code data-page-node-id="iVCdd8OQ7Y5iT5byL7X27j" data-pnid-children="W9wkZVyu6Op5WIQh7ATq0T">exchange</code><!--pnid:j67J1uE2kb37lo72QEIrQR--> + 一个 vector 构造</td></tr>
+<tr data-page-node-id="J5J6jyIVKfjhZ7Yy7p754Z"><td data-page-node-id="25mSz8hxHoomMIZjWRvahf"><code data-page-node-id="XZCqWAvc9dyAfmXSDmFyLc" data-pnid-children="YBvrl4BCqPMr9WYP3SOreQ">Post</code><!--pnid:P0kJB5xCoL3H3URSPVeEyU--> 一条</td><td data-page-node-id="Zn9a90Vd628VxytxR0r4z0" class="num"><!--pnid:P2cne869ruuSzijR4CvDq5-->42.2 ns</td><td data-page-node-id="OUpKOB2QgBNuSCkcljfs0l"><!--pnid:XWu4VOaD69MekSkYEybuv0-->几乎全是 <code data-page-node-id="MJaj5lFPBrTT7wpmu1iH7B" data-pnid-children="IxeV4Md8IY87qimbjaUDQA">make_shared</code></td></tr>
+<tr data-page-node-id="OCNW7t1cNKU4URgdPsdJlu"><td data-page-node-id="NGrT3Y6lBFsyIl1PNiKvUe"><!--pnid:9PfcSWFGt6CUDe7Pw1G73g-->满队列后继续 <code data-page-node-id="OJtxAjUWZAdnV8yTzkOh1y" data-pnid-children="s6hXIxsSg8EjWiABiaML7K">Post</code></td><td data-page-node-id="EaVrwqHnHpJEDK0lMp8nMS" class="num"><!--pnid:pH4Ln8ItGPs8czMMC6DFAu-->19.1 ns</td><td data-page-node-id="zCdxvljA0C83omyADgGwXy"><!--pnid:Xkdg31H8BW6kq32xXK11GI-->先分配、再丢弃、<code data-page-node-id="izNGXfbZd9Wr0vvsv09lYk" data-pnid-children="ONvpzOSozVbwO48ot5jIjO">RejectedCount++</code></td></tr>
+<tr data-page-node-id="mj0F3tklkWftEoAh6VFvs8"><td data-page-node-id="F99Glr4UBOk213xXjoAr2k"><code data-page-node-id="8f8UpqMRhrkpLhY7rxOg9b" data-pnid-children="s0LKSRReEegzilJ1YQSZt2">Cancel(id)</code></td><td data-page-node-id="uWLXzxhrVT7oj1L6O8WlL0" class="num"><!--pnid:0dMowkJ7rXWD5u9a7diUcz-->30.1 ns</td><td data-page-node-id="qcmJwnuZZAmXyMI8KOqrjs"><!--pnid:8LQmkcSnjwzhDLHhMkUirB-->每次一个 CancelNode 分配</td></tr>
+<tr data-page-node-id="8lFwSv9pPyVQhQHGwAMLQt"><td data-page-node-id="M6s2g3ilnBKKoDr8EDOfrz"><!--pnid:o5r8CHPIv3gpwCwyZR15p5-->512 条批量（摊每条）</td><td data-page-node-id="JiQU3S5ehm4frAyk5w7qCq" class="num"><!--pnid:c85DBkUy8hzTeJHMVYWPxd-->35.8 ns</td><td data-page-node-id="JShStqv8V4ml4RUp3ZMTuO"><!--pnid:z7PG8cz4PoczibmojBKsXT-->批量没省下 Post 的分配</td></tr>
+</table>
+
+<p data-page-node-id="Kz7vJPUSuzSAdhFLxvvWTj"><!--pnid:fCLiqnhxIJ1h7lO07EoipP-->多生产者更难看：</p>
+
+<table data-page-node-id="9mnj5FxTsxDZvX4RAOyIOy">
+<tr data-page-node-id="WxvrDQ0SzMN8IZHZzIYxdY"><th data-page-node-id="DrcQRXYk8vbuPeCM9nWDyl"><!--pnid:HoL1ZOszolpZnpxlQir70w-->生产者</th><th data-page-node-id="61n13GGSzh8JPPn6KpZVYM"><!--pnid:V9XY5azB6pAQlrxi4swnM1-->成功派发/秒</th><th data-page-node-id="5X5RQQbrWPTZNEUfb0ax65"><!--pnid:pwJ4Ge27Yd7GC3sjrdgel0-->被拒绝</th><th data-page-node-id="KzrpnvwkcZ7ZjgweLgN4jq"><!--pnid:WT27hIQztUI50BNyuI9e68-->现象</th></tr>
+<tr data-page-node-id="D2sXrPe8UqiVHTNyc1683x"><td data-page-node-id="9YiOG7KA3BgmGQsVjKCA2A"><!--pnid:eOaldBo1ryE4ejDFvuECaB-->1</td><td data-page-node-id="0zzmQc9e30m9AXlSD7DpC9" class="num"><!--pnid:A0VM3p7urwvgeAEexwlVnj-->5.74 M/s</td><td data-page-node-id="Fj5dti3x7KDqXK0bgQaFTP" class="num"><!--pnid:Le4okVBx37x0CUvTDpfUNO-->0</td><td data-page-node-id="qCbdOPLabb4faDQIXjorHN"><!--pnid:zEF9i2ovCQKZxWs2tdmZQC-->线性</td></tr>
+<tr data-page-node-id="IpgHiosN3RKR2XGsG4Mok8"><td data-page-node-id="uHAIFL93jjCyr77oL5SQ5w"><!--pnid:w2O8XIxluIQQCmHtnxKDmU-->2</td><td data-page-node-id="FBq7pnYgyzfjsTULN3Kjbr" class="num"><!--pnid:o6HxriuKYHSbq2dak5ABeq-->4.69 M/s</td><td data-page-node-id="2swMSaOhdX4ZA2p9wTbRwO" class="num"><!--pnid:JRVTQrNq0acwEOUvgir6T1-->318,277</td><td data-page-node-id="izITcIh0bQpIPu4poxZ9zC"><!--pnid:gM3AeEpC1VQeItAKvZux3Y-->开始打满</td></tr>
+<tr data-page-node-id="gyhVUEAmILeO8DZPqa7N7f"><td data-page-node-id="b9DJ1THHueTkYB3KlWuvfU"><!--pnid:A6CQrIttKH2j2ScgVNINxl-->4</td><td data-page-node-id="6R6oIXYnNl2tGBVKwox8vZ" class="num"><!--pnid:S6d4H0JB7fdobOkJBqPZKa-->1.67 M/s</td><td data-page-node-id="hmyT0tg098eOvY4lCHC3bj" class="num"><!--pnid:YzRvVBlKCBXYsdblTZIGix-->3,273,449</td><td data-page-node-id="pM9dxMZZvL5glalGKlqPd4"><!--pnid:aw8HH3CDRM0H9k9XtmrBQx-->吞吐反而降 3.4 倍</td></tr>
+</table>
+
+<p data-page-node-id="7So5bhUwRPxlXBNCMfEoCo"><!--pnid:0jC0EXmLu9ju2yADKkdBWd-->2048 的深度在 4 个生产者面前不够用，而 <code data-page-node-id="aMLY16H17O9ZaKpodiP9et" data-pnid-children="hAaNwnIGpvuDtySaGgTl2X">enqueuePos_ / dequeuePos_ / posted_ / drained_ / rejected_</code><!--pnid:45e1RCHFEQ8cJIaCwYY4tz--> 全挤在同一条 cache line 上，生产者与消费者互相失效。这是可测的伪共享。</p>
+
+<h3 data-page-node-id="tZwozA9uRr7LhCAaGvCDWG"><!--pnid:lvxSpEWjGEAnuspY4IQpVO-->2.9 生命周期令牌：让「回调里析构自己」不死锁</h3>
+
+<p data-page-node-id="V5ndvAI6i5r9vJDQFITfR6"><!--pnid:iP35IN8ZHEVBo80Bs9EblN-->这块是整个文件里设计最讲究的部分，值得单独说。</p>
+
+<p data-page-node-id="obX1cmEHpW1QplxNTrk1rI"><!--pnid:1u6zN0kHQexxQCKo5pmLaX-->问题是：<code data-page-node-id="OqqjDwd3rEKoZOwepzLSL7" data-pnid-children="HJFjsAoCIxUxq1HImnAlqJ">~Property()</code><!--pnid:m1NNi3VPKUuaLKSGb6SzLR--> 要等正在执行的回调结束（否则回调可能访问已释放的 <code data-page-node-id="GrMMvuQyUy69OAYrr9ZSZ8" data-pnid-children="R6F008d7qlI1TQC9Gbo8p5">this</code><!--pnid:LAyMVsogcyybL8mcZSzyxx-->），但如果回调<b data-page-node-id="1OukOcvfD72783cvqpjpT6"><!--pnid:k0vlN7QuBRwYEI09BXQwd2-->就是</b><!--pnid:P73kbJlbgUvmfJFVvbVuVn-->那个触发析构的地方（回调里删掉了 owner），等自己就死锁了。</p>
+
+<p data-page-node-id="5pksZPi1R9PlZFtVvxzfGs"><!--pnid:I1rxd010kqMKeWkqzI7nPN-->解法是 <code data-page-node-id="3Wx0MB7tp9p4Gtaxym5wGW" data-pnid-children="fQuoYa16Ofx7VwQ4NpQDtj">LifetimeCallbackScope</code><!--pnid:LV8y3fJYAN7JAepKxXSTpR-->（第 108 行）：</p>
+
+<pre data-page-node-id="vOi8yTYfgXH4MwpQoYb5hr"><code data-page-node-id="kMGrnSh6KlsBCIbe5B97aU" data-pnid-children="80LyNRSzKyF3Vn0fYCQqZZ">inline thread_local LifetimeState* t_currentLifetime = nullptr;
+
+~LifetimeCallbackScope() {
+    t_currentLifetime = previous_;
+    state_-&gt;inFlight.fetch_sub(1, acq_rel);
+}
+
+void Invalidate() {
+    active.store(false, release);
+    if (t_currentLifetime == this) return;      // 自己就是当前回调 → 不等
+    while (inFlight.load(acquire) != 0) std::this_thread::yield();
+}</code></pre>
+
+<p data-page-node-id="HdvemEuvKbERapvfEt2d3k"><!--pnid:pUE85khRvqtogmCLgWcAh1-->用 thread_local 记录「当前线程正在跑哪个 owner 的回调」，<code data-page-node-id="Hve8vrccoOikyW5jcyDEFL" data-pnid-children="rfFxJhs9Cai3Yjc4xeccCM">Invalidate</code><!--pnid:DKQK8gG112yfjFkV71ySvh--> 一看是自己就跳过等待。剩下的风险（回调返回后继续访问已析构对象）由派发端「每次回调前复查 <code data-page-node-id="jQoW85QhjsOX5Bm7nEHiD1" data-pnid-children="RpsRWYRtnRkx9RmM2Auo61">active</code><!--pnid:wvYZuzMZ3KQsALlsN6kwyF-->」兜住。</p>
+
+<p data-page-node-id="X1NE76qeolKAz0viuPwPBk" class="small"><!--pnid:te9ymGaPGyu1mOFRKto0Oz-->代价：每层回调 2 次 <code data-page-node-id="NOBVPh0RAXV8BtuiyEegc6" data-pnid-children="zy0tABh7RPutO53A0swl4b">fetch_add/sub</code><!--pnid:Ri5gCpxR43fpdo9IApUWOf-->（acq_rel，约 10~20 ns/次），以及一个 thread_local 访问。对每秒几百次派发的 UI 来说不贵，对每帧上万次的热路径就贵了。</p>
+
+<h3 data-page-node-id="lO5w0hNASRbmrjhWDcMAYX"><!--pnid:utCOna0vOxAcbGB6Gt1c4z-->2.10 视图模式：三次间接调用换来的灵活性</h3>
+
+<p data-page-node-id="K0RANTLkga72VuP1Ftet7z"><code data-page-node-id="MupNvvSiDOHJbszzQiHVSX" data-pnid-children="WZLTfBp7Mh1R7JjrLWXbfY">Property&lt;T&amp;&gt;</code><!--pnid:NUzs1aU0HVWFs2ZD2OqSqT--> 不存值，只有 <code data-page-node-id="XXQOq4inst8lfRZWC6NxM9" data-pnid-children="42mxFVAG9DfEy1NvS8Nk4h">getter_</code><!--pnid:PyWxWBlfYMslYCF1vCeTFt--> / <code data-page-node-id="scgkAhOxwK7DGJjoGqjh71" data-pnid-children="7t3YWavxljgTsGn0Ron1M9">setter_</code><!--pnid:w6GOhAOqSizAckLm3a0owB--> / <code data-page-node-id="sChKtMXlpS3BeRhUKLU1DM" data-pnid-children="j1N7q0SyHc8AKmeCWOdROq">interceptor_</code><!--pnid:k9CepKbJJNuqWQcS1giAZk--> / <code data-page-node-id="md0JShbLimltglKcNAv8I0" data-pnid-children="XCkFk7AXfIW7x0Nr30DJ52">changed_</code><!--pnid:9RZusxbYilg0RrAfEs8N42--> 四个 <code data-page-node-id="mcfsHU42SP8atuA55if9XE" data-pnid-children="y8eQRTSnteSw9iQwF0kO1Q">std::function</code><!--pnid:aaOleDShST42hnORPXixc7-->（所以 sizeof 是 128 B）。每次读写都是间接调用：</p>
+
+<table data-page-node-id="OY6JCRTBkNaTOEPe8TBl4P">
+<tr data-page-node-id="zRPmcyOZHdu0aJPiQJw1Og"><th data-page-node-id="9grmFWDeMS8DvOdmChqA8r"><!--pnid:cWncy680CsQFQoUozEYTcE-->操作</th><th data-page-node-id="bDZot4ePgfM90r3w4wfdgw"><!--pnid:iY8h2NebM6y7tyKPHVRQd8-->耗时</th><th data-page-node-id="UZWVnZCkfb10UYyrRpLR4h"><!--pnid:28UVdLedQ0jKoayU9s8fDs-->说明</th></tr>
+<tr data-page-node-id="N7BFd19Qb7ZwcDVZnrZO1S"><td data-page-node-id="QjIEudFK17jZicogSOXgwh"><!--pnid:ErbqRrMWj7E2PbtsyrPWFS-->构造（getter 无捕获）</td><td data-page-node-id="z2UbLlDJFWpUGsNeWtyWwn" class="num"><!--pnid:TAOGJvHnNypUwiLLRZETRC-->3.2 ns</td><td data-page-node-id="m8HzAu26AZt97fe9u8crtW"><!--pnid:SBToDMDfGu60T9mbGYYpRt-->SSO，不分配</td></tr>
+<tr data-page-node-id="VNDPw1WbXtdo0fKDkel0Kr"><td data-page-node-id="vsVIjRLGFqgKGsS1qMLRbz"><!--pnid:fIM6LGO8XNnuyrI7ugX732-->构造（getter 捕获 32 B）</td><td data-page-node-id="vYaCe4B58dhgRbcVzEEDNa" class="num"><!--pnid:548KWEZdxG706XdH1TwLdy-->24.3 ns</td><td data-page-node-id="TrbQYaU2xAd7vSV9xCU499"><!--pnid:l8lZveaVmrS7cgtqXK6gqd-->超过 16 B → 一次堆分配，<b data-page-node-id="oAc1uge8nk4tLlD3oPENJN"><!--pnid:k9bRvOyIm4SFev7h39KFjL-->7.5 倍</b></td></tr>
+<tr data-page-node-id="ogZtunWywbTCYxGkdnYU2P"><td data-page-node-id="rIqMC8aBMkIYxrSwpJh8uF"><code data-page-node-id="dWXJNjAwgWT5kuEupGo6Wz" data-pnid-children="VakFm2hLLndoyxIfX4XpR4">operator T()</code><!--pnid:6ztkJg2fjCKDRg9ttXdfpu--> int</td><td data-page-node-id="wdRmMyUXKynHbb3nVAhDnS" class="num"><!--pnid:FGouaNZdv6Dsj3s98FdVVS-->1.6 ns</td><td data-page-node-id="qf7tNl5wuqBIsys9hxMfwl"><!--pnid:U7hTxNyNh27L7cD9Uu95WG-->一次间接调用 + 赋值</td></tr>
+<tr data-page-node-id="aJD1EDbDdxPFRqa3MzvQ3R"><td data-page-node-id="dNIiXqXTfphHMu7p8y8rcy"><code data-page-node-id="G3gzfYf99So7SVvvg7GOmM" data-pnid-children="6E3EMoU6SQpLf2S6NOxt5t">operator=</code><!--pnid:FLMjEYkNCqzOMPrcLG3Gkk--> int</td><td data-page-node-id="QGPEJvyct0vlcSdN115RgS" class="num"><!--pnid:qSqWctoNyDO3zV9FDM1x5y-->1.6 ns</td><td data-page-node-id="0zc4XytGrGBBKQ5DZpUMXL"><!--pnid:PyzxYEvEL2LS3dxCekexem-->同上</td></tr>
+<tr data-page-node-id="ldKUKxO7fGg1pdwpyjN2Ua"><td data-page-node-id="NTAl113ZvTgrAv1jY7oi7M"><!--pnid:qrfLFmXb2oPxAVxk1CWjyC-->装拦截器后写（放行）</td><td data-page-node-id="gCbMCOOXuYh4QNEshwBJH0" class="num"><!--pnid:TneexuxBHdQ2ChtBy0pnoj-->2.5 ns</td><td data-page-node-id="zsnfOmxvDx21FCC7jhOoif"><!--pnid:MtNxa8XcOHsH3dI0xfNyDg-->多一次间接调用</td></tr>
+<tr data-page-node-id="mRft5ncTDAmCvHBArHSPro"><td data-page-node-id="beH63vbyER2nB56os4WFzq"><!--pnid:WZxbOUTTwHTFfdGLctAkpV-->装拦截器后写（吞掉）</td><td data-page-node-id="jvKYosJzBd9ymQaq865sgs" class="num"><!--pnid:Drhgm57ReqraSs8CP8pZT5-->1.4 ns</td><td data-page-node-id="aJLGv3ZntKEnH5PoO1kuvo"><!--pnid:yXCuDNlxsYTdaMwbnzB3Sf-->提前返回</td></tr>
+<tr data-page-node-id="CUECtVa3TDsaJqdx0jYgkA"><td data-page-node-id="2SGIT4H2bvAo2BBPNTgTAh"><code data-page-node-id="dP8RhYHQmVVZOzpbeTedgq" data-pnid-children="fnN5t07cUq1B3Z6kAtRd0x">view == L"..."</code></td><td data-page-node-id="IOeIjAv1Czr7kQsvC6JVBY" class="num"><!--pnid:QhgQvKraHCvt7UdOT9leo8-->18.0 ns</td><td data-page-node-id="KOApymfxQ1gjpxn5FVu26m"><!--pnid:mBbmryFGXXX9TC42HTKWL5-->getter 拷贝 43 字符 + 比较</td></tr>
+<tr data-page-node-id="bftmKE3k7g9WDoh8CoAtgh"><td data-page-node-id="qblZiI6CEqFq2U9Vgc7G4P"><code data-page-node-id="5DYFUdyd4t3gggmRnrMOS8" data-pnid-children="ef3fV5moxj4SyuxjuhVLMX">view == 42</code><!--pnid:zkcskW3UNMJEsOIXqDi7AC-->（int）</td><td data-page-node-id="1zeyoFwRS6qv3Z3nWEyXJY" class="num"><!--pnid:p51SjcOrFuwqyH4RoxPsSI-->1.6 ns</td><td data-page-node-id="Mj0IicRfIjY1HTQFa5XDVV"><!--pnid:2NSpL7Tei70T5Rbb6EtrAo-->无拷贝</td></tr>
+</table>
+
+<div data-page-node-id="wsT5vUKt6grQRUUFhEd1Pm" class="callout">
+<b data-page-node-id="nOryR8e82l5zYnk1cFqEFl"><!--pnid:xBShYfolSGQluJ474s93BV-->捕获体的 16 字节边界很关键。</b><!--pnid:Z5Ervtw5bcYy39t7gGj4To-->视图的 getter 通常写成 <code data-page-node-id="yVumGRFrzutoag0lJVOIvi" data-pnid-children="u7zBwOCwTnTKI1842udgV0">[this]{ return owner_-&gt;value; }</code><!--pnid:meBaW84B0zZ7j593JXmgbh-->（8 字节，走 SBO，零分配）；一旦捕获两个以上对象（比如 <code data-page-node-id="9ql2xUx9A9E99tHpw3OEiY" data-pnid-children="GAmQYj7IUUCyAEA6I5p9t2">[this, index]</code><!--pnid:c0eq1Hc4FeornE4MShgmhM--> 或 <code data-page-node-id="5kHvxQCbBu7mRpdnI3SVaP" data-pnid-children="7FJimpOueX9pheorUgApek">[this, weak_ptr]</code><!--pnid:X2aJymjhIZ7GPLSDLyrIbn-->），就会越过 16 字节，构造从 3.2 ns 变成 24.3 ns —— 而这类视图往往在构造界面时成百上千个地创建。
+</div>
+
+<h2 data-page-node-id="isiwvm3GffJLDWQGxHqS3a"><span data-page-node-id="1V6iaYrCy9xRhZOG8ogJpK" class="n"><!--pnid:3lVr1p6fqtF4Ma2aBtz0Np-->03</span><!--pnid:eTS7C2GMFNgVMhKelAq1WW-->压测是怎么做的（可信度声明）</h2>
+
+<p data-page-node-id="5Zc58VfydCyIL9jmrfaNNX"><!--pnid:YBnGtdwwDgTwsujUA8lASv-->先说清楚边界，否则后面的数字没意义。</p>
+
+<div data-page-node-id="7HJM83ViujWo38hMw6aep9" class="grid">
+<div data-page-node-id="yRTpHk6xARKZnFLR4huojH" class="panel kv"><b data-page-node-id="6tvex2o8mKZjoYfR7qaEfe"><!--pnid:NGo0UBTSsln9qTTdGaVaZn-->做不到的事</b><!--pnid:1YqgK4OnmTAcghKXVX8Mx7-->
+原文件是 C++20 模块（<code data-page-node-id="sqOucuy4NFu5a8Q5gSTMAD" data-pnid-children="Ffah91SxIweGUdKBHwqL6A">export module utils.property; export import std;</code><!--pnid:Fdlyw9sz9Xw55jzwEVkkdI-->）。本机 GCC 13 没有 <code data-page-node-id="2AUNrPJAOITNNfNN1B5A2T" data-pnid-children="axHx5bw6ib47EAAFXysgww">std</code><!--pnid:OGTkX6J6uv8gLED1Q4fxIy--> 模块（需要 GCC 14+ 预编译 <code data-page-node-id="gQpY7GQAJ2Pl7Imhbnn41z" data-pnid-children="kyma3dwAMwJ2t7W7EJyrVs">std.gcm</code><!--pnid:m5cG23pfq0w8sjg2giL3CT-->），Clang 18 也没有可用的 <code data-page-node-id="4k2ANVVzVZMsVWokrFmedz" data-pnid-children="duNudvbXxuonAnala16GJu">libc++</code><!--pnid:zzue4RxJKVukEUbRYWf6Ez--> std 模块。所以压测是把模块声明替换成头文件包含后的<b data-page-node-id="nTKVEiTBVRhVqBNWmMBhE4"><!--pnid:AGeNHZEp93YYTcXN6n5zBI-->逐行等价版</b><!--pnid:rMotNF0Mvz2Ro8xhCofkiX-->：函数体、默认参数、内存序、注释一字未改。模块边界带来的「跨 TU 不内联」效应单独用 <code data-page-node-id="cN6SFdvHUlS8BrpAm9oN8w" data-pnid-children="oGBB38khRKaOXxnQlG5pfh">noinline</code><!--pnid:PYDVlbWwh3QQX1QqpSC5jc--> 模拟过。
+</div>
+<div data-page-node-id="3O8XLmMtcCy45nprmOMxzL" class="panel kv"><b data-page-node-id="AWrrurjFvpEbhMNUsLNVmT"><!--pnid:gDHqp75sxmBXZSWvhhyB47-->做对了的事</b><!--pnid:oHsoJc9QyWHYM3NnjASQA5-->
+每个用例独立函数、循环骨架完全相同，只有被测语句不同；条件值来自运行时填充的全局数组（编译器无法常量折叠）；结果经 <code data-page-node-id="xvodaHx1YZA19FeJP3GBAN" data-pnid-children="Etj7rWfLwqJUsE9X1GyznQ">asm volatile</code><!--pnid:OurBO0jNKGpcysgvyOZH9K--> 屏障防 DCE；每例 7 轮取中位数；恒真条件都写成「2⁻⁶⁴ 概率才为假」的形式，保证不会跑着跑着 terminate。
+</div>
+</div>
+
+<p data-page-node-id="f8PNYFcO1yRt9eCUGTJ0jk"><!--pnid:V6per5kLZ99yvzDVDsnFnZ-->仍然存在的偏差：</p>
+<ul data-page-node-id="rOw7pHQQt9Zhd6Ws51Li0G">
+<li data-page-node-id="N7QEI3ZABicG0zHOCePaZZ"><!--pnid:4GRakf3bw4piM9uvdt65V0-->容器 5 vCPU 共享宿主，同机有其它负载，<b data-page-node-id="CDDD1cVGuM3g70wyWrdCPd"><!--pnid:YMCoGOj4xqzImIg4NDWghO-->绝对值有 ±10~20% 抖动</b><!--pnid:Py81Ise09VHOjiwQqbKkav-->，跨次运行也可见。请只看相对关系与数量级。</li>
+<li data-page-node-id="5FtXjDVuUC5yDVzscqFaHS"><code data-page-node-id="WYDK51aNrUmsEknyYH1iEp" data-pnid-children="n2dSDhB7gKMAnftdvAip8E">Get()</code><!--pnid:rzMxIIFjVK7cvs86T78K8T--> 的成本强依赖编译器能否证明 <code data-page-node-id="8CXSeHAaiM6taPJiCnKwgG" data-pnid-children="MsUOthwSRBN4vJhUXbdm9K">IsHostThread()</code><!--pnid:qziuM5UhuWAXVYl3YMedum--> 恒真：能证明时 0.8 ns（分支被整块删掉），不能时 4.9 ns（虚调用 + 冷路径内联）。两个数都真实，取决于使用方式。</li>
+<li data-page-node-id="YZeqfgC10quUDbGjipuoE3"><!--pnid:7EIIY6dSAptiI18ST5RWMM-->所有并发数字来自 x86-64 + 强内存模型假设，ARM 上的 seqlock 代价会不同。</li>
+</ul>
+
+<h2 data-page-node-id="UcVVEJCK29i5mp1UprGfXH"><span data-page-node-id="AJd08HGins05Ri8YVFBFWs" class="n"><!--pnid:EqRYtVnVkuLby4Z3tsZJlh-->04</span><!--pnid:g4fCY49sEtscUzckUWCivU-->全接口数据</h2>
+
+<p data-page-node-id="L2WGYICgQnCG1N4kZdLWry" class="small"><!--pnid:cOLK66nzh97FiBez2VAsID-->下面 8 张表覆盖了 <code data-page-node-id="VT55UhGiUhcux8RrDAGZAC" data-pnid-children="AvxMGOvkP7J5qKISetHK07">Property&lt;T&gt;</code><!--pnid:UjMLYlZ62c9g86umahwXwJ-->、<code data-page-node-id="gnlFBICdU2NLwrR4M8OmWd" data-pnid-children="9KvKDllGtqpRGmQB4c44nO">Property&lt;T&amp;&gt;</code><!--pnid:1BRmy5BMDKaVo88NSER6Z3-->、<code data-page-node-id="Rx7biSNv3fNFS2CKwCHAww" data-pnid-children="ftrIsn53yhJM75bIMqKo63">PropertyChangeQueue</code><!--pnid:GhJ3o2ix92oU51mKg8AJD8-->、<code data-page-node-id="keTl478cIKypV1xqrBgSnJ" data-pnid-children="bWiUo2X5dIikMtyU1EoF9d">Connection</code><!--pnid:aQg60gbjcIejWAKmt4OebY-->/<code data-page-node-id="kkmfNi0JEBpuZnQu4rnmT8" data-pnid-children="b6qaRMCX0MhPy2ya327ht2">LifetimeToken</code><!--pnid:WTCgap95AOTwHdgvqNp04i-->、<code data-page-node-id="mBYPE81KMAgnarhec8k6sP" data-pnid-children="VaKg0ViNu5Hrnu6V86AHOE">property::Batch*</code><!--pnid:oVoRuqjiGK5DpBDW54Yb1z--> 的全部公开接口。ns/op 越小越好。</p>
+
+<h3 data-page-node-id="FbrWS4DZdMqx28AAk4Xn8n"><!--pnid:indcy1rv7yaJJlNlT7LwsC-->4.1 布局（决定 cache 压力）</h3>
+<table data-page-node-id="9VaHRCJG4fYhYY1KoLSbF8">
+<tr data-page-node-id="9nnvOlFKMQgUhC3HbUsTmN"><th data-page-node-id="ze4kQDihmWuAo6ZJ41tIX0"><!--pnid:Qg1G5XWidVrNwaNSexR2bb-->类型</th><th data-page-node-id="s2jEoVyKCp8paChXvbWLto"><!--pnid:ItKYrGBcRm5pPnmNauKp7k-->sizeof</th><th data-page-node-id="RLmr62ax5un75xtOWP8mSK"><!--pnid:owJUDUuhLIYkj8cBpreCWk-->10 万个实例</th><th data-page-node-id="qRR5du8Cr0eOTX5JcCEeqU"><!--pnid:flAS7S0X95CCoftMkeKlNs-->bar</th></tr>
+<tr data-page-node-id="t6UHlTwWTmTNDsIANwPSNU"><td data-page-node-id="5iAdfHt6kYuCJWK5lwqzSE"><code data-page-node-id="yFrDElpqCiiRjmr2OXRgR2" data-pnid-children="mHS8xiDK36yZb2OqvlaXTh">Property&lt;int&gt;</code></td><td data-page-node-id="lrk79cD7gwV7srMmDnulMk" class="num"><!--pnid:AHSdOwBssqMmkCsmKHJKcD-->208 B</td><td data-page-node-id="fvBS1LeBOVcAS4nLr5WjKO" class="num"><!--pnid:DZaaYwQxsS9eH1Mv7ilz1U-->20.8 MB</td><td data-page-node-id="e2aO7m3QbdxqDMe0gSnJka" class="barcell"><span data-page-node-id="gxebvcP52JIwMJ686pdUbb" class="bar" style="width:52%"></span></td></tr>
+<tr data-page-node-id="3RVi11h5CUcOZPBpr7kPXK"><td data-page-node-id="wh1Q6UEXSPTmRANGw9jacd"><code data-page-node-id="EpQzQlrLiow0FFQymjX12A" data-pnid-children="kFK7y0He3UWYzOL0KaVanA">Property&lt;double&gt;</code></td><td data-page-node-id="4Ro5rKkREIi7iw4YHJ6YnD" class="num"><!--pnid:wuNjbwKUhn08taVShkmC6I-->224 B</td><td data-page-node-id="swcrA0P1f6UulmzDm97XZf" class="num"><!--pnid:pEqB1TjZKbsCzH7cM4h7Jk-->22.4 MB</td><td data-page-node-id="LnatzPG8oLrhxkNH4InufI" class="barcell"><span data-page-node-id="neJrwNTCzA41gDGdpdxAaz" class="bar" style="width:56%"></span></td></tr>
+<tr data-page-node-id="dRaYrkTKAfGNwCLwMfLDjQ"><td data-page-node-id="oPYbBexCtoWtFpNB2lYlfo"><code data-page-node-id="5DJgpWVXthCbuSxZcqglyV" data-pnid-children="sb4OA2fNSDVJOhTJXcYnUp">Property&lt;Big 64B&gt;</code></td><td data-page-node-id="YqFcFGqv8XcjdXmAiQQlXI" class="num"><!--pnid:jA3DnNLentO6DGfKRTPwAp-->400 B</td><td data-page-node-id="uJmEaLZ2cxgO5DXU41iE31" class="num"><!--pnid:a7dguPdfLh3EuzJ14aDmyU-->40.0 MB</td><td data-page-node-id="4JCyLtY8uR6Zid6YgqFwbT" class="barcell"><span data-page-node-id="atHPFpOHBZZsf6RzNSrIv4" class="bar hot" style="width:100%"></span></td></tr>
+<tr data-page-node-id="cICKZzeB5k5eJkwjyLbDAI"><td data-page-node-id="RVwmcqTZbMAOvmlKrgrNbG"><code data-page-node-id="DMA5E6RaSUhabB6qnX6qQS" data-pnid-children="JYGzbc6JOfsXG1AaaS7WCi">Property&lt;wstring&gt;</code></td><td data-page-node-id="l8VRjzvUtKON6f9agcqS4E" class="num"><!--pnid:vmKyEb1AN6TmQmxZGesXh6-->304 B</td><td data-page-node-id="bqJt3YrqirPLzSw6UEdGJQ" class="num"><!--pnid:ckLcse1VHAVjfTyQsc0IrY-->30.4 MB</td><td data-page-node-id="ic1dpY5kzNKMCRY4urZMcV" class="barcell"><span data-page-node-id="rK21YeSgraf5EqDjTE5boP" class="bar" style="width:76%"></span></td></tr>
+<tr data-page-node-id="tz33MhwUvoUzjTbXqWeXqa"><td data-page-node-id="Da4AiRu6AKU03L53dm6iQi"><code data-page-node-id="92S0RuSdUEiOzrjIGKpCcc" data-pnid-children="MdLQs2OpEqoF9tLZhIZ4mp">Property&lt;wstring&amp;&gt;</code><!--pnid:Cp9XnSp9HJKV72iaT8YEOl-->（视图）</td><td data-page-node-id="qFWrXnajE4aWoN21yfOYuE" class="num"><!--pnid:Y3o2z2kHV5DGrwJVaMtxtY-->128 B</td><td data-page-node-id="zGFe3jDrBQtE88Bncs5D5D" class="num"><!--pnid:yc2rtXNvcGSzM1snwNeHkS-->12.8 MB</td><td data-page-node-id="WplHZWUic207rbR0JGcVSU" class="barcell"><span data-page-node-id="S9TZmOzWkeVlBlVxLWQf7e" class="bar ok" style="width:32%"></span></td></tr>
+<tr data-page-node-id="FoR0TYXPEMSJTXBrVtyGjw"><td data-page-node-id="MZC15KsdPxklFQhXhJKBAc"><code data-page-node-id="lb9byIoR5dnJWCHgj71GUS" data-pnid-children="Sg73AVWapDHlqCsyQWPltK">PropertyChangeQueue</code></td><td data-page-node-id="HnJxZ343GC5t0x1hPn23lj" class="num"><!--pnid:ZMJMMXAaNSHKbNeRH5f3ET-->49,232 B</td><td data-page-node-id="oFpHQVgCcX47F1nLgpq1Ie" class="num"><!--pnid:BKXBlljtmWaniB62WeqsFa-->—</td><td data-page-node-id="ZG1JmSicWJOyOa9JHOOqfq" class="barcell"><span data-page-node-id="WKNLO2Bt95hYwjK6pZrKHD" class="bar hot" style="width:100%"></span></td></tr>
+<tr data-page-node-id="uOelyZnctECxAQyTQCJFoF"><td data-page-node-id="8TYbfxpFsmHsSKaRs1mPJz"><code data-page-node-id="CD7XrcGHoxdtIFO9rnTIYJ" data-pnid-children="jIbNnfQWKjqTI3y7rg8EnB">LifetimeToken</code></td><td data-page-node-id="oNcela7NMvT9JRDemSnWyA" class="num"><!--pnid:kXrz7acJkAC9TXwO7qO3I3-->16 B</td><td data-page-node-id="HzT332dMWKl0oQJgqK62Be" class="num"><!--pnid:pyWeQRosYbEvSlExcrkugm-->1.6 MB</td><td data-page-node-id="T7MnzEawtvQqXOPnnp5sjP" class="barcell"><span data-page-node-id="F971AhGIV5nJxB4endevqS" class="bar ok" style="width:4%"></span></td></tr>
+<tr data-page-node-id="7QBtiTZodW4RVW4tdspcJ3"><td data-page-node-id="LLCLgcLrrwWR5YhWUegCu3"><code data-page-node-id="87UXnXQgDVQ02EJtdZotOe" data-pnid-children="BTf7jkwOb38zkmvZSFpYDY">Connection</code></td><td data-page-node-id="Ab4Kzb1tgqa87v1CFnlAxz" class="num"><!--pnid:C4BYuEQOgGQzvOgsENVgQH-->24 B</td><td data-page-node-id="KH9FXbK2jNmj7YN0NPuzsE" class="num"><!--pnid:sM4eVH2VvdxkP292TObZW7-->2.4 MB</td><td data-page-node-id="lYNLVyDL7EgHCGomvmvMgP" class="barcell"><span data-page-node-id="TNrhUauhfPTHBWAzNuIr4T" class="bar ok" style="width:6%"></span></td></tr>
+</table>
+
+<h3 data-page-node-id="2YAl7nvY2bMCah6Wty107j"><!--pnid:wWM8rTMekptgkMvDNymWR8-->4.2 构造 / 析构（含全部重载）</h3>
+<table data-page-node-id="pKvJMOCCFqZekkUnSn40SK">
+<tr data-page-node-id="ivKrmbX50qyUa32dyCWD2z"><th data-page-node-id="hgEyqUkIUbkUhm0cXMGFMc"><!--pnid:XLq5otRBidqt1d6MIvoaa2-->用例</th><th data-page-node-id="oCXhGd1pk4nLbqGzj5lxId"><!--pnid:rGhGbMCaMzK32XE6HlqznW-->ns/op</th><th data-page-node-id="ShY2N9ZJ1ySg83q2sc9uzY"><!--pnid:Ihapit66mMNPMQC2wCrBdK-->备注</th></tr>
+<tr data-page-node-id="4SLsjSb8J9Rwi26fNPKczo"><td data-page-node-id="KCniBchQFbXmG8MWrntsjh"><!--pnid:uJGX5b64sTKLELGEho5nXv-->默认构造 <code data-page-node-id="CDFoZR3Ir9ggNf5MLjEQtG" data-pnid-children="A6ZcLr6najimomythD5UKz">Property&lt;int&gt;()</code></td><td data-page-node-id="bAnGEPgyehDNMo16okVwmB" class="num"><!--pnid:Qgn5zdeh1e4KYgbOdS48x1-->18.2</td><td data-page-node-id="Ai0TBxBlifQFCLK3zSTkXd"><!--pnid:WDlwoscdovu5HbqYMIe4pm-->要初始化 3 个 atomic + 2 个 std::function</td></tr>
+<tr data-page-node-id="pbVSZajuKRVyZDWtuSwXlD"><td data-page-node-id="m9qpOHPKQlyB3c5ZCNYRPY"><code data-page-node-id="NnkyAAfPKX0Fs1mfvy6YDO" data-pnid-children="HnPilt1hnXmY5qVa9Q7MZ8">Property&lt;int&gt;(42)</code></td><td data-page-node-id="isSbpj6woLkLmL4VQjjaQY" class="num"><!--pnid:9ugD9Ne9LE9hQXdZzNBql3-->10.5</td><td data-page-node-id="qp2s5Wo3HUfFm8NQKsdB1h"><!--pnid:JRZ1B1QTqSXjVdD75hFU0T-->构造 + 一次槽 store</td></tr>
+<tr data-page-node-id="IRLz8CJZIfJLk5t72bJrMx"><td data-page-node-id="WRbfAy2BTs8ptwOcfln2st"><code data-page-node-id="ITfVJQQxjEQvFStOyJ9bUG" data-pnid-children="GU00GOvmdzFjG3AfOqkSxr">Property&lt;int&gt;(42, onDirty)</code></td><td data-page-node-id="UJ8jsncwQb7LscgPajDBE3" class="num"><!--pnid:L0mFP8QHjAv6oEsHm6U1gr-->12.0</td><td data-page-node-id="1x8K9UJsi6FWfC9oX0zNZ4"><!--pnid:TATHN6Iyu0EHoqJkKhEJYi-->内联 PropertyCallback，无堆分配</td></tr>
+<tr data-page-node-id="aBCeVX1aKpHWLK0myKAGKz"><td data-page-node-id="STwjXUPFjvc7jsETl2kaTZ"><code data-page-node-id="M5ydmloCwkmNuEJh8j0fM8" data-pnid-children="X7E0hzATWVybiBOSFVoYj6">Property&lt;int&gt;(42, onDirty, cmp)</code></td><td data-page-node-id="Unsod0qU0xU5xF0TPuh1Ur" class="num"><!--pnid:fXL86Ibhow97JPC4YJdHlx-->12.0</td><td data-page-node-id="offbzXr7DUu9OZW5KatXRB"><!--pnid:qaHwrH8ovor2jeJ8vrVNQB-->多存一个函数指针</td></tr>
+<tr data-page-node-id="uwv4s663Dz9Eyms4A42oA6"><td data-page-node-id="VllhYTm5lDdyxvjHIuAMv4"><code data-page-node-id="mAFGezNPx8qimzLCQ48MpS" data-pnid-children="syUHs4bQcDd28Wjkvt6PkU">Property&lt;int&gt;(short)</code><!--pnid:NeFdj5clHc2Dneuee3WrwL-->（转换构造）</td><td data-page-node-id="NSIo7rudoVx1uNZA1jII55" class="num"><!--pnid:BAA3Z9ehBSvcPW2LUUON1L-->10.4</td><td data-page-node-id="Esg1C22fNcXjFMXEvTRrws"><!--pnid:XOFGGriRhDVYeZBwbJeuj1-->转发到主构造</td></tr>
+<tr data-page-node-id="8BZxMl1QTvIoYQBIsD8JKp"><td data-page-node-id="D0XDf5ZYJK4tvEBY5E2rvH"><code data-page-node-id="jH7bU6rjCe7K8DTXf6rVcj" data-pnid-children="F2jmYUv9kdCw3ymth6ICKJ">Property&lt;vector&lt;int&gt;&gt;{1,2,3}</code></td><td data-page-node-id="DtUqlXzTBHYtOYPgch50rI" class="num"><!--pnid:YAn7bDepKK2O7kFu4jt8n6-->32.8</td><td data-page-node-id="xtoFcWsbjukMfvpgTozkZf"><!--pnid:RFvV2bDQjvGtj26Lfp2YoJ-->initializer_list 重载</td></tr>
+<tr data-page-node-id="gwJJCwyhpjRL6HBpL3HEyf"><td data-page-node-id="bhBgpbEOLNaqg8wGkD5ZNe"><code data-page-node-id="2xv1JVP6apzMkxkuOB86iX" data-pnid-children="Wc8kULz5Lo6j2IngIzSY04">Property&lt;wstring&gt;(L"hello world")</code></td><td data-page-node-id="XIZ9peDYBbMhxrFYNmVi5v" class="num"><!--pnid:79oZtKvByV09rPd2MiMrA5-->39.2</td><td data-page-node-id="ULTQEMb1MtElLhALm0cJci"><!--pnid:J8MCs8npCG2xhVfBvC6bLx-->一次堆分配</td></tr>
+<tr data-page-node-id="AyERi7ERBhkQdFPtAKVDig"><td data-page-node-id="aPCjfMukwebqUBBxvW3N1W"><!--pnid:WFt0hdoZuzeZCYsUqQfcis-->move ctor（detached）</td><td data-page-node-id="HBw3wLCqe3q6WqPAwDFGBX" class="num"><!--pnid:OEr0API3ZExV9H0Qi0maeo-->27.9</td><td data-page-node-id="tVYOBy7bLURnYaB5LZMA9X"><!--pnid:1O3O5CgKiEuVGmXdsWgtGp-->含一次 <code data-page-node-id="NFXyeVh5mHHtSXPjfrk7bX" data-pnid-children="30FhB2KGMAivXOqXSN4h95">aver::verify</code></td></tr>
+</table>
+
+<h3 data-page-node-id="SAXFgIakID888g7PtzhOyI"><!--pnid:fHPAirkjJHZP0yt4LJdG7C-->4.3 读路径</h3>
+<table data-page-node-id="fdug3J29yHMvvYNLosbgzk">
+<tr data-page-node-id="xBjy2JcDcWARW1kP45nyc5"><th data-page-node-id="gjdgPMLR2o7u70cXQJClJF"><!--pnid:EAvGytQ0yUYmGAOtXDyij0-->用例</th><th data-page-node-id="YTlUqIF0FrEuWnBSiJgsq3"><!--pnid:NvKNIgqOcZni5CrS133A32-->ns/op</th><th data-page-node-id="hTvA0PjIU4q9AIhNWqpwlw"><!--pnid:khm1idyVtPPPi9kvW9E3zD-->对照</th></tr>
+<tr data-page-node-id="wro15Coh87ZFGUk1jkYbAK"><td data-page-node-id="psMUlHkJ7dOQOTBVSYsxUe"><!--pnid:Zjuw9X2hegKDGumotJeCsU-->裸 int 数组读 + 累加（基线）</td><td data-page-node-id="IKOKhdVRwUKHDCGCnFj5gX" class="num"><!--pnid:dW1ZjbCC5XoHvoTr1frzlj-->0.275</td><td data-page-node-id="Z0ujeLbMhgJlMBFNgUA3Dw"><!--pnid:RWWC6GnK7oovBHNvW0UdFF-->1×</td></tr>
+<tr data-page-node-id="dR8CJdikVMYzXpl81rujq5"><td data-page-node-id="kQqnP7H2FXLE1RCRbSwvtU"><code data-page-node-id="f2BQmOyIsNgb5eIjMlILxz" data-pnid-children="WgfiGWuaFX03NIvYbromoI">Get()</code><!--pnid:67Ijn3lIV7qpbWzrD7RTmn--> 无 host</td><td data-page-node-id="QrVvcKlN8CnejieuTSDQhl" class="num"><!--pnid:xVNu5NpcklsjtuB2YCNBhM-->4.92</td><td data-page-node-id="MLM9igoX99pBbPW3GG2Grv"><!--pnid:rnM8ODIAPOdzTC0Atuht8e-->17.9×</td></tr>
+<tr data-page-node-id="30VDGGArxQm6jV7lbiMp6I"><td data-page-node-id="52oVpq5QXEc90wMSi46tBX"><code data-page-node-id="SaGmaxxAyC5EulHcEhE1hQ" data-pnid-children="ovBmCwkw863wG0DLXggLt0">Get()</code><!--pnid:HaSLuqDqwGytbdH92QYzKl--> 有 host（虚调用）</td><td data-page-node-id="L55h4wwkAvG6ueZRfzs5Jt" class="num"><!--pnid:Hge0OE72r5c3Rj8Zr6Sxb5-->4.63</td><td data-page-node-id="O7LI31jrh2zJdLoZJ2sEVK"><!--pnid:0TQnMRyakvozJExOxRpIaA-->16.8×</td></tr>
+<tr data-page-node-id="LAh96uky8hRziz4yqsTFRG"><td data-page-node-id="kvHscC5Q07iH5rI98czg7R"><code data-page-node-id="LmsULe2vi1jt0qs9GRFkbU" data-pnid-children="DWNEBte6jG7FFnyjKjPyjv">operator-&gt;()</code></td><td data-page-node-id="ubEP0P0dQcWMxmYSyhXopm" class="num"><!--pnid:7ck4T84fSq9lcuuOpEPgci-->4.91</td><td data-page-node-id="E7tBySnFcy711sWXBQoBh1"><!--pnid:o8QdFtrA8vEmdmQRFboFwx-->17.8×</td></tr>
+<tr data-page-node-id="ZsF60ZCyc2nhATgG2PHQRW"><td data-page-node-id="gDuk1uQCmVzpu1zPXzVFx6"><code data-page-node-id="3P2IT9pktsEnOtJSY6XLEv" data-pnid-children="69dg4ObehPGFZFaxlNisdd">PeekCopy()</code><!--pnid:M7O4XZk5pXshbzfPsn9g4z--> int，宿主线程</td><td data-page-node-id="qn7EkqYw9KnxsoeKxraPBT" class="num"><!--pnid:lPUCsTvLt5GtB7tbhRireK-->1.12</td><td data-page-node-id="ynUK2AhyNjWmCtDcprUgiG"><!--pnid:ezZZKA2e7Le921EkSfTGxW-->4.1×</td></tr>
+<tr data-page-node-id="npyeJLUWz978fIzEXS6JZg"><td data-page-node-id="PdNyWnTxtS77KYPsXBMKXt"><code data-page-node-id="Qra9uwWe2W4Fadg4J21JII" data-pnid-children="IjXcLPxHkkBZaf1n8LzC9A">PeekCopy()</code><!--pnid:4N8FtWB3jCrIlT8CRlJC2H--> int，seqlock</td><td data-page-node-id="DVZgBXnjgTQeCJUHsZmgi4" class="num"><!--pnid:6HCC4UxQX1IkR1XApZRxwV-->0.92</td><td data-page-node-id="5X3JuMVfCyJYAmMczUr9of"><!--pnid:7r8dGCdFDxlMJl58fRyYga-->3.4×</td></tr>
+<tr data-page-node-id="ybTPJI2Re7crENCKsqD2Kf"><td data-page-node-id="5PDRQlX0xiXTQZnAEHVgjg"><code data-page-node-id="IUC8Q0ztTsBkHfLOJkf4o3" data-pnid-children="zXvo1oVkO0V5UuHfkC8RHA">operator T()</code><!--pnid:559TbwkV1S80ByO5qt8uUQ--> int</td><td data-page-node-id="7EOFVnAPVEe3sZoluDned3" class="num"><!--pnid:gYtS2zBzKQJ09uPARtoFgl-->0.93</td><td data-page-node-id="P8MHPk4vMkbNgOuHEbF2ZX"><!--pnid:yOuzhNV8bVsPSZxFsjt8JG-->3.4×</td></tr>
+<tr data-page-node-id="HYeataYjQFCCtiBeKVYo9d"><td data-page-node-id="YFLuStDyrwhiTQbNuW9wVa"><code data-page-node-id="WMlTS4844qYTIJ8BYoicMO" data-pnid-children="g9lqkJxMNiVCsmdiESCQzB">PeekCopy()</code><!--pnid:M68X3kbB7d1vCokAkp8sEc--> wstring，宿主线程</td><td data-page-node-id="1n4eUBgMMDQz6qvZE6kO0q" class="num"><!--pnid:mXZdlqRomYL8NXiaYI2PiI-->10.47</td><td data-page-node-id="aHujo2X06oHchlu46yw46v"><!--pnid:cwWwtlXmWBg9F8l4GVYhAq-->38×</td></tr>
+<tr data-page-node-id="poWrqfg7lVCvmtD7FzCO3h"><td data-page-node-id="yxwvNQLziB3DmGGVo5qBuV"><code data-page-node-id="Pm620mmGrFxk03wm3ynK6I" data-pnid-children="XiIMcVXGBOCcq2y4AhCbXI">PeekCopy()</code><!--pnid:auBIGybqQu2lz7qOI2Oygu--> wstring，seqlock</td><td data-page-node-id="PmLEUVSYbBdustIOZMw0sK" class="num"><!--pnid:x42AGER6oRuYPqm5haqBEu-->21.37</td><td data-page-node-id="2I5h7kgQBkmEV3CBl0esIX"><!--pnid:o4RAxxVpMZWt2rUI3EXDeC-->78×</td></tr>
+</table>
+
+<h3 data-page-node-id="oph966vQbDtW2Axk7epPyf"><!--pnid:YkqaxPuFzgVDQtwcnOnIUy-->4.4 写路径</h3>
+<table data-page-node-id="HiiuirgCNj4iuqoTqqDDaB">
+<tr data-page-node-id="SxsTrfZV6scMfSC9GzYcqL"><th data-page-node-id="r3kyYwVrPKj9SFmqvOlWfN"><!--pnid:Wwaq72yfcp6uYWGjsYkfV5-->用例</th><th data-page-node-id="Qj5Ltk4OD7rPWD8MBwCERp"><!--pnid:sgbrrLRGL7EybyVVMUgMuu-->ns/op</th><th data-page-node-id="tqUUjx8W9reMypwDfQ9U2B"><!--pnid:Lme22pq8RKNFIKmjdM4sW5-->备注</th></tr>
+<tr data-page-node-id="WODDlYE2p5f8Y3OnLUA8sx"><td data-page-node-id="o6tSMeduKlQroDIowf9fSQ"><!--pnid:sJZdK1vDpEOd9fjKWBmu6d-->同值 int（compare 命中）</td><td data-page-node-id="4nn4Dhq9NvJ79JvBbubj7J" class="num"><!--pnid:CN6eADL8IkQos80ZJU2EBZ-->3.51</td><td data-page-node-id="QkugnRGfJDA9VYVJv3CrL6"><!--pnid:rN45eKyoDWryfSdLaSiJqR-->UI 每帧同步的主路径</td></tr>
+<tr data-page-node-id="RDh0p2GeusYQNMkXhUFrqz"><td data-page-node-id="rgdmwQYiX1CKkQ9Xt1S6Nk"><!--pnid:Ktte5BryGCBCJQy5o8YbCy-->异值 int，无订阅者</td><td data-page-node-id="FmcAHwmYOSF17G5ykUDBDU" class="num"><!--pnid:WrGRhRAy58Bog3eQE4741H-->5.32</td><td data-page-node-id="T3WhwiSAIntJssghgvV1nf"><!--pnid:AIdf1W2o2bhy71dERHAVDu-->写槽 + 写快照</td></tr>
+<tr data-page-node-id="FtWUeNFZjVLdTpvhCv3dQ2"><td data-page-node-id="XWGtG6v65RFx050zoEoRIs"><!--pnid:nbmo5YyUy2Bc4ADrOyM7Kx-->异值 int，1 订阅者</td><td data-page-node-id="nvL4JeGtvpQHhA8tTDIfWD" class="num"><!--pnid:adlq9hIYn8TM8PJJaOJUyt-->30.2</td><td data-page-node-id="1PiYKzdtlwrkkGjcdcgxyc"><!--pnid:2YWI8aUAL61Z7Y9BUAJA0i-->立即派发</td></tr>
+<tr data-page-node-id="d2ULyHixIsi9YzPrlna4ip"><td data-page-node-id="Jl1K7Y39I4ZGvEVKvbHDwx"><!--pnid:T8rjBCGCXAu9S776Xx0H2r-->异值 int，8 订阅者</td><td data-page-node-id="mmXVL1GzmB500rPNapbeat" class="num"><!--pnid:vmYNsJjqRoxs1cnZcjO9PV-->115.2</td><td data-page-node-id="V1Sue2vpilVrMNbLREsRjY"><!--pnid:s8duZv15TDNt0bFdKAWuzw-->内联槽满</td></tr>
+<tr data-page-node-id="fGWlkREsijGhCHYgJuFyPr"><td data-page-node-id="VBkpIFcrSoySAx3YHAokaj"><!--pnid:wYDUUv1NBzBgQ6JaJtlY4o-->异值 int，9 订阅者</td><td data-page-node-id="qEin9jWxda2fmKXA5MDi6n" class="num"><!--pnid:8yF8qusc1pWhvNzpC02cNS-->130.1</td><td data-page-node-id="0BNSNJVhuvIsCxHAkP2A4N"><!--pnid:CwJjpPP3IB6Sp4NCmXYmjS-->1 个进堆链</td></tr>
+<tr data-page-node-id="eZk32GnIP05FO6KF1uxPJm"><td data-page-node-id="nWUrDslqOm2enHKHGetz6K"><!--pnid:F5u85SlpIGwWCxaTUVfVqD-->同值 int，8 订阅者</td><td data-page-node-id="l5NtXupjDZEN7ccegKXr43" class="num"><!--pnid:EK2EZJAmSEI8J3xG3ny9EI-->3.29</td><td data-page-node-id="0PC53YctetvamF6KCnaxkW"><!--pnid:6av6JGvmtA0aEu1hPHnCCl-->短路，不派发</td></tr>
+<tr data-page-node-id="tjQi6qAU2VEQaoMhK6gz76"><td data-page-node-id="kbBmqE6cCZ9oWnRAGO1yBg"><code data-page-node-id="0Ww8hoXbUUxps3WEYyl3BV" data-pnid-children="B6FnCw1t6dssvqbRnPcpv9">Mutate(v += 1)</code></td><td data-page-node-id="9yQlNDqmwnxYnuXYQubUcs" class="num"><!--pnid:0H2XwIef5kcGWMLG6OzvRF-->5.78</td><td data-page-node-id="vGVhHE2TYfMGriWa6eQnyz"><!--pnid:vulizVeqvM3KKp53PGXOLF-->PeekCopy + Assign</td></tr>
+<tr data-page-node-id="H51v2qaGHRMAUeAy7iDnmE"><td data-page-node-id="zrXgopyrlyAeQxCmb0pddb"><code data-page-node-id="mP6Q1IZMos7IktJKOOXgCm" data-pnid-children="blXIlKM62uIvN2Mjru8Cdt">Mutate</code><!--pnid:blHMZ7d2MXW3o8jYZVRRs5--> 带返回值</td><td data-page-node-id="1oYVQQaHAZ5o8kjnwtFwJl" class="num"><!--pnid:VycCu7NESgoiX6Dc3eb1nh-->5.84</td><td data-page-node-id="qgtQbm0yOSxCheDyuc9p51"><!--pnid:VWyWYfgH0FxI0ioF5mdAmk-->多一次返回值构造</td></tr>
+<tr data-page-node-id="bDrcOzIqtG7Zme5qSG5DHt"><td data-page-node-id="gy1UJz0VhczELadxp6elCB"><code data-page-node-id="bRCRwKyht3yM31vUcXjYvj" data-pnid-children="4wBRZexqbPi1dpTydgUJvm">StoreSilently</code></td><td data-page-node-id="Fm8KRXhe00uhoRdKHh8cHP" class="num"><!--pnid:xry84eAbOloVJfaSmGGIUl-->5.36</td><td data-page-node-id="ZTKWR34TzmDUEobBHaVMwa"><!--pnid:I0ByQkwX3oI4ovZsRVAVEf-->还含 verify（可优化到 1.08）</td></tr>
+<tr data-page-node-id="kIquqtS4z6vVoTkhk0WzGS"><td data-page-node-id="0kaz2bpDQebuO8oBUQdCZ8"><code data-page-node-id="MlEEITlrRMssakUNXHQLTm" data-pnid-children="oH04tpB4TpL2vqhwhHV6mu">MutateSilently</code></td><td data-page-node-id="1D8skh71tfYngirxREMmTC" class="num"><!--pnid:JN59Diz4B61Gn7XbmFDaVR-->5.34</td><td data-page-node-id="LkVdUgOTSgCAE5zj8VzeGg"><!--pnid:8lKZSUTUoDBb9rG01WpIJp-->同上</td></tr>
+<tr data-page-node-id="b31wHXMcVlMV8HdNDpFupu"><td data-page-node-id="xakFzhyfp6DYhCV6qaVsGa"><code data-page-node-id="KvcjPBX5wTjECK2n29VJLf" data-pnid-children="Qs2CM2OLo6RNpdk7xb161M">Touch()</code><!--pnid:DPLjmlV0MUDcPdZPrh9cLH--> 无订阅者</td><td data-page-node-id="fbnzeWCDBan2tQqpRmiZhd" class="num"><!--pnid:h5IHHU8mbvS8B5lSqSBglO-->0.94</td><td data-page-node-id="jimAaCqOF8bW8Gn57Vdht1"><!--pnid:rHdN5ZKqoKZohVPl2Rdr7w-->只走 NotifyDirty 空转</td></tr>
+<tr data-page-node-id="hOWhLjHUQJWW1EreJHUOEZ"><td data-page-node-id="pb0JKdzVS8lOTw69XxWHcc"><code data-page-node-id="lHbwY0enU4PAUHNUOXrwAp" data-pnid-children="rizihVAdGf6bBAdVOiy1Eq">Touch()</code><!--pnid:sRf2vn4ovpZtHiNQ9TyczQ--> 1 订阅者</td><td data-page-node-id="CaLztsL9MGxlBBPm1TQ9K0" class="num"><!--pnid:ODvDYGfPCY0REpMUgMNQi4-->0.90</td><td data-page-node-id="3o5xTgNho2FHhedEdLfbkV"><!--pnid:vJPPMTRi14Vs5gzeORAqar-->回调为空时几乎免费</td></tr>
+<tr data-page-node-id="RT1un6quo7EQ3QnR59R0Fb"><td data-page-node-id="XJtYbdkbQzh9Q9klaCy0eE"><code data-page-node-id="NzRrYPNVMQAYF9gYzFdwH0" data-pnid-children="B0mE1fsl2vQagDlX06hg5J">CommitPending</code><!--pnid:o74CxtTK5EWKRHU7tYvCFZ--> 无脏</td><td data-page-node-id="lpK1A8P4vUYwoGHKlYykg6" class="num"><!--pnid:SF1fdreWn612HcCjF3zvwu-->5.54</td><td data-page-node-id="ISJ9KdZgMwoMlWfTHYsCW7"><!--pnid:OXf2JIe8MdXHqkTjh16F73-->一次 atomic exchange</td></tr>
+<tr data-page-node-id="wCMqwQzNTGzt81brRgD3Bv"><td data-page-node-id="u3qtVu5PV4DK7cuU5UGqlT"><!--pnid:yDk4AMI1B1CzubqvErk0dr-->跨线程写（RequestFrame）</td><td data-page-node-id="KI4eFStS9v7I6KksnDVUVU" class="num"><!--pnid:GN5Rvkj0x2pcSO5MGUXOvT-->8.75</td><td data-page-node-id="Ugof3Bz6hpE7ZhDqdY1qaB"><!--pnid:oWAXKXp4Han1LEPPZgNXxd-->每次写都叫醒渲染线程</td></tr>
+<tr data-page-node-id="HuLM2QPapcHpw4Ndvigkko"><td data-page-node-id="N4kyx9NJwxpOYVLcdj6wBV"><!--pnid:jUqf2ogesQTDl1vAGePXWV-->wstring 同值写</td><td data-page-node-id="RcoNStRGALQ34iclfqtoL5" class="num"><!--pnid:Og1GdyXhyQMtCwm6cHTBPi-->26.7</td><td data-page-node-id="LHaC85FhDVrRFBN1Z1Lbv9"><!--pnid:qWDslNwIEAJZQnBY84yk64-->比较 43 字符</td></tr>
+<tr data-page-node-id="qrbdXNLM4d7Mhp9syPRV44"><td data-page-node-id="KGD5CLbUZ7G5HLNrmG1bbp"><!--pnid:l3zWo7JwlXNiB2nWe986wX-->wstring 异值写</td><td data-page-node-id="72qfgShXeRxaL1pYMDBUDg" class="num"><!--pnid:YfNUfx4tcBgfpLkcBJKbRL-->41.4</td><td data-page-node-id="LbslIeHi9jefG0Duehbo89"><!--pnid:tlKkOKeBiKXWgTzwBYDzJT-->双槽复制</td></tr>
+</table>
+
+<h3 data-page-node-id="Ng4rMeC6RyKdmg6l3zUUOT"><!--pnid:nQJTifDCmDdhRc4KSpUa05-->4.5 订阅 / 注销 / 拦截器</h3>
+<table data-page-node-id="k8V09fOResgOVRZ6pJjyRs">
+<tr data-page-node-id="PoJux8Z5drs4lIQvwJ9gLA"><th data-page-node-id="F5JzYVzDExPrGLbSf4DrEQ"><!--pnid:tk2D0vBZRJktOrRQx6MgKT-->用例</th><th data-page-node-id="UH8xyoaJ4q3yM2nDNuHb4E"><!--pnid:PWnPDIagV7aCVUshf97s2P-->ns/op</th><th data-page-node-id="9HUrqJs7ISxap5fJSQx97E"><!--pnid:FFLwksO1u2WxdEB1k1vd8G-->备注</th></tr>
+<tr data-page-node-id="52mYFSvj9e9jleTLAr5lWX"><td data-page-node-id="SDvdZGEhXr866lBH8MzrGl"><code data-page-node-id="QhRMqEvN3sHWKKWjlDbFqp" data-pnid-children="baKE2g8WtMR2UuMeFyj5T9">OnChanged</code><!--pnid:OC0RTYG7DccdtcJO3DoNmq--> 注册 + 析构断开</td><td data-page-node-id="P6XJPXSeyKtSzYdpbyH9XJ" class="num"><!--pnid:maVFn8KAeTyP67XnxJKcw9-->146.6</td><td data-page-node-id="ylwtzX3LSIXsYWu9WDyM6h"><!--pnid:eL0n9KvGyWtaxGd2UPji7F-->1 次 shared_ptr 分配 + token 分配</td></tr>
+<tr data-page-node-id="08DbR4PnzCkfBzKZENKJSE"><td data-page-node-id="NdbyTdlWscQQW6FHZxlYqT"><!--pnid:XWMSFDvWFD4d64rbHftM47-->注册 8 个（内联槽）</td><td data-page-node-id="wewkB1tBCr2Um4u1DrFxCg" class="num"><!--pnid:F8ytNysNlZZKRCBGPxRVnq-->657.8</td><td data-page-node-id="SLlQBHRjRUZfezDPQ2rRko"><!--pnid:MFZNvlM4oorvNO8SQP6ObH-->每个 ~82 ns</td></tr>
+<tr data-page-node-id="1xRkDXX1EEUGumXle4Qgor"><td data-page-node-id="8hOQ9bNYWRH9wNNogopTLk"><!--pnid:ua8fHc8uAYqkwxqqiEBYlS-->注册 9 个（第 9 个进堆）</td><td data-page-node-id="DLHyJ8B8Hj8eZq6buB6mZt" class="num"><!--pnid:blEwaMD52wN6jC4E0sdZ4Z-->788.0</td><td data-page-node-id="dA9uyeiVnpzCKYgUlhKODD"><!--pnid:UuszvBvIFtCWssuhv2oSIs-->多一次 make_unique</td></tr>
+<tr data-page-node-id="JexvBPcckYUVZeqpYzJ2QE"><td data-page-node-id="vewR90VhUuBSqt6sc4aufX"><code data-page-node-id="7gdNaSmJT5Mg6YkFCo0zS9" data-pnid-children="qnd3EdRtM1nyedJ0e6bVlZ">BindOnDirty</code><!--pnid:d4P6boXPhGJRuFx3ChXNeX--> + <code data-page-node-id="Nqxii2qGklS3rzBRbM2t6X" data-pnid-children="6ULHIAD7g8gQ2wTicRG1y1">RemoveOnDirty</code></td><td data-page-node-id="FOgmjgeNjh41q1tFwhmQie" class="num"><!--pnid:C5o7hoBFtFL1wu1HOQ25J4-->8.70</td><td data-page-node-id="Y7r1NEVYPWd4gvUZBffQAX"><!--pnid:HPEnfL4NW7vfD6lhtMwfeF-->内联回调，无分配</td></tr>
+<tr data-page-node-id="2ZZvIUOGCCYeW2I06SVVUk"><td data-page-node-id="FgUINpGxiWMzQ21YWvvnpF"><code data-page-node-id="3tafyuaWApxpcWmSo00iJL" data-pnid-children="mw3iP2Z9UbjUYPxtJFIJbA">AddOnDirty</code><!--pnid:uurJzv75f7Qp7050l15ZhS--> 叠加 4 个</td><td data-page-node-id="VU1j0Np72Xah9JcgDd5RD2" class="num"><!--pnid:0uXeQRWB6eN9fbNAASydIb-->74.8</td><td data-page-node-id="Kjk0pJYVpZUzD91csrmUuN"><!--pnid:a2dfKVfcQZveXU0wgvhE1B-->走 extraCallbacks_ 堆链</td></tr>
+<tr data-page-node-id="USyiwYlD1dEA8YqdE53TmE"><td data-page-node-id="43DA05FC2ndg9JtlsVL4jE"><!--pnid:3pvKaOT2R1A1vvSdjeq1op-->装拦截器后写（放行）</td><td data-page-node-id="ZKbKSRljdjsAm5DBSccWqs" class="num"><!--pnid:sR8dOkbLLF4NT5z6XcpTZT-->6.48</td><td data-page-node-id="IE4K7AfUuylBACSfmlq3Ty"><!--pnid:DvodzzQWXxrBd87m6Hsoa3-->+1 次间接调用</td></tr>
+<tr data-page-node-id="JtdzIr6SgztxOI58eO7mhL"><td data-page-node-id="8mB6jwuGXWtzEcbADuxYk4"><!--pnid:i2mEJcnkeimeLONtQ9iDwR-->装拦截器后写（吞掉）</td><td data-page-node-id="eidOIegCA3a6sUKpJT5yVT" class="num"><!--pnid:aF30fVsIcufBfzFvyp106V-->3.08</td><td data-page-node-id="Voe52kYQNvEJN6IxsHKI9E"><!--pnid:tSaCgB1kCOri0qM8276oKg-->提前 return</td></tr>
+<tr data-page-node-id="0ONO9fg0XFdSWvG1qvwcEU"><td data-page-node-id="gNLlkI3VEBgoUuldWtoH8b"><code data-page-node-id="DA8OaHwdXEQwjkisoCqbUj" data-pnid-children="jKm8raQRIbY0JZeymjnn0u">ChangedSubscriberCount()</code></td><td data-page-node-id="3UMuERx9GFxdxFDhDr1jUm" class="num"><!--pnid:SemeHI7tRC5omKNYb9314S-->5.45</td><td data-page-node-id="Qlxij2NyNvSo8P2arELoMq"><!--pnid:Tg3u9MHMCq32RtAkQdN7Iw-->遍历 8 槽 + 溢出链</td></tr>
+<tr data-page-node-id="cQcZvqrU9nJfHnTpCYuWWe"><td data-page-node-id="mW5HkfYEhen1u08m89pYcT"><code data-page-node-id="dcFoQTXiQYOOyDNY5imUjR" data-pnid-children="gTqiVGqzuBip66nhaSFA8f">RejectedCount()</code></td><td data-page-node-id="E4ls8Exo3jBBYY1XU4rE2y" class="num"><!--pnid:BVpIcxYINTeXdvuSIaj4Zi-->0.39</td><td data-page-node-id="dfVK97ilAQMtA9ViVIXnMP"><!--pnid:KMnpxskzGVYccNGbLZyKhn-->一次 load</td></tr>
+</table>
+
+<h3 data-page-node-id="tuAyUPIBKjVJBziOXDfCmC"><!--pnid:0a5oMNbFvKm4I3tsFy3SO6-->4.6 队列</h3>
+<table data-page-node-id="lbMfJCACjvhta6NlAKckQs">
+<tr data-page-node-id="FBWhlCRdIlHNLcQJG0mqsd"><th data-page-node-id="p7lNRP27RG36rlq1vPIUPR"><!--pnid:5wcocys98gAbUtuCxCDGeI-->用例</th><th data-page-node-id="W2fkW9o7041dmrcz336e1x"><!--pnid:s6GR2eHH9KPqmAFTYJY4Pa-->ns/op</th><th data-page-node-id="9vbVmZ033EvBqc2hjUOkHQ"><!--pnid:rWHC652JbeT6odibiakDF5-->备注</th></tr>
+<tr data-page-node-id="hl076CgIDI9FaqIhgZKhl7"><td data-page-node-id="L0nGJvKrm2y4xudVc6lGHw"><!--pnid:B77Og73lNfeMnFFdzN8stB-->构造 + 析构</td><td data-page-node-id="ymaRVhglXSWOzJKEYSBIf1" class="num"><!--pnid:oylICC2GoLiAlJdL6nlEZI-->1530.6</td><td data-page-node-id="4bnab3o6Ua8DOiuSfPBMBi"><!--pnid:S190NC04mssqmuzceR3wdW-->2048 个 atomic 初始化</td></tr>
+<tr data-page-node-id="g7fSw7Lk7txF2C4sklwuDG"><td data-page-node-id="vlBO3Q10oy0H5zwm2oPUCf"><code data-page-node-id="VKNT4odwsamwYPjAHfYGdF" data-pnid-children="i6DwSk4R7XeCxazHKHJwcZ">Drain</code><!--pnid:Wa5uENEGm2YZIt9ucjtRVN--> 空队列</td><td data-page-node-id="Fe6vfunbF4mxq7Z7cwDA7j" class="num"><!--pnid:dOQFPPVrui77m6GtaN2fAO-->7.37</td><td data-page-node-id="eJbMvyXBz6G92kzUCcKwIc"><!--pnid:nQ005wUbPMNfkLb3eKsEuB-->exchange + vector 构造</td></tr>
+<tr data-page-node-id="8xhW5PVcDiCkddUFzOKOF6"><td data-page-node-id="fHXH3c8wNHeuh9aIIINF9i"><code data-page-node-id="qXfwYEtJRyWWxnDSP1lTkH" data-pnid-children="qFmg22ceuDSZY1MYSHo8rZ">Post</code><!--pnid:xfmP8se9g42O7bgyxA6DSc--> 一条（含 Drain）</td><td data-page-node-id="Zd4ftdmnn2gOa6VYab2S9g" class="num"><!--pnid:pAx134iU9vxST25VuNaz0W-->42.2</td><td data-page-node-id="eYBkaBAN4WZ0IgeQBaWuRT"><!--pnid:fmJZFNwv7N1QDVhiaJPP6p-->make_shared 占大头</td></tr>
+<tr data-page-node-id="NPR9Gmfmyhpq1HoXxIUzvf"><td data-page-node-id="qkB9EXYr0DsDH9pyNy4uVz"><!--pnid:s3jWu7EPKUzbTG3LuveYvN-->满队列后 <code data-page-node-id="3WlnWh1sgpCk2ytqd8MwjJ" data-pnid-children="AGT8tjO2XO6QxS5sKHkEjj">Post</code></td><td data-page-node-id="hSMg7kS3yKa0M13N3wPRl7" class="num"><!--pnid:OSG2nZmZZXnpu6da3yJqYk-->19.1</td><td data-page-node-id="jSZIsCKCBInk3vKdyFNRbZ"><!--pnid:8q2RtVpQCy8tjzQKOiD05m-->分配后丢弃</td></tr>
+<tr data-page-node-id="Sb4UIiElo8Viq8Tg0mHXhz"><td data-page-node-id="mkYcCWfKCbLf4kXbkbb32p"><code data-page-node-id="vXAVIbzL9SwyTetwdWB3gb" data-pnid-children="7c1r45E0ZYLGt2T8gdl9nU">Cancel(id)</code></td><td data-page-node-id="17MVofwBhlND2R8fqeBvEj" class="num"><!--pnid:snzcyEm66ulJBwszJyBabv-->30.1</td><td data-page-node-id="q7GM1OnkW1tht3P1eMHVJl"><!--pnid:Q4Ko6E4NgAJMBiVNVwVg0z-->每次一个节点分配</td></tr>
+<tr data-page-node-id="v9TfEAjtcTR7ooMoe7YLOV"><td data-page-node-id="5MKhozWE2ilM4UZkBXEpFL"><!--pnid:soKqYR1yvLkuZwM91ipsZd-->512 条批量（摊每条）</td><td data-page-node-id="cyPpz67KdzY7e6CNiKWq4x" class="num"><!--pnid:nRkI0vdGIIQAuGHjJTMfae-->35.8</td><td data-page-node-id="xDPvYsINzr4fWhQmfLLJAY"><!--pnid:9UPGgoFfGmOY7PStTmfFE3-->批量只省了 Drain 的固定开销</td></tr>
+</table>
+
+<h3 data-page-node-id="ZywMoHScRIcvs6Yt6r3TQm"><!--pnid:weiiwdvhXXo7HcP0LYazTr-->4.7 批量提交与死槽</h3>
+<table data-page-node-id="XVqi4QZ6qGXvVRtSKrHGAU">
+<tr data-page-node-id="szX81ZDWFyZ5QtdPdAdKKv"><th data-page-node-id="YyPRXsfhMFHtWuQQHj7GrA"><!--pnid:OW0OLfLeNVPp1cRxj7gkKt-->用例</th><th data-page-node-id="573btUU8c9kfSaklKPqyos"><!--pnid:Ojp47GWM3xSVG9CX6vXNrF-->ns/op</th><th data-page-node-id="Kca8c1ONwJP8vSqdFShyNp"><!--pnid:SJetP7ZAcryTyPhKKqQhof-->备注</th></tr>
+<tr data-page-node-id="QTXnqW6Ee9HQYEPPqebTbI"><td data-page-node-id="D6tEY6QB7QAjE4nPs68ARA"><code data-page-node-id="TE1O24cmrawXgMnxZGDJgh" data-pnid-children="fvxdd8ewlXf4nbRRBQ8x60">BatchBegin</code><!--pnid:xd44XVAM9uqpQnxeBWq9hf--> + <code data-page-node-id="mYmx924lTLROZeMmYrceSH" data-pnid-children="9eg36TaXbNUrVjYRGePnmv">BatchEnd</code></td><td data-page-node-id="wYvYX2l1iq52HWFFJ91wl9" class="num"><!--pnid:JKyj0IGllVHmOZ8ZbylTit-->11.4</td><td data-page-node-id="36f35JLqm2o8AytFzRAzap"><!--pnid:vRqhjXiDZKg1SGBSTMRs17-->2 次原子 RMW + yield 检查</td></tr>
+<tr data-page-node-id="ghANkFzjlXyWp456vfEHbA"><td data-page-node-id="wl1t6d62xn3DCPm7JOugWj"><code data-page-node-id="Lxpd7XNwmckemimSqOVwaF" data-pnid-children="vLYVquHAfm2Rrsmz1gHQZp">property::all(空 lambda)</code></td><td data-page-node-id="Bb2WpQ9II165Hl1EMYPrPY" class="num"><!--pnid:UTSQQQcnHq316ayjLHrqwC-->11.4</td><td data-page-node-id="zKvB3gVH1tnvx5ddANasBg"><!--pnid:y1OPgDd0EWSKkIYgP9Oy03-->多一层 try/catch</td></tr>
+<tr data-page-node-id="nRpMcOSpHivm5Z1Sb4jGQC"><td data-page-node-id="qkn1SOXCHc8m664gvzYKvM"><!--pnid:2kGFJljDWRYqp4XcKSYsj4-->派发（churn=0）</td><td data-page-node-id="Bg6dF1UUPnMmMzCY4Wxhdi" class="num"><!--pnid:WXopMMoCzyf5AoeREAdtEb-->29.9</td><td data-page-node-id="jAhseOjfiEhKZvbYJhMvls"><!--pnid:rf7i5NvUZkR7I8oalFSgkm-->1 个活订阅者</td></tr>
+<tr data-page-node-id="Pr4MxCpWFYIjOOHGMuMkm3"><td data-page-node-id="8Kzn3WBMyFaSbbtD8v6GWG"><!--pnid:grYkRfWdiIaVAVSNGVi31Y-->派发（churn=8）</td><td data-page-node-id="rJf56GZluPG7EMOlV6lNA5" class="num"><!--pnid:2Lf30pLv65H7p4ECI3onWD-->41.7</td><td data-page-node-id="syaqAJB380kPhpXRzjmKyK"><!--pnid:u1oUis6t08lyLCRaqhpfxF-->内联槽被死节点占满</td></tr>
+<tr data-page-node-id="DDTBokdcCLMgK03iKLLqF9"><td data-page-node-id="p5nt6VHrU8Da5CaHFubjw2"><!--pnid:zzKXIMtXIYRw8werA8xAGb-->派发（churn=64）</td><td data-page-node-id="grjybl5ShS5brgIJWCYmFV" class="num"><!--pnid:wbhGte4uPxloJEcTKIIoNB-->154.9</td><td data-page-node-id="ciZcgmlHGaZL2nsbYYT8fA"><!--pnid:02nfd3T7BuKt8WNc3JHHO1-->堆链 56 个死节点</td></tr>
+<tr data-page-node-id="6NDtlGoi7yRpCT4lFrsr1A"><td data-page-node-id="8cClLup0tkeMhvi5VvequV"><!--pnid:dg9ZsOxZuLw44iZjWgFcLW-->派发（churn=512）</td><td data-page-node-id="KOro4nARdWvVnuVNP3dGB7" class="num"><!--pnid:ztvwBGe3eLw4Ui6SgnamJo-->1132.7</td><td data-page-node-id="R9Pc4fPjqo0tw8mhMQkEiO"><!--pnid:GCdVWHHcTqtFpb9Kc4crfu-->堆链 504 个死节点</td></tr>
+</table>
+
+<h3 data-page-node-id="rEZMmiQ5acDdC645HCOMuv"><!--pnid:UoQ3pBENFC503eapPSVi6o-->4.8 并发</h3>
+<table data-page-node-id="q7qJX3uHXc7FinfxZTdl4r">
+<tr data-page-node-id="6FAHc92QTOjJJJElGcwjNI"><th data-page-node-id="Ab7hTrCTWIRIebXU7V9TyS"><!--pnid:eKsBNOPC2HzTwd4IR4v6iR-->读者数</th><th data-page-node-id="Trfga9fdUzDwO7ft7T0x0z"><!--pnid:KeZj7GzPTA5Fro9oM1TodA-->写/秒</th><th data-page-node-id="WD3HGiR1tV5sbsojQV4f80"><!--pnid:WJNxs2HbTRXippdDb9LjiW-->读/秒</th><th data-page-node-id="FOSZHd2z6tQooGqeRV5gr5"><!--pnid:t8LG0iCzSKhszdSJA6h1gQ-->读到空值</th><th data-page-node-id="886U63nkUo8AOduOtctRRT"><!--pnid:VnuLv9CVC3NF1AROdaoLlw-->备注</th></tr>
+<tr data-page-node-id="XwW0595PcU5emob7FgCdxY"><td data-page-node-id="lsMmAHgmNxRTIW2ylbO2qC"><!--pnid:2sqyfZ8yPE2ZpqBM6gqjvF-->1</td><td data-page-node-id="I5otthmtWfAt6EYKiEaoQk" class="num"><!--pnid:ZRHG1w1uCfbEwkR9CU9Bxr-->7.88 M</td><td data-page-node-id="tBuLMDRgScV8MKRwFy75uk" class="num"><!--pnid:ppisSj2ev6FenjK1blhHtx-->35.7 M</td><td data-page-node-id="sfgJ8SvWal6e0QV2cLYjYC" class="num"><!--pnid:VtqbVVUhgc4lRIkzmaO4eP-->78.3%</td><td data-page-node-id="C6axZaLvIJ3i77I1Oh0xyO"><!--pnid:grLL6RRiN4Fj7TcLOyVfAq-->—</td></tr>
+<tr data-page-node-id="Ok9rDxrgkYe9NFtd5FrOF0"><td data-page-node-id="RpWtkL6Ztm8SJiIofDjfTa"><!--pnid:e50CxmzuxIbb4WZcO8SBRO-->2</td><td data-page-node-id="5DOU7lOJae0Q1ZKYYMSyDx" class="num"><!--pnid:Axyfe6bjH4mJxzFiHCPW09-->5.63 M</td><td data-page-node-id="o96dDdABei4wSEdPJxxc4q" class="num"><!--pnid:Rzl7aYpX7g6wrJywPJQYTg-->111.7 M</td><td data-page-node-id="l0fMRMMOOOMNJGVmfgFjW9" class="num"><!--pnid:DDJDrhcUoP0p4CHV0U3Hra-->90.7%</td><td data-page-node-id="Lbwa8h0ovlSoBwcLiopI82"><!--pnid:vhS6VXgD7v5WlCn8vFxsB3-->写者变慢，失败率反而升</td></tr>
+<tr data-page-node-id="9mlxW1zYtj8zQJqmUB1DHC"><td data-page-node-id="fb33zsy6xA7Ciq0tLHnl0y"><!--pnid:unWm5GJMo6NIztyfv6gnk4-->4</td><td data-page-node-id="P5yx14nMokhsJny8bprfFy" class="num"><!--pnid:J7svDDfD81shvUNpYinjl3-->3.68 M</td><td data-page-node-id="hjeFFip1GTUAgWilg9ZIQp" class="num"><!--pnid:piNdVMB6HVnlVNpE5tZj1N-->142.5 M</td><td data-page-node-id="Gpxt8jq7cvzUlGfw9LdZXG" class="num"><!--pnid:iPAk8bPDjrZJl3z1c4b2Ss-->84.0%</td><td data-page-node-id="UGi1lZDnRMTePryzY8tf8n"><!--pnid:9bVMZNgiH5TysePhOYIGGg-->—</td></tr>
+<tr data-page-node-id="3eiK4XH2Y1YwmfNbAaN9bS"><td data-page-node-id="H3JjNK1wCYuWsrWkmbVOHC"><!--pnid:g2XhEbwCAdrR0dn8NbaFk6-->8</td><td data-page-node-id="OMcMTktE8HNSqzmJxOUtzC" class="num"><!--pnid:ULTT81aLsO49Q0IOY7PnmB-->3.27 M</td><td data-page-node-id="r5R98fiiatcQzre1DoUH6m" class="num"><!--pnid:7nyEQp7EZv1YIDrxbYDec1-->206.8 M</td><td data-page-node-id="8GYjfsffkrOTAcEAMTGrp0" class="num"><!--pnid:MKF1rBiEsaIxhH8UiwqKm0-->75.9%</td><td data-page-node-id="qOWSVZpHtTFHBA6cbaf9gT"><!--pnid:XuM3fwxe9DGKA4V5ZKVBZ3-->—</td></tr>
+</table>
+
+<p data-page-node-id="NBU55wfOxQ9lU8KrmoUFwt" class="small"><!--pnid:fpH510ZDstZh1Pj7XC6ZCz-->「读到空值」= <code data-page-node-id="FRWKv9lXYxbWGlWwoSYjFb" data-pnid-children="PbDRmTbzsk4u0EMRJpFIG9">PeekCopy()</code><!--pnid:gRKwTxDJ6zbW42DPpIEKd2--> 三次重试全失败，返回 <code data-page-node-id="3ANjZmVwqEvMMt2PoIdJTW" data-pnid-children="ECiFP3wCj1uSxtmmpAuje2">T{}</code><!--pnid:NuchzW5J1SoPoZCzGNCO5t-->。写者写的是 43 个 <code data-page-node-id="tOcr2GTcGLLPk7HnrMAt5W" data-pnid-children="rUhIAxOzwJlXwcBsaockdX">y</code><!--pnid:6oglgohQGOPgWh3sSZT9XS--> 开头的非空串，所以空串一定是失败，不是真实值。</p>
+
+<table data-page-node-id="xaCnSJOUbkhGIxL6pnqMc9">
+<tr data-page-node-id="tPZUArX8Qucuf2CgAOMEn6"><th data-page-node-id="ikEP676GUmMHtqzwh54f22"><!--pnid:21VotqJT1bmEFwDD913L69-->写者数</th><th data-page-node-id="1rmk3XBdYU9JGBKdkDO1Bb"><!--pnid:afX1qhOdwRC4AxA7Wq83db-->写同一个 Property</th><th data-page-node-id="Vbo5AMeVED4iW21HfbQMfP"><!--pnid:F6Da9YM3ImrPFuqhFKuOrB-->各写各的</th><th data-page-node-id="JzkBSvFHWJNJ5kkKdqyZQx"><!--pnid:0ALPgTQXBPsfyKaRgbhT8w-->争用损耗</th></tr>
+<tr data-page-node-id="soRg0tPnpl36i9RtuDdrwW"><td data-page-node-id="6nkKGJxGmYkPqrtV8F6AtR"><!--pnid:DGfJwU9y3rniG6DiS2RRsH-->1</td><td data-page-node-id="FkAEgZr1Tf9hkVZxHSD7Ev" class="num"><!--pnid:zE4e2hYS7Zf6N36vFSrsvM-->9.0 ns/写</td><td data-page-node-id="WMZ7INwDgNUDlIooxIGZD0" class="num"><!--pnid:mRENbpFvtI2PzqrxUcySI2-->9.0 ns/写</td><td data-page-node-id="hB9PRf8URvY3xmJeZuVZAO" class="num"><!--pnid:9SpngMYH7XkDUFyE4zP6mI-->0%</td></tr>
+<tr data-page-node-id="GhrIWdMFVA5Yj6aT9mSoAI"><td data-page-node-id="tBltZ6kfod1vsUVzjV0FbT"><!--pnid:zwgOWGyKlprs12tpnkfTUa-->2</td><td data-page-node-id="1L7qdF9O3ASZddYsVio7pe" class="num"><!--pnid:6Wjg6CEvlIdLScLftr92ix-->53.1 ns/写</td><td data-page-node-id="S638jYYw6b0y0WgsVDxHsm" class="num"><!--pnid:c80NWkMiLFAXcog16EdKmY-->19.4 ns/写</td><td data-page-node-id="801aBWo0ctuD1mIooN0ciU" class="num"><!--pnid:imInJNpyAEl0XPaajp7dVf-->63.5%</td></tr>
+<tr data-page-node-id="BhTz5SfKKFM6FHeM9XC27Q"><td data-page-node-id="fWQn4TDaa8xl9tIDn2gaSc"><!--pnid:YRAZ5OUoyiTodyGyYp8V2I-->4</td><td data-page-node-id="QzXWMdRb3Fg16mrUShd0rE" class="num"><!--pnid:4481zqe6E4sJHWbhzDwkXr-->98.3 ns/写</td><td data-page-node-id="HeAOMxDEE9qRwhFjqmGvhL" class="num"><!--pnid:dNdNcMzJYqScPcTVtRKzp1-->17.3 ns/写</td><td data-page-node-id="IyGEn4zuze6wtIQ2Ujaknz" class="num"><!--pnid:sLYcq9wk9dimYA9fx9pkGW-->82.4%</td></tr>
+<tr data-page-node-id="gjqSIx9EFIhJHhdlf7x4VG"><td data-page-node-id="HJKF2D8z5SMdGGgkE4d3LH"><!--pnid:6c9jZ7PWZNgFbb0IsUq9Kd-->8</td><td data-page-node-id="ptYwpCkdP0WLiaDv59t2AE" class="num"><!--pnid:19NUH1g4BZyZQbYZu8Q1Vg-->99.6 ns/写</td><td data-page-node-id="9kuAxgpMUSycG5rBstp52f" class="num"><!--pnid:75ibu1q1xWPmFdUe8sJ0G5-->26.4 ns/写</td><td data-page-node-id="bI7TvdrEypR2n0BceTso9w" class="num"><!--pnid:KdSHcyRskzU2ztjk1WP225-->73.5%</td></tr>
+</table>
+
+<h2 data-page-node-id="lYni2wKWKfkyjj0HHrwwQC"><span data-page-node-id="61Bda3ycmLGZSHbWSAv5uh" class="n"><!--pnid:kwlPEUalteEjCWNwNoE8jB-->05</span><!--pnid:2O9mXcnAJ3PBfGuZzxrFQ5-->发现清单</h2>
+
+<div data-page-node-id="wzJjvelZX7CKU1Av1V0I22" class="finding">
+<h4 data-page-node-id="bPyHAlmeoEdODGsBt4mWRC"><span data-page-node-id="KekDXBbvmbFtE1zrkPKXM7" class="tag fatal"><!--pnid:uXMa5mM9UkXicnkY9uP67K-->致命</span><!--pnid:SoEIsKOKzlmdMVcQ1HYSca--> F1 · <code data-page-node-id="5lqV6x8fEYDyrIM0BlJXVs" data-pnid-children="xiMHeNlg1SHkpjef3WhTa5">PeekCopy()</code><!--pnid:GRviPireEwspQv2s5ycTyg--> 读失败时返回 <code data-page-node-id="UGi0Lon29opILEbrZEt60A" data-pnid-children="4Ocy6hg7Mbz9Cmr4NdItYW">T{}</code><!--pnid:RiCEW6W6vWDbmRuqAt19ir-->，而不是「上次快照」</h4>
+<p data-page-node-id="Qd2hbAjX2WX6y1B8kRk7YI" class="what"><!--pnid:aWbKjJ52A5875LcZu2ItG9-->位置：<code data-page-node-id="wzYl4V0ZDsXMpVN1qxcJoV" data-pnid-children="3dOunhSLJ01SSbjn4099gq">PeekCopy()</code><!--pnid:QyfDvCTBVeXyU4k7LmZZpZ--> 第 976~988 行 / <code data-page-node-id="Tbn1HaX2IycqmWM1nEPBcN" data-pnid-children="zzKy4GiGgmBV5tnQ4Ba1s5">SeqValueSlot::Load</code><!--pnid:Stc9K7dy5aiaAef6WdDA7V--> 第 806 行</p>
+
+<p data-page-node-id="0M83iE3cSSFEopnaSynmcD"><!--pnid:lo2vM75YfzO9mJzu8mT8RO-->注释写的是「≤3 次重试后回落最后一次快照」，代码写的是：</p>
+
+<pre data-page-node-id="5LzrPkeClpnnO20cru4wqR"><code data-page-node-id="XLdSw9l2bMulJyayXRhXEU" data-pnid-children="r5vQsH1D2L65PzOy6bcTZJ">T copy{};
+if (!slot_.Load(copy)) {
+    copy = T{};        // ← 不是快照，是默认值
+}
+return copy;</code></pre>
+
+<p data-page-node-id="CZ7Sw3l8SnuPzeUbOBkFBI"><!--pnid:NhbMYOkV8erf8ZwgUHkxHq-->实测在高频写下的后果（<code data-page-node-id="ijRLkliKUdh8Mm7fzSbWpF" data-pnid-children="oqFQmdqoythSKH6OE96k9m">Property&lt;wstring&gt;</code><!--pnid:oDWqFgkHc1O8AliiDO4k5J-->，43 字符）：</p>
+
+<table data-page-node-id="frkf7mh11NtCaQZ1mVwZ1F">
+<tr data-page-node-id="7Tkmgf6v6vHZ0EualV6hSz"><th data-page-node-id="YY9r5yT0IIFmln09fl8UD3"><!--pnid:OHV3ZM8bDeqYiIia1K5SH9-->场景</th><th data-page-node-id="JdEoBzFuKdkLBLUqMmqJX3"><!--pnid:hkua0pC39MxO4zkUpzOr2M-->读到的空值比例</th><th data-page-node-id="c1oCQ8PZDiDMvD5kneeUpb"><!--pnid:NSBAx0JDSX3K3FD8tJy4gG-->bar</th></tr>
+<tr data-page-node-id="Vb1YAPLjnN8LQdNyCWcr66"><td data-page-node-id="bkoazG7NKXFO8CsXoOBSkb"><!--pnid:drPWzc2NFMNu5IK6Hnavwp-->1 写者 + 1 读者</td><td data-page-node-id="QJk20MstzPMks5e18cUffN" class="num"><!--pnid:JzfmrdahHSdWGMfJ7C3Jlt-->78.3%</td><td data-page-node-id="eqEJd85YwYdQLMdONTvgIW" class="barcell"><span data-page-node-id="6VS5rr5sREhqVqjwTfpvCQ" class="bar hot" style="width:78%"></span></td></tr>
+<tr data-page-node-id="6KfcPqJniJMfyEYTaChhgb"><td data-page-node-id="lm8sV8DuihBKptevFInf33"><!--pnid:0GAyaRm7GZnJyTKdLIfSjY-->1 写者 + 2 读者</td><td data-page-node-id="DdYNMXHgmccy3cqKoyFXW4" class="num"><!--pnid:0nMhDCEEY0DdCjGxVRVjsV-->90.7%</td><td data-page-node-id="M0uh0IPbXNXLkJdBldMoXV" class="barcell"><span data-page-node-id="WHVgmpDPwkiPzQjn9WRDfL" class="bar hot" style="width:91%"></span></td></tr>
+<tr data-page-node-id="KRKdQM2Ge7pd2kMA2ywtHq"><td data-page-node-id="fy6QzowqylJEhlEbQEdsXq"><!--pnid:2rHXGT630eg575jFsDE8c3-->纯 seqlock 微基准</td><td data-page-node-id="NcSB2EuNGvmoeAYUMU608w" class="num"><!--pnid:kW7cVjRKLZkLEKFLtKbcLd-->99.95%</td><td data-page-node-id="rKrkG3Q8HSw5hqxW4ATS1x" class="barcell"><span data-page-node-id="Xc7j94L7pn9fH1fBxBbkEe" class="bar hot" style="width:100%"></span></td></tr>
+</table>
+
+<p data-page-node-id="fyaPQLRkcbcrXe1GArIxsT"><!--pnid:yAFvkT9Dvlwf6cmcghgD62-->根因不是「重试次数太少」，而是<b data-page-node-id="hEyXBXtVU8ADjdbSyoc4u9"><!--pnid:bxWlzB88KbOkDtPCDNmlaf-->读者的拷贝窗口和写者的写入周期同量级</b><!--pnid:FkGJBmPBf3ZSfRUXi9iAGD-->：拷贝一个 43 字符的 <code data-page-node-id="9gtNm2xv8vwIFqkpiI1EWt" data-pnid-children="kbEMnPGPn8W32ilktetLPk">wstring</code><!--pnid:yoIk3dihdgOX4H5kKRCztc--> 要 40 ns，写者每 100 ns 写一次，三次重试的窗口 120 ns 恰好覆盖一整个写周期。把判定从 <code data-page-node-id="bfo1Z7jPcPLLpf0CmDe5o1" data-pnid-children="zURKHpWKJFu4YN3gF7tX3b">after == before</code><!--pnid:Lj7qr1s3ZJo3jE8UoEKwLW--> 放宽到 <code data-page-node-id="qXoOLs1JNHvHBCZpeFJaSh" data-pnid-children="uUjHAjxA4iaCMzW71MFNrF">after ≤ before + 2</code><!--pnid:tiXkJHENk7TKVrY5cwZMWp-->（双槽保证读者读的槽不会被写者碰）只从 99.95% 降到 99.82%，因为这仍是概率问题。</p>
+
+<div data-page-node-id="jVOJBr0RNDFfk9mYhEWUN6" class="callout">
+<b data-page-node-id="ur075iJwpbMIgKFVHuFxN1"><!--pnid:4QkrojMNHfSkGnppNcTcSJ-->最小修复（已验证）：</b><!--pnid:Nmu8rNsK0WktYylgV8BD5T-->失败时回退到本线程上一次成功读到的值。加这一行缓存后，空值率从 <b data-page-node-id="BF3mUJkXp4Z14gXXAAYdrY"><!--pnid:6ZXlncbBQJQ6xCgEVIO4Ol-->88.7% → 0.0000%</b><!--pnid:jIIDbuUynsMvHM99Wy3O8C-->（20 万次读里 0 次）。代码量约 5 行：
+<pre data-page-node-id="bFnd7GHbiJc2FzpsssCuNc" style="margin:8px 0 0"><code data-page-node-id="NZLA9WGx9afmW9ruBgWXwM" data-pnid-children="LhnkVt0pKdwI3w429DnuWs">thread_local const T* cached = nullptr;  // 或按属性 id 索引的环形缓存
+T copy{};
+if (slot_.Load(copy)) { store_cache(copy); return copy; }
+return cached ? *cached : T{};</code></pre>
+</div>
+
+<p data-page-node-id="HUxlB9NNhlZoLYZndawShr" class="small"><!--pnid:dSOBnhhcwZK8hBGBXXMDLK-->治本方案是别用 seqlock 保护带堆分配的类型：改成 <code data-page-node-id="iJWFVyNTJx8NXYngGlmJmL" data-pnid-children="bLhMakbxMX2OkkBmggelhg">atomic&lt;shared_ptr&lt;const T&gt;&gt;</code><!--pnid:Wk7MKNWQWjSiKIoAZejarv-->，读者只拷指针（2 ns，窗口极短，几乎不会失败），写者每次分配一个新快照。代价是写变贵、多了引用计数。</p>
+</div>
+
+<div data-page-node-id="wkIG2787ZdWzzkKLRnQlK2" class="finding">
+<h4 data-page-node-id="neWts2MgVBYzqeg32zi5Fc"><span data-page-node-id="nNtcYFE3d3wVO5MFoAgvZI" class="tag fatal"><!--pnid:kV5idOY7NjOhnaHX7ps0Uc-->严重</span><!--pnid:PmMpVqorOlKvf16yHg5ETV--> F2 · 订阅槽永不回收，派发成本随使用时长线性劣化</h4>
+<p data-page-node-id="N40fscyp3TUqCkn0AcaQHa" class="what"><!--pnid:lKASshBLXZmo3xqpow75Z8-->位置：<code data-page-node-id="Ybu3cJYqVflxIirmwRoF0F" data-pnid-children="I8hE11De8QHnAyj6tP6sPH">AddChangedSubscriber</code><!--pnid:TD2eJtyIcxnEe8VF9UTLHh--> 第 1359 行、<code data-page-node-id="Vg5cgehH5JPe7d4hry0Po5" data-pnid-children="fJmEUgHLaohINxRAAAeR4s">ReleaseChangedRegistry</code><!--pnid:qHqpgLl2kLgSuslNqLbVe3--> 第 1457 行</p>
+
+<p data-page-node-id="I0E0B0YIsZO5akqYLhJ7bN"><code data-page-node-id="VPL9jSjXrm1I6ATBGwRixk" data-pnid-children="kIUZC29TX1GZTZYYTZyLw8">claimed[index]</code><!--pnid:ATbuKI6pJdlArlRrZ1eQhw--> 置 true 后再无复位路径；<code data-page-node-id="Ta16KzdTmCHXLglekocOiI" data-pnid-children="saw0M6qJg4RPwIlAs7idRR">Connection</code><!--pnid:PbpfcDc17RxjwqgvXEBsP6--> 析构只把 token 标 inactive，槽位与溢出链节点都留着。<code data-page-node-id="EKyY89DyUTpdo4ph7IPkH0" data-pnid-children="vlWEbwx5XmWoIiMvE9AnRe">DispatchChanged</code><!--pnid:1tGMIgeV0dic1ad4OZfiPT--> 每次仍要遍历它们。</p>
+
+<p data-page-node-id="4nABitmK6dVW58n0AV0kog"><!--pnid:oAnZah1p8m1KxgVVW2EKCR-->实测：<b data-page-node-id="R4yZ2anUfdR2VnqTIxJRHi"><!--pnid:wImaHCy9OLrGUdzmgh5PRv-->churn=512 后，一次普通赋值从 29.9 ns 变成 1132.7 ns（38 倍）</b><!--pnid:vpWCxuDxIVTwMG9wr6mQpR-->，而且不可逆 —— 只有 Property 析构才能清空。</p>
+
+<p data-page-node-id="QqeBFZrgRxStIamIl9eUFL"><!--pnid:ae5YMDnAPp4RrDGsptWwoF-->这在「列表项复用 / 面板反复开关 / 主题切换重建控件」的场景里必然发生。修复方向：槽位加 generation 计数或 free-list，<code data-page-node-id="4vzzUE1C2LnPDueNswUDPM" data-pnid-children="umPYvE9gOtOMew0UaAYSIc">DispatchChanged</code><!--pnid:1nx8SDQMc5MzY4qMd0E5Ec--> 顺手回收 inactive 槽。</p>
+</div>
+
+<div data-page-node-id="alVLkI99PkvU0si6fBE9Li" class="finding">
+<h4 data-page-node-id="A1vFdyK9wygZugb3TEbuh3"><span data-page-node-id="Pc8YsvYQu7jVPMKgSnjms5" class="tag warn"><!--pnid:tiMPYCk00HgHyDGKYar47n-->严重</span><!--pnid:LrJzKzrdz6zNN6ozyGjuVE--> F3 · <code data-page-node-id="180jtOzgsliVst12yc67P8" data-pnid-children="f7fzmrVfuNSY8aBY7w8e9h">Get()</code><!--pnid:739Y3hpZrubi25fkWJZ2zL--> 的「零拷贝读」实际要 4.9 ns</h4>
+<p data-page-node-id="oqVd8fXb1OTVcVrBFR4fLx" class="what"><!--pnid:2BmalqLy4VbTtPuisHTMtV-->位置：<code data-page-node-id="KyOpSXOv6GRLDX2vKhkdzt" data-pnid-children="Rcxcz5gqkPmg2Yy9cdNPEi">Get()</code><!--pnid:sK9Ryr0dO4IP91z7fE4Nfu--> 第 965 行；<code data-page-node-id="Ucd9iGmK60YWZ2Ev1a4JSC" data-pnid-children="VfX7uLOKagjxc12xPmodUP">aver::verify</code><!--pnid:uF8BOfFvSjVHW5wAgbsxuE--> 的失败分支</p>
+
+<p data-page-node-id="E0OJuPGtVJEiTX0uwUuOaO"><!--pnid:yARHYG2OSWUur2KdO6iM6O-->不是读内存的问题，是 <code data-page-node-id="V7lQRo7j7XhrE4AWOBhXPk" data-pnid-children="F4Gk7pOemDhjG1ya2oa7gH">verify</code><!--pnid:vIrKvFN1vJzIMh9cvCa1Fm--> 的失败路径被整块内联：<code data-page-node-id="jpAd1oCiKLIuEFlLHU2kGM" data-pnid-children="FIAFVZNWujrUF6cAAkPKVb">find_last_of("\\/")</code><!--pnid:ThYOeaykEnl5BSuFIHqRp3--> 循环 + <code data-page-node-id="PB7ZvHvM5NYToGcsFnY5zH" data-pnid-children="Y2HxFR9eBNR8AYPbW4lH8x">std::cerr &lt;&lt;</code><!--pnid:x6TMTtnyG0MXxMMjNxE32E--> 六连发 + <code data-page-node-id="bujfZmTARhS0l12FVlwLeG" data-pnid-children="DVxpH9zwzGU48zSbsCRlhx">terminate</code><!--pnid:XiFF7dpkoatT9buZcWvbou-->，全在 <code data-page-node-id="AT3bDZL6qvMY2dHwPJqpyS" data-pnid-children="vPI5eYaszU7AfMzRYha8A2">Get()</code><!--pnid:uQcA7RpXlxWCCLl2Ndlswk--> 的函数体里。函数从 68 B 涨到 347 B，prologue 要保存 3 个寄存器，热路径被冷代码包围。</p>
+
+<p data-page-node-id="vVLlK9AOBqsZUL4ADKFMgS"><!--pnid:yGrR0vvWSYlQG86QfaqrP9-->把失败分支拆成 <code data-page-node-id="3dpzn5a6P7ep9dvRudWgOY" data-pnid-children="GgDMuu4XwNLRQT2xxg1ugc">[[gnu::cold, gnu::noinline]]</code><!--pnid:u7HsIgtV9WVkS9N4Yn6FFg--> 后：<code data-page-node-id="lkfxDqjPaB6MnADWAGFCvk" data-pnid-children="9RxHIO5vJeQI0BXaEkv4pF">Get()</code> <b data-page-node-id="rWTTfOhIKfqTUHGJeHB4NQ"><!--pnid:weDTBwOHiR1JPUUZR4ZanC-->4.60 → 1.09 ns</b><!--pnid:jETLXIgx7gm8s5qNRHnZrq-->，<code data-page-node-id="Q473lbajOnw1Q39fOZF4qI" data-pnid-children="ZM0ms3TlH7ILomVDfItbci">StoreSilently()</code> <b data-page-node-id="UKHDkf2ZBWMIj0OMLtaC3c"><!--pnid:U6FD3JaNs6qSjdvDfjxlpF-->5.14 → 1.08 ns</b><!--pnid:eNeB4VM3DT7PWE4byuS9Sv-->，函数体 347 → 68 B。</p>
+</div>
+
+<div data-page-node-id="VtgfKT56p1Ef737QfWcyp7" class="finding">
+<h4 data-page-node-id="jwJG2BSyLRofDy0g4PC7sE"><span data-page-node-id="Dz1KtTT3SpWm3LLZQatVKL" class="tag warn"><!--pnid:5VyhJTvOGchya2errpAKdl-->严重</span><!--pnid:kVZlgJY5vrsSatuUSaCjM7--> F4 · 每个订阅者每次派发多 ~9 ns</h4>
+<p data-page-node-id="4WyPs3fEoMY19oJNUY4YD4" class="what"><!--pnid:aw7yESncyj4iGY0ki5dle8-->位置：<code data-page-node-id="wiUhcIajNOI4NZaU2x6lAZ" data-pnid-children="G3aGfCwH0DTJUUH04WczMF">DispatchSlot</code><!--pnid:BNQEsuEt5oLpTkQUELLRVe--> 第 1448 行</p>
+
+<pre data-page-node-id="SkVKWRPWFAkhCAV4f1fbok"><code data-page-node-id="3iRSjX4DvfNmsOtXqBAgoS" data-pnid-children="TJxSOuyyATj6vlgP5fkZGR">std::shared_ptr&lt;ConnectionToken&gt; token = slot.token;  // 原子 +1
+ChangedCallback callback = slot.callback;             // std::function 拷贝（&gt;16B 会堆分配）</code></pre>
+
+<p data-page-node-id="gdbyAASqGFmKaAZr6JAVHp"><!--pnid:EqEWQaFfxVxn5ZBaEM3w2R-->8 个订阅者时一次写 115 ns，其中约 70 ns 是这四次拷贝（8 × 2）。改法：用 <code data-page-node-id="WkeRqAhHyzDsw0vnoNGmRx" data-pnid-children="8SNFDg2GWwdBj0dXfWvpOH">const auto&amp;</code><!--pnid:6X4giDfQbAJkCup6EKHmoS--> 引用 + 只对 <code data-page-node-id="9nuOoFKuAp0RuhNsKZPJK6" data-pnid-children="DGOm17slVwn6v6PFBb3apr">Active()</code><!--pnid:BUGegqp8htc2RpAcstMsSr--> 检查，或者把 token 改成裸指针 + 订阅表整体生命周期保护。</p>
+</div>
+
+<div data-page-node-id="YF2eETgqW38wfGXIQq2Fxj" class="finding warn">
+<h4 data-page-node-id="Qor4XZdtHDrvqakNqAsPzf"><span data-page-node-id="B6u1ebdGCrIUNYiG9Txgw1" class="tag warn"><!--pnid:uoTpC02cSgcsiQUe8wAfOv-->中</span><!--pnid:EqCrkg14wn0z5TaU64k96i--> F5 · 派发队列每条消息 42 ns，MPSC 下吞吐反降</h4>
+<p data-page-node-id="nkduYDnB1F5oFUA2eO7m4V" class="what"><!--pnid:1n0VKp2g3WKMNsZUdf6e57-->位置：<code data-page-node-id="SjOnKKo1MFSmZSunVnGxlN" data-pnid-children="bflYNpg9AvrIQrdFTOi401">PropertyChangeQueue::Post</code><!--pnid:sxS165GdEAWDRpnAVfrI4A--> 第 238 行</p>
+
+<p data-page-node-id="pAYbChIbW0fgaPVsC1Y2fP"><!--pnid:HnAO9WgG26o5rTVM06foMX-->每条 <code data-page-node-id="oTh1KH3tIdoExoF2RJzIfg" data-pnid-children="7U8mBevD2EodFQzWSlX7fh">make_shared&lt;Pending&gt;</code><!--pnid:mYOS8nNKfsSv6eCymcQ6RK-->（约 30 ns 是分配 + 控制块）。1 生产者 5.74 M/s，4 生产者掉到 1.67 M/s 且 327 万条被拒绝。<code data-page-node-id="qfHDA8mW3aL3zUsmVUGChO" data-pnid-children="FsM6BUO48dAmVtZ21U0pQd">enqueuePos_/dequeuePos_/posted_/drained_/rejected_</code><!--pnid:B9FQpQEXZaS5UKYUiiOIwY--> 在同一 cache line 上互相失效。</p>
+
+<p data-page-node-id="hYVFCXajZX6lLsQYyFdTrz"><!--pnid:FWCZu8L4pDKvmLkxIb5ZXc-->改法：Pending 用对象池（freelist），计数器分 cache line（<code data-page-node-id="bkucRtFqIubGxiuEz4OloH" data-pnid-children="P3yXeCKqwO241EQYp3Ycj0">alignas(64)</code><!--pnid:JH0ki418jxavKYLsc4f2BZ-->）。</p>
+</div>
+
+<div data-page-node-id="qWMBQdBv5l6ElgXa6eK4Uz" class="finding warn">
+<h4 data-page-node-id="HbESVsHpbtDWX7avsqp5t4"><span data-page-node-id="uvQAL43vA2mi5eSQmVyoem" class="tag warn"><!--pnid:Iy0i9RcaHFwMInX7H8PTCS-->中</span><!--pnid:vw2IrQrmF8X6LXXouWXIdO--> F6 · 208 字节里 64 字节是几乎永远为空的 <code data-page-node-id="hDTz7NW5pEgsLEg2OMzfUX" data-pnid-children="7WVaNwKJOXAxmIcjNco6Xu">std::function</code></h4>
+<p data-page-node-id="svZCOBUEEBmgiqJwSR22QH" class="what"><!--pnid:wXxsYDWWMNH35MzjrGtq8f-->位置：成员声明 第 1481~1495 行</p>
+
+<p data-page-node-id="OuaJckxgmQtckPv7N9t8Xz"><code data-page-node-id="HPs1IaxHbdCk8C4EnwnV0Y" data-pnid-children="yFwyCK5LQ3sQQ9lOQmfc1Y">changedSync_</code><!--pnid:ydOmoB8XTZCI0REmDeezXm-->（32 B）和 <code data-page-node-id="aq6FlaiUwu4phOs82xEjcv" data-pnid-children="HRwL27tbWiFICvhNVSAevU">interceptor_</code><!--pnid:NVIX6lZvpt10lGZbYVuLfo-->（32 B）在绝大多数属性上从不赋值，却每个实例都占着；<code data-page-node-id="jDVadYhbuMqqj0J08DSZIe" data-pnid-children="xHRhN7mjDRRJoDF2l8Ot1a">primaryCallback_</code><!--pnid:rbd4twlPDnTMEoPrHIzsTA-->（56 B）也只有少数属性用。10 万个属性 = 20.8 MB，其中 6.4 MB 是冷字段。</p>
+
+<p data-page-node-id="SfFDSQ7RNAzvQnfog2zPdL"><!--pnid:wbOAtd8m82MNWTObiC4s8S-->改法：把它们挪进按需分配的 side table（一个指针 8 B），对象能降到 ~72 B，顺带改善 cache 命中。</p>
+</div>
+
+<div data-page-node-id="dMMRK8hJ42DNeORn1aZ752" class="finding note">
+<h4 data-page-node-id="dKoKGmXzLnL2UQTaitkXrL"><span data-page-node-id="UHYPgqZL0gxXsSoCwIMJhK" class="tag note"><!--pnid:7EyASX1j1JYlbm0mnb9Lg5-->中</span><!--pnid:LUsVYVmhy6U1Q0wNpjGfLX--> F7 · <code data-page-node-id="FrYU7rxbXdGMAJtnIuqrSS" data-pnid-children="9o5o8Wm4NgHrhpIwhJ5GtK">compare_</code><!--pnid:FqzIawpDCNcQ1R0BGu0ZPm--> 是函数指针，同值写白付一次间接调用</h4>
+<p data-page-node-id="7tF7aMPm0pygX9mAyvaTNA" class="what"><!--pnid:EEGpon5xhOOLseNABndYBe-->位置：<code data-page-node-id="tWd4n6rMXdCK7C7Hthw0OE" data-pnid-children="sQecfhGV6uBw5gejC0KbkH">using Compare = bool (*)(const T&amp;, const T&amp;)</code><!--pnid:HbBceaDDruKmeKGmEb1KmU--> 第 844 行</p>
+
+<p data-page-node-id="D6p0Br4rlWKwep7K87TkXT"><!--pnid:8fwk1auK2tp5D2RvwcBvPK-->同值写 3.51 ns，其中约 2 ns 是 <code data-page-node-id="I3JbSTjugpJ0KLb8s1dG5j" data-pnid-children="QXXbQDqVYNb9LgWlfAfM7H">compare_(committed_, typed)</code><!--pnid:zqlM7myQ6ERZ0udQyZmjfj--> 的间接调用 + 无法内联的 <code data-page-node-id="GQ7VZVtgxs3dAdaJmbBAgj" data-pnid-children="o5HT0YulS67GvsYnPjSMve">operator==</code><!--pnid:LSxRMNHvBhLdGL21aomzkO-->。而这是 UI 每帧最热的路径（几百个属性 × 60 fps）。改成模板参数或 <code data-page-node-id="cc12OcLSnHYOZUOfev5Ch0" data-pnid-children="Ga1B0iQYbFksFvixdnQ8km">if constexpr (requires { a == b; })</code><!--pnid:iwhQUDkEjSok9w9MKNyiCP--> 直接调用，可降到 1 ns 量级。</p>
+</div>
+
+<div data-page-node-id="00eShZBhpXBYkGksbIGUvt" class="finding note">
+<h4 data-page-node-id="4LVul1ggAYHp2NIWZqrdOd"><span data-page-node-id="s33JYW8IfiyAWpCH8HEGUz" class="tag note"><!--pnid:C8kZQFCgWpTpZAcxMvzbBV-->低</span><!--pnid:M8DkNaREpOnRwitRIWPkqK--> F8 · 队列 49 KB、构造 1.5 μs</h4>
+<p data-page-node-id="gAk1V3bPgUfWP9AkPfp4zE"><!--pnid:cGQURjIDyGPbbjFH7jj1Hb-->每 App 一个没问题，但别放进会频繁构造的对象里。<code data-page-node-id="vgbpz7dN5j1Eqis6iQQm4n" data-pnid-children="dp6pxjhtqy9gmcCu5EGgsg">Drain()</code><!--pnid:aarOu2mYftz8cV0ORz6llI--> 每次都构造一个 <code data-page-node-id="uElDdbgMaG8RqB5KpxWPxN" data-pnid-children="WZ8gDOurYoKT4vIIYWLzj1">std::vector&lt;uint64_t&gt; canceledIds</code><!--pnid:vEYolVpB4iit6BqKREdyjX-->，空队列也要 7.4 ns —— 可以用成员 scratch 复用。</p>
+</div>
+
+<div data-page-node-id="b1MbT1wLsGhUF5ofjALXqc" class="finding note">
+<h4 data-page-node-id="M2yoQY1nFTN0sqNKONa7jf"><span data-page-node-id="9M6xw8IG5U7tH9Eo5neMJc" class="tag note"><!--pnid:1vdFQdethzgoPUdsolXDok-->低</span><!--pnid:dEdw8a5irWJmT7JPUVT3DF--> F9 · 视图捕获体越过 16 字节，构造贵 7.5 倍</h4>
+<p data-page-node-id="S2oUvGgkx1hVNDEn8ledom"><code data-page-node-id="52UY9jauyqUHbGYQpoYqQr" data-pnid-children="UEJ5k22rNzM0pGgxXv18FU">[this]{...}</code><!--pnid:JKTYUPDcrkV65rBj8Ortqx--> 是 8 B 走 SBO（3.2 ns）；<code data-page-node-id="x27pmOiGZ8aftrh3A3IBbE" data-pnid-children="aOECfjCbIVtsst7LDWsS0h">[this, index]{...}</code><!--pnid:rb9J6BTRcRBlikR3qGrgZ2--> 就可能 16 B 以上转堆（24.3 ns）。界面里成百上千个视图时这笔账不小。</p>
+</div>
+
+<div data-page-node-id="CXpIYQRobygNhMTzfW9waH" class="finding good">
+<h4 data-page-node-id="zUIUR0eg6ITN8yb6hiv2aL"><span data-page-node-id="ESj9Oeiag2fMujgCFq6EJc" class="tag good"><!--pnid:aerK8rHCMB11xrjsqLW5KZ-->做得对</span><!--pnid:qy8ewOr3QKOKZa0e3LkKhG--> 这几处设计经得起压测</h4>
+<ul data-page-node-id="C0Vj01NmQPIQ34MX4Zz5LX" style="margin-bottom:0">
+<li data-page-node-id="j22BeEMjHYLcQcW2BucCzu"><b data-page-node-id="AoYXa35uJI80a5cwGIOR2z"><!--pnid:eqwbMlKms4WMSyg17so2Kw-->8 个内联槽零堆分配</b><!--pnid:a0gF36qd7B2mmKkRxU9Oys-->：实测 8 个订阅者新增分配 0 次，第 9 个正好 +1。设计目标达成。</li>
+<li data-page-node-id="Tsl8gj14PRQ5tSu5JkVNZu"><b data-page-node-id="F07s5RyX17tnDgnP2eKenY"><!--pnid:8ooMnMr7Krx7jnBJEZQuFR-->同值短路</b><!--pnid:QyluaM33Gs1eNzbNPNto3i-->：3.3 ns，比全路径省 33 倍。这是整个设计最重要的性能地基。</li>
+<li data-page-node-id="hGONTQ27UXPLl9ZgBzVSDz"><b data-page-node-id="GUKyP78zncnOjgfFAmblSc"><!--pnid:s8Cv4fSpU5XKJIMcPQFDUL-->双槽 seqlock 不撕裂</b><!--pnid:OHbOe2IE6yjSqhgk5WH2Pd-->：127 万次并发读，撕裂数据 0 次（虽然失败率高，但失败时数据一定是完整的）。</li>
+<li data-page-node-id="80xWl3yWFVzooh2NmWKhgH"><b data-page-node-id="qTTjb9kA1KxJMzRhQKhqaD"><!--pnid:Il3Hx0SKMJLEw3RN8BCOL1-->生命周期令牌</b><!--pnid:WJTijtLTUdGXT05mcpKTI2-->：thread_local + inFlight 的组合正确解决了「回调里析构 owner」的死锁，且不加锁。</li>
+<li data-page-node-id="HuXtoqocD5g8diVlp8Imgq"><b data-page-node-id="HoMia3tbRwSZGrwVFe4IaD"><!--pnid:ndEmgXVz8TX7L9ltzY6dLv-->跨线程写只 RequestFrame 一次</b><!--pnid:PjUuqjuPqnUFLdTaFAY1Fr-->：8.75 ns，没有把整条派发搬到写线程。</li>
+</ul>
+</div>
+
+<h2 data-page-node-id="kJqP7pJmSM5Mwyk2DdVJuB"><span data-page-node-id="c8uHWGc7d9J6yUS9PZtcV4" class="n"><!--pnid:hXPxw951wUI6zdVjfeW3Tz-->06</span><!--pnid:oyWNYrq9QHMG3tyYzVIkPG-->按收益排序的优化清单</h2>
+
+<table data-page-node-id="gZsyRZsMNVB0ar4FmoQFDQ">
+<tr data-page-node-id="xqg3CwTtSGMRRWV9OIzcpm"><th data-page-node-id="4kJKzM53cEGXHkzgnciz4t" style="width:5%"><!--pnid:QcnIo39XEBwD45anMnyixT-->#</th><th data-page-node-id="ZtLPwXssqIqcbYGNjqRcaZ" style="width:34%"><!--pnid:Uv5neQTvu66kHLT9C3IU6a-->改动</th><th data-page-node-id="T2TrstERXtWTXNaPLXrfUw" style="width:16%"><!--pnid:uUvmpjWJctHxfVfIS6uUX6-->收益（实测/估算）</th><th data-page-node-id="S1lX8CKOoHsk9N3qGuMDOZ"><!--pnid:GLDmT6Pd5eHxjlyEdUFZk4-->风险</th></tr>
+<tr data-page-node-id="3h4nFyoTTANl45XKECe7df"><td data-page-node-id="pj8W4Ohix6dj6uLIL7GcRx"><!--pnid:p8va0SXV69sAbopHq0xofj-->1</td><td data-page-node-id="dihGmte5P2uAaeOxNIEFvw"><code data-page-node-id="zvLKSOW1Bhc3mU8tXAnzVJ" data-pnid-children="u7WsGgeapWIj27bH4vQESW">verify</code><!--pnid:1ulc1JTKNUJtQaIZntWaiP--> 失败分支拆成 <code data-page-node-id="BCRWbST15bHjI8Pm4A1D7h" data-pnid-children="nj5vCQy6XvFvxHRr0xL2X8">[[gnu::cold,gnu::noinline]]</code><!--pnid:y4NgQpYF7HXrXSyglnbVF7--> + <code data-page-node-id="vu0601T79zTjuzAiFgwP7l" data-pnid-children="Ay12bAICpU47AKBS83dSQG">[[unlikely]]</code></td><td data-page-node-id="5RB2aEzsIOV7hktVglOOP1" class="num"><!--pnid:4qSuJcSYGvWaW668C6kAVr-->Get 4.6→1.1 ns<br data-page-node-id="jiWpxug5GOPisSd56wihvO"><!--pnid:Z1jML119V3U0HGApUOBFWa-->StoreSilently 5.1→1.1 ns</td><td data-page-node-id="JYJBdg0PTWrkJIm054Cu06"><!--pnid:p1QwBlsXeK7lCZ0FcreseX-->极低，语义不变</td></tr>
+<tr data-page-node-id="m9YaTCjAHuXa7n3y9C5FRp"><td data-page-node-id="OORDMUyaqpACPOkuY3rHuT"><!--pnid:vFp4B7R0CIAvDoxZwQQque-->2</td><td data-page-node-id="i4tlD4bPvI8cqWYA1rNyws"><code data-page-node-id="AyOuwVYs213goUMxc91ybV" data-pnid-children="0ARzHSacxflnk6fvPzMiQp">PeekCopy</code><!--pnid:QKFwacqaJf4nmfnnH6xQwT--> 失败时回退上次成功值</td><td data-page-node-id="BVj0klb2JI3k6bDlsOM7Cr" class="num"><!--pnid:ctwmWTlpKbbbROtCROdcel-->空值 88.7%→0%</td><td data-page-node-id="60BV9x6uzRVg8jWhXA19JI"><!--pnid:r7scK3OkY63IKSRAfoZqQJ-->低，需一个按属性索引的 thread_local 缓存</td></tr>
+<tr data-page-node-id="tCJcw4dOTy8hI0VlsI5ObI"><td data-page-node-id="u97R1HXUx2XYWIZDsIopx0"><!--pnid:IhHGN5DpTdZJH5cyAoORtb-->3</td><td data-page-node-id="rlF5sCfKtk3gS65203I6PQ"><!--pnid:8l6SoSAKrdtq3yH1spLcgu-->订阅槽回收（generation / free-list）</td><td data-page-node-id="KUP3oZDcxPDSPlCwJIrXIC" class="num"><!--pnid:JryGCCUOSIYfN3aZc1gwJW-->消除 38× 劣化</td><td data-page-node-id="oDaaUYBBE4DQtdZuTsLMQ9"><!--pnid:mBeslFXbQzR8bOdWzw9AU9-->中，要处理并发注销</td></tr>
+<tr data-page-node-id="CBijbAWIKAYIDwz0Gd1Grk"><td data-page-node-id="o5LhLnYiUsBNgTczZfDhcO"><!--pnid:jW9KB8bHN194p92ecAGrHl-->4</td><td data-page-node-id="0zln81RSvEu8c3YZqNGbPl"><code data-page-node-id="1I6Xxe6gQdTa2gLZSLw1bw" data-pnid-children="yr7j03OUpJz6pO7TMLgxS1">DispatchSlot</code><!--pnid:SZGfxCaMkuDPa3Kyk0X6eI--> 去掉 shared_ptr / std::function 拷贝</td><td data-page-node-id="vQMOhKptoevSiPlfSc0gYD" class="num"><!--pnid:M7Iqb7tUhLqJD5tD2nmbtC-->派发 −40~50%</td><td data-page-node-id="xIqLWFVJjfL7LWiJAGdKIH"><!--pnid:pz83fu2LaKfYkJcwuoMbok-->中，要保证回调内注销安全</td></tr>
+<tr data-page-node-id="lobktXu5Hvbm9hAU8he2Am"><td data-page-node-id="aLTHAtb5XV9hfFxIaqsbL1"><!--pnid:sfIJBNai8TRp4UpmnLlHtr-->5</td><td data-page-node-id="FY2ZNNLAtLKPm2PYu6c3ll"><code data-page-node-id="zjcRZENcFYWgcvMydYtGY4" data-pnid-children="Rtc8QOuR8gO7nQs106EweQ">compare_</code><!--pnid:sN55YHohVNZPBpRUQTgefs--> 模板化，默认比较内联</td><td data-page-node-id="IUsGh1WObziT3y7uVFFoBu" class="num"><!--pnid:fgsts8iKaqN6QENhbgrVLw-->同值写 3.5→~1 ns</td><td data-page-node-id="aCFnGofdOpyIvc67BQSlNp"><!--pnid:kDlKddggZ6wTWzUZgo8mPr-->中，会影响 ABI / 编译期</td></tr>
+<tr data-page-node-id="cHXd6XI0IBuGxfX0Bx80uK"><td data-page-node-id="iEPH1JxnqK1NitUFr1yazJ"><!--pnid:6y7wBFQcKEkqoHRff6VUu9-->6</td><td data-page-node-id="5wCK7iwmp34ffjUPlYXxio"><!--pnid:v3uplgkkfxjHrNN2NcJQhg-->冷字段挪进 side table</td><td data-page-node-id="DrLzjLSnPiRPuTWW0C5c7Z" class="num"><!--pnid:gSYpsljCmkcpNZFJ2pKJBl-->208→~72 B</td><td data-page-node-id="OTZo2vZ90Vk3SBWj3AfEXt"><!--pnid:qiESVpLpdHSrpxIQYRyeoj-->中，改动面大</td></tr>
+<tr data-page-node-id="JdSWbYAGRnztwlfwcveloK"><td data-page-node-id="rn8xSFIePNExdj3lx9YJiO"><!--pnid:awRW7wvHtecp4mcKRNp2Je-->7</td><td data-page-node-id="RI6CY2VWc1QFN5lO2pknlh"><!--pnid:jpg9VdFOwCnahaWNDLCh93-->Pending 对象池 + 队列字段分 cache line</td><td data-page-node-id="uDr7j5dpz6PWE4Lu1pj75P" class="num"><!--pnid:S6fMYK8izMVT4FFSvWRxor-->Post 42→~15 ns<br data-page-node-id="93i67oo7H9IcxUm7PP3q8G"><!--pnid:4aeN8XV0C1k5wjiaFsZBje-->MPSC 吞吐 ×3</td><td data-page-node-id="X2xWJLR8AFAneZQSGCxv4u"><!--pnid:xk0QGXQW35fQv8y23YG9wT-->中</td></tr>
+<tr data-page-node-id="Vtfldtj0d9LtMDCuTY71b0"><td data-page-node-id="nDEDrZUb4IZtWLQzjjZbaz"><!--pnid:0usgqk5V8raoZjVx4EUbU5-->8</td><td data-page-node-id="sgzeWGqBq1yMkW9dp01JKH"><!--pnid:wSni5LdpvJ23wKncG2GHQK-->大类型改用 <code data-page-node-id="Fm3ehYb2dqW6EnIBpTzmsB" data-pnid-children="woQ2M7aWjwtbKzPuIYXxlu">atomic&lt;shared_ptr&lt;const T&gt;&gt;</code></td><td data-page-node-id="PX5py1INZKD1Tv1lFAVBWR" class="num"><!--pnid:UGZFx0myFe4yqnKrmHoGKy-->读 21→~3 ns<br data-page-node-id="8Zv91xzlnpxvIFjtxEsDLq"><!--pnid:z5oHASeRHVNk8LweDf2LVS-->失败率→0</td><td data-page-node-id="b5UzlgLmmHmQcj15q16dit"><!--pnid:dKQksYHBbuCVhTnqXq7AkJ-->高，写变贵、语义变化</td></tr>
+</table>
+
+<p data-page-node-id="cYFRelKoC0q6W6WC855SB8"><!--pnid:azMA3uIibpgkqnTxlCpgvy-->如果只做一件事，做第 1 项：<b data-page-node-id="OpGqDCduWpCOVQ8sa9zHiH"><!--pnid:i2eEuHxklfgZhYRiXCqKYe-->5 行代码，热路径快 4.5 倍，零风险</b><!--pnid:x8zPdhIP9JWkuL9WLzOhob-->。</p>
+<p data-page-node-id="nCIuQNwv02AyaYeSsofcri"><!--pnid:NqkiDhf6CsJJElgvQzXbOt-->如果只做两件事，加第 2 项：<b data-page-node-id="TDFhUSyFtmmi7UuP11X522"><!--pnid:7Fx3TB4EAqBFPKXurgGtkj-->再 5 行，把「读到空字符串」这个正确性 bug 关掉</b><!--pnid:wj2wQz13TkhiLjhBwYnXCy-->。</p>
+
+<h2 data-page-node-id="QEysrhyaZeZmSzSYr2P2n2"><span data-page-node-id="BrM7whEgcK6R547TVB6QQA" class="n"><!--pnid:dhZZTTrFvNXawFIhEEaRak-->07</span><!--pnid:sgJ5w0t9RK42o4dgs4pnV8-->怎么复现</h2>
+
+<pre data-page-node-id="RRh2wS4vjlPZ4FFPQuS3yv"><code data-page-node-id="7EnpA5MwNGq7HBl3496rXT" data-pnid-children="pVogV6a5xEGk9fjLLaYKN4">cd aver-lab
+./build.sh                 # 编译全部（g++ 13 / -std=c++23 / -O2 -DNDEBUG）
+./results/bench_core       # 构造/读/写/订阅/批量/死槽
+./results/bench_view       # Property&lt;T&amp;&gt; 视图模式
+./results/bench_queue      # 队列 + MPSC
+./results/bench_race       # 并发读失败率 / 写争用 / 帧提交
+./results/bench_seqlock    # 两种读判定对比 + 撕裂校验</code></pre>
+
+<p data-page-node-id="IDdobuRxCt3zk8udEFskXh"><!--pnid:TgP9uLI6YeReX1sTga6fRa-->目录结构：</p>
+<pre data-page-node-id="2IYWGMh1dwyl18GDVkclPh"><code data-page-node-id="2aY2HR5QDGUKV9D3yktfo9" data-pnid-children="1eaFJ361wSTI6wQVdRmwry">aver-lab/
+├── aver.hpp            # utils.aver 的逐行等价头文件版
+├── aver_fast.hpp       # 冷路径外提的 verify（用于对比实验）
+├── property.hpp        # utils.property 的逐行等价头文件版（模块声明换成 #include）
+├── bench_util.hpp      # 计时 + 防 DCE + 表格
+├── bench_core.cpp      # 组 1~8
+├── bench_view.cpp      # 视图模式 V1~V4
+├── bench_queue.cpp     # 队列 Q1~Q3
+├── bench_race.cpp      # 并发 R1~R3
+├── bench_seqlock.cpp   # seqlock 判定对比
+└── results/            # 原始输出</code></pre>
+
+<hr data-page-node-id="mvKBa4YW6TTUxRmAsP1R2D">
+<p data-page-node-id="TCymxKgDsDhcdkDtfppbpc" class="small"><!--pnid:lP3PE6Tu08rhCFgNS2QdT0-->所有数字来自单台 5 vCPU 容器，绝对值不可外推，相对关系与数量级可参考。模块版（<code data-page-node-id="lBPZvtBH24RATdqBX1Pp2A" data-pnid-children="TTAFMiGlr6pdWB8fIP4tBR">export module</code><!--pnid:uptowwLjVfgvmsTtFHkGmH-->）未能在本机编译，压测用的是去掉模块声明后的等价头文件版 —— 这会影响跨 TU 内联，但不影响类内逻辑、内存序与热路径形状。并发测试在 x86-64 上运行，ARM 的弱内存模型下 seqlock 代价会不同。</p>
+
+</div>
+</body>
+</html>

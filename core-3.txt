@@ -1,0 +1,85 @@
+=== 组 0：对象布局（这决定了 cache 压力）===
+sizeof(Property<int>)            =  208 B   alignof=16
+sizeof(Property<double>)         =  224 B
+sizeof(Property<Big/64B>)        =  400 B
+sizeof(Property<std::wstring>)   =  304 B
+sizeof(Property<std::wstring&>)  =  128 B  (视图，两个 std::function)
+sizeof(PropertyChangeQueue)      = 49232 B  (2048 槽)
+sizeof(LifetimeToken)            =   16 B
+sizeof(Connection)               =   24 B
+
+### 组 1：构造 + 析构（placement new / 显式析构，含全部重载）
+case                                                      ns/op     Mops/s  note
+默认构造 Property<int>()                             17.989       55.6  
+Property<int>(42)                                        10.271       97.4  
+Property<int>(42, onDirty)  ← 内联 PropertyCallback     11.909       84.0  
+Property<int>(42, onDirty, cmp)                          11.899       84.0  
+Property<int>(short)  ← 转换构造                   10.318       96.9  
+Property<vector<int>>{1,2,3} ← initializer_list        32.428       30.8  
+Property<wstring>(L"hello world")                        38.901       25.7  
+move ctor（detached，含一次 verify）               27.552       36.3  
+
+### 组 2：读路径（Get / operator T / PeekCopy / operator->）
+case                                                      ns/op     Mops/s  note
+基线：裸 int 数组读 + 累加                       0.273     3669.1  同结构的对照组
+Get()        无 host（短路 verify）                  4.869      205.4  零拷贝，返回 const T&
+Get()        有 host（虚函数 IsHostThread）         4.597      217.5  多一次虚调用
+operator->()                                              4.867      205.5  
+PeekCopy()   int，宿主线程（直读 committed_）      1.096      912.5  
+PeekCopy()   int，无 host（读值槽）                0.918     1088.9  seq load + 值 load + 复核
+operator T() int，无 host（= PeekCopy）               0.919     1088.3  
+PeekCopy()   wstring，宿主线程（拷贝 43 字符）     10.374       96.4  每次一次堆分配
+PeekCopy()   wstring，无 host（读快照 + 拷贝）     14.967       66.8  多两次 seq acquire
+
+### 组 3：写路径（同值 / 异值 / 订阅者数量 / 静默写）
+case                                                      ns/op     Mops/s  note
+operator= 同值 int（compare 命中 → 直接返回）      2.457      406.9  UI 每帧同步的主路径
+operator= 异值 int，无订阅者                       3.256      307.2  
+operator= 异值 int，1 订阅者（立即派发）     22.814       43.8  
+operator= 异值 int，8 订阅者                       69.454       14.4  
+operator= 异值 int，9 订阅者                       77.191       13.0  
+operator= 同值 int，8 订阅者（不派发）         2.453      407.7  
+Mutate(v += 1)                                            3.524      283.7  
+Mutate 返回值（int → int）                         3.520      284.1  
+StoreSilently（不标脏不派发）                     5.127      195.1  
+MutateSilently（不标脏不派发）                    5.136      194.7  
+Touch() 无订阅者                                      0.556     1798.8  
+Touch() 1 订阅者（强制派发，不看值）         0.538     1858.8  
+CommitPending（无脏 → 立即 false）                5.406      185.0  
+跨线程写（has host，走 RequestFrame）             8.366      119.5  每写一次 RequestFrame
+wstring 同值写（比较 43 字符）                  18.134       55.1  
+wstring 异值写（发布新快照）                   33.173       30.1  
+
+### 组 4：订阅 / 注销 / 拦截器 / 计数器
+case                                                      ns/op     Mops/s  note
+OnChanged 注册 + Connection 析构断开              129.561        7.7  每次 1 个 shared_ptr 分配
+OnChanged 注册 8 个                                  537.145        1.9  
+OnChanged 注册 9 个                                  621.667        1.6  
+BindOnDirty + RemoveOnDirty                               4.872      205.3  
+AddOnDirty 叠加 4 个（走 extraCallbacks_ 堆链）     47.883       20.9  
+SetWriteInterceptor 后写（拦截器放行）           4.333      230.8  每写一次 std::function 间接调用
+SetWriteInterceptor 后写（拦截器吞掉）           2.447      408.6  
+ChangedSubscriberCount()（遍历 8 槽）                3.017      331.4  
+RejectedCount()（需 registry 存在）                  0.266     3752.8  
+
+### 组 5：批量提交 property::BatchBegin/BatchEnd/all
+case                                                      ns/op     Mops/s  note
+BatchBegin + BatchEnd                                    11.100       90.1  
+property::all(空 lambda)                                11.063       90.4  
+
+### 组 6：反复注册/断开后的派发成本（订阅表是否回收）
+case                                                      ns/op     Mops/s  note
+churn=0   （干净）                                   22.672       44.1  每次写的派发成本
+churn=8                                                  30.279       33.0  
+churn=64                                                128.391        7.8  
+churn=512                                              1083.193        0.9  
+
+=== 组 7：订阅槽堆分配计数 ===
+注册 8 个订阅者后新增堆分配 = 0 （期望 0：前 8 个不产生槽节点）
+第 9 个订阅者新增堆分配     = 1 （期望 1：溢出链节点）
+ChangedSubscriberCount()    = 9
+
+### 组 8：走 PropertyChangeQueue（默认队列）的写 → 攒帧 → Drain
+case                                                      ns/op     Mops/s  note
+写一次 + Post（队列派发）                       65.306       15.3  典型「一帧一变」
+写 16 次 + Drain 一次（攒批）                   210.755        4.7  写 16 次只派发最后一次

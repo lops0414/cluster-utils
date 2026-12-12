@@ -1,0 +1,27 @@
+
+### 组 V1：Property<T&> 构造与读
+case                                                      ns/op     Mops/s  note
+构造 Property<wstring&>(getter) 无捕获               3.130      319.5  
+构造 Property<wstring&>(getter) 32B 捕获（堆）     23.856       41.9  
+operator T()  wstring（getter + 43 字符拷贝）      10.611       94.2  
+operator T()  int（getter + 一次间接调用）        1.637      610.9  
+
+### 组 V2：Property<T&> 写与拦截器
+case                                                      ns/op     Mops/s  note
+operator= int（setter 转发）                          1.639      610.3  每次 std::function + 赋值
+operator= int，已装拦截器（放行）               2.466      405.5  每写多一次间接调用
+operator= int，已装拦截器（吞掉）               1.367      731.3  
+operator= + ChangedInvolve 已挂（双回调）          2.460      406.6  
+
+### 组 V3：视图比较运算符（8 个重载 + wstring 字面量特化）
+case                                                      ns/op     Mops/s  note
+view == L"..."（wstring 字面量重载）              17.488       57.2  1 次 getter + 1 次比较
+view != L"..."                                           12.039       83.1  
+L"..." == view（左字面量）                         17.329       57.7  
+view_i == 42（int 视图）                              1.638      610.4  
+
+### 组 V4：detail::PropertyAccess 原始通道（绕过拦截器）
+case                                                      ns/op     Mops/s  note
+PropertyAccess::Reader(view) 取 getter 副本            2.456      407.1  拷贝一次 std::function
+PropertyAccess::Writer(view) 取 setter 副本            2.460      406.5  
+PropertyAccess::Writable(view)                            0.000 222222222.2  

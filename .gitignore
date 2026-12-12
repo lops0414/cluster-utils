@@ -1,0 +1,28 @@
+# ---- 构建产物 ----
+build/
+out/
+results/bin/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.lib
+*.exp
+*.dll
+
+# ---- CMake ----
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+.cmake/
+compile_commands.json
+
+# ---- 临时 ----
+.scratch/
+*.tmp
+*.log
+
+# ---- IDE / 工作区 ----
+.vs/
+.vscode/
+.workbuddy/

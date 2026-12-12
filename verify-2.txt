@@ -1,0 +1,1 @@
+修复后  get=  0.69 ns   StoreSilently=  0.66 ns   CommitPending=  5.43 ns
