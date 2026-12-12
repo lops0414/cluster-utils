@@ -859,6 +859,122 @@ export namespace common {
 		std::atomic<T> value_{};
 	};
 
+	// 控制块内存池：shared_ptr 的引用计数块（带 deleter）每次发布都要分配一次，
+	// 最后一个引用离开时释放。这两个 malloc/free 实测约 48 ns（bench_probe 的 P0），
+	// 比"把值拷进快照"本身贵一个量级。
+	//
+	// 这里换掉的只是**内存从哪来**：控制块仍然在引用计数归零的那一瞬时由标准库
+	// 调 allocator::deallocate 归还，不存在任何"等读者全部离开"的窗口，也不是
+	// 延迟回收 —— 归还时机和 free() 完全同一时刻，只是回到了本线程的空闲链。
+	//
+	// 尺寸按 16 字节分档，只覆盖 16..128 B；更大的（或非单块的）直接走 ::operator new。
+	namespace blockpool {
+		constexpr std::size_t kGranularity = 16;
+		constexpr std::size_t kClasses = 8;
+		// 每档每线程上限：池子是省 malloc 的手段，不是攒内存的地方。
+		constexpr std::size_t kMaxRetained = 64;
+
+		struct Block {
+			Block* next;
+		};
+
+		inline bool Handles(std::size_t bytes) noexcept {
+			return bytes > 0 && bytes <= kClasses * kGranularity;
+		}
+
+		inline std::size_t ClassOf(std::size_t bytes) noexcept {
+			return (bytes + kGranularity - 1) / kGranularity - 1;
+		}
+
+		struct LocalPool {
+			Block* heads[kClasses]{};
+			std::size_t counts[kClasses]{};
+
+			// 线程退出时把还没用掉的白块真正还给系统。
+			~LocalPool() {
+				for (std::size_t index = 0; index < kClasses; ++index) {
+					Block* block = heads[index];
+					while (block != nullptr) {
+						Block* next = block->next;
+						::operator delete(block);
+						block = next;
+					}
+				}
+			}
+		};
+
+		inline LocalPool& Local() noexcept {
+			thread_local LocalPool pool;
+			return pool;
+		}
+
+		// 拿不到空闲块时返回 nullptr，由调用方回落到 ::operator new。
+		inline void* Take(std::size_t bytes) noexcept {
+			LocalPool& pool = Local();
+			const std::size_t index = ClassOf(bytes);
+			Block* block = pool.heads[index];
+			if (block == nullptr) {
+				return nullptr;
+			}
+			pool.heads[index] = block->next;
+			--pool.counts[index];
+			return block;
+		}
+
+		inline void Give(void* raw, std::size_t bytes) noexcept {
+			LocalPool& pool = Local();
+			const std::size_t index = ClassOf(bytes);
+			if (pool.counts[index] >= kMaxRetained) {
+				::operator delete(raw);
+				return;
+			}
+			Block* block = static_cast<Block*>(raw);
+			block->next = pool.heads[index];
+			pool.heads[index] = block;
+			++pool.counts[index];
+		}
+	}
+
+	// 只给 shared_ptr 的控制块用：allocate 取一块，deallocate 放回同一档。
+	// 无状态、任意两个实例相等 —— 控制块可能在另一个线程上被销毁。
+	template <class T>
+	struct ControlBlockAllocator {
+		using value_type = T;
+
+		ControlBlockAllocator() noexcept = default;
+		template <class U>
+		ControlBlockAllocator(const ControlBlockAllocator<U>&) noexcept {}
+
+		[[nodiscard]] T* allocate(std::size_t count) {
+			const std::size_t bytes = count * sizeof(T);
+			if (count == 1 && blockpool::Handles(bytes)) {
+				if (void* block = blockpool::Take(bytes)) {
+					return static_cast<T*>(block);
+				}
+			}
+			return static_cast<T*>(::operator new(bytes));
+		}
+
+		void deallocate(T* pointer, std::size_t count) noexcept {
+			const std::size_t bytes = count * sizeof(T);
+			if (count == 1 && blockpool::Handles(bytes)) {
+				blockpool::Give(pointer, bytes);
+				return;
+			}
+			::operator delete(pointer);
+		}
+
+		template <class U>
+		bool operator==(const ControlBlockAllocator<U>&) const noexcept {
+			return true;
+		}
+
+		template <class U>
+		bool operator!=(const ControlBlockAllocator<U>&) const noexcept {
+			return false;
+		}
+	};
+
 	// 快照节点：值单独活在一个堆节点里，**节点本身可以复用**。
 	//
 	// 为什么复用：每次写一份新快照 = 一次分配 + T 的一次深拷贝。43 字符 wstring
@@ -941,7 +1057,9 @@ export namespace common {
 			SnapshotNode<T>* node = SnapshotNodePool<T>::Acquire();
 			node->value = value;
 			// 新的 shared_ptr 先建好，再一次性发布；旧快照由最后一个读者归还到池里。
-			snapshot_.store(std::shared_ptr<const T>(&node->value, Releaser{ node }),
+			// 控制块从池里来、归零即还（时机与 free 相同），只剩一次池内出栈。
+			snapshot_.store(
+				std::shared_ptr<const T>(&node->value, Releaser{ node }, ControlBlockAllocator<const T>{}),
 				std::memory_order_release);
 		}
 
