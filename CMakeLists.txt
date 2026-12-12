@@ -45,3 +45,7 @@ target_link_libraries(bench_cost PRIVATE utils_modules)
 
 add_executable(check bench/check.cpp)
 target_link_libraries(check PRIVATE utils_modules)
+
+# 原语探针：只量分配/原子/回调的单价，用来决定"剩下的代价"还值不值得改。
+add_executable(bench_probe bench/bench_probe.cpp)
+target_link_libraries(bench_probe PRIVATE utils_modules)

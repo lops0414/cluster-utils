@@ -1,0 +1,48 @@
+
+[P5] 池未命中次数 = 2（0 表示节点池确实在复用）
+
+=== P5：发布一份 wstring 快照（三种做法） ===
+case                                                         ns/op     Mops/s  note
+A 老做法：make_shared<const wstring> + 发布           71.784       13.9  
+B 池化节点 + 复用缓冲 + 发布                      48.876       20.5  
+C 只取节点 + 赋值（不发布）                       3.537      282.7  
+D 只有 shared_ptr(ptr,deleter) + 发布                   40.558       24.7  
+
+=== P0：堆分配 ===
+case                                                         ns/op     Mops/s  note
+operator new/delete 48B（近似一次 malloc/free）       23.280       43.0  
+make_shared<int> + 立刻释放                             34.457       29.0  
+make_shared<const wstring>(43 字符)                       60.126       16.6  
+赋值进已有容量的 wstring（无分配）              5.070      197.2  
+裸拷贝 43 字符 wstring（一次分配）               25.616       39.0  
+
+=== P1：原子与锁 ===
+case                                                         ns/op     Mops/s  note
+atomic<shared_ptr> store（对象复用，不分配）      16.956       59.0  
+atomic<shared_ptr> load + 归还                            15.826       63.2  
+对照：裸 atomic<指针> load                             1.603      623.9  
+对照：fetch_add + fetch_sub 一对                        8.005      124.9  
+std::mutex 空闲 lock/unlock                               11.851       84.4  
+共享 std::mutex lock/unlock（同上）                   11.612       86.1  
+
+=== P2：回调与订阅条目 ===
+case                                                         ns/op     Mops/s  note
+std::function 拷贝（小捕获）                          2.552      391.8  
+std::function 间接调用一次                             1.663      601.5  
+对照：裸函数指针调用一次                         0.113     8888.9  
+make_shared<TokenLike>（≈ ConnectionToken）             42.244       23.7  
+对照：TokenLike 放栈上（不分配）                 10.404       96.1  
+
+=== P3：订阅生命周期拆解（用真的 Property 量增量） ===
+case                                                         ns/op     Mops/s  note
+A 构造 + 析构（基线）                                7.190      139.1  后面都是它之上的增量
+B 基线 + 注册 1                                        259.080        3.9  
+C 基线 + 注册 1 + 断开 1                             264.380        3.8  
+D 基线 + 注册 8                                       1166.240        0.9  
+E 基线 + 注册 8 + 断开 8                            1701.050        0.6  
+
+=== P4：派发一次的成本（int，立即派发） ===
+case                                                         ns/op     Mops/s  note
+1 订阅者：写一次（含派发）                      12.272       81.5  
+4 订阅者：写一次（含派发）                      21.442       46.6  
+8 订阅者：写一次（含派发）                      31.945       31.3  

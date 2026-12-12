@@ -1,0 +1,51 @@
+### bench_cost —— 「代价」基线（MSVC 19.52 / C++23 modules / Release）
+
+=== C0：对象体积（拿体积换的那部分代价）===
+sizeof                                                    bytes
+Property<int>                                                56
+Property<std::wstring>                                       96
+Property<std::wstring&>（视图）                         256
+PropertyChangeQueue（2048 槽）                        131584
+
+=== C1：写路径（wstring 异值写 = 每次写发布一份新快照） ===
+case                                                         ns/op     Mops/s  note
+wstring 同值写（比较 43 字符，不发布）          4.760      210.1  
+wstring 异值写（43 字符，每次一次分配）       77.856       12.8  
+int 异值写，0 订阅者                                  1.215      823.0  
+int 异值写，1 订阅者（立即派发）               13.923       71.8  
+int 异值写，8 订阅者（派发主路径）            33.353       30.0  
+
+=== C2：读路径（大类型跨线程读 = 取快照 + 一次拷贝） ===
+case                                                         ns/op     Mops/s  note
+Get() 无 host（零拷贝）                                0.334     2994.5  对照：裸读 0.15 ns
+PeekCopy int（跨线程槽）                               1.183      845.1  
+对照：裸拷贝一份 43 字符 wstring                  26.181       38.2  只有一次堆分配 + 172 字节拷贝
+PeekCopy wstring（跨线程，43 字符）                 43.123       23.2  一次快照取用 + 一次堆分配
+operator T() wstring（同上，别名）                   43.355       23.1  
+
+=== C3：订阅表（注册是整表重建？派发要不要多跳一次指针） ===
+case                                                         ns/op     Mops/s  note
+注册 1 个订阅者（一次性）                       276.245        3.6  
+注册 2 个订阅者（一次性）                       435.780        2.3  
+注册 4 个订阅者（一次性）                       808.375        1.2  
+注册 8 个订阅者（一次性）                      1703.815        0.6  
+注册 16 个订阅者（一次性）                     4036.095        0.2  
+注册 1 + 断开 1（一组）                            315.783        3.2  
+OnChanged 注册 + Connection 析构断开                 315.175        3.2  
+
+=== C4：churn 之后的派发成本（修复前后都该是平的） ===
+case                                                         ns/op     Mops/s  note
+churn=0   派发一次                                      15.049       66.4  
+churn=64  派发一次                                      15.377       65.0  
+churn=512 派发一次                                      16.263       61.5  
+
+=== C5：构造（带 onDirty 要多一次 Cold 分配） ===
+case                                                         ns/op     Mops/s  note
+Property<int>(0)                                             6.317      158.3  
+Property<int>(0, onDirty)                                   17.311       57.8  
+
+=== C6：帧尾队列（Post 一条 / MPSC 吞吐） ===
+case                                                         ns/op     Mops/s  note
+Post 1 条 + Drain 1 条                                    77.059       13.0  
+
+MPSC 4 生产者：5.501 M Post/s（181.8 ns/成功入队），尝试 2235404 次，派发 2200572 次
