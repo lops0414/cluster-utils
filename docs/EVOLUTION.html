@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>utils.property 一页进化对比（R62 → R70）</title>
+<style>
+:root{
+  --bg:#fbfaf7; --panel:#ffffff; --ink:#191817; --muted:#6d6a64;
+  --line:#e4e1da; --accent:#a4342a; --accent2:#1f5f8b; --ok:#2c6b4a;
+  --warn:#b8791a; --code:#1d1d20;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.page{max-width:1080px;margin:0 auto;padding:22px 24px 26px}
+
+header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;
+  border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:14px}
+h1{font-size:20px;line-height:1.25;margin:0 0 5px;letter-spacing:-.2px}
+.sub{color:var(--muted);font-size:12px;margin:0}
+.tagline{display:flex;gap:8px;flex-wrap:wrap;margin-top:7px}
+.tag{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px;letter-spacing:.02em;white-space:nowrap}
+.tag.fatal{background:#f7e3e0;color:#8e2a1f}
+.tag.warn{background:#fbeed2;color:#8a5a10}
+.tag.note{background:#e3ecf4;color:#1f5175}
+.tag.good{background:#e0efe6;color:#2a6245}
+.rev{text-align:right;font-size:11px;color:var(--muted);line-height:1.7}
+.rev b{color:var(--ink);font-size:12.5px}
+
+.figures{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px}
+.fig .n{font-size:24px;font-weight:650;letter-spacing:-.5px;line-height:1.1;font-variant-numeric:tabular-nums}
+.fig .n.a{color:var(--accent)}
+.fig .n.b{color:var(--accent2)}
+.fig .n.c{color:var(--ok)}
+.fig .k{font-size:11px;color:var(--muted);margin-top:3px}
+.fig .k b{color:var(--ink);font-weight:600}
+
+.body{display:grid;grid-template-columns:1.95fr 1fr;gap:14px;align-items:start}
+
+table{width:100%;border-collapse:collapse;font-size:12px;background:var(--panel)}
+th{text-align:left;font-weight:600;color:var(--muted);font-size:10.5px;letter-spacing:.04em;
+  border-bottom:1px solid var(--line);padding:5px 7px;white-space:nowrap}
+td{padding:4.5px 7px;border-bottom:1px solid #f1efea;vertical-align:middle}
+tr.grp td{background:#f5f3ee;color:var(--muted);font-size:10.5px;font-weight:600;
+  letter-spacing:.05em;padding:3px 7px;border-bottom:1px solid var(--line)}
+td.num{text-align:right;font-variant-numeric:tabular-nums;font-family:"SF Mono",Menlo,Consolas,monospace;white-space:nowrap}
+td.was{color:var(--muted)}
+td.now{font-weight:600}
+td.delta{white-space:nowrap}
+.up{color:var(--ok);font-weight:600}
+.down{color:var(--accent);font-weight:600}
+.flat{color:var(--muted)}
+.cap{font-size:11px;color:var(--muted);margin:6px 0 0}
+
+.side{display:flex;flex-direction:column;gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+.card h3{font-size:11.5px;margin:0 0 6px;color:var(--muted);letter-spacing:.05em;font-weight:600}
+.card h3 .bad{color:var(--accent)}
+.card p{margin:0 0 6px;font-size:11.5px;line-height:1.55}
+.card p:last-child{margin-bottom:0}
+.card b{font-weight:600}
+.card .hl{font-family:"SF Mono",Menlo,Consolas,monospace;font-size:11px;font-variant-numeric:tabular-nums}
+
+footer{margin-top:12px;padding-top:9px;border-top:1px solid var(--line);
+  font-size:10.5px;color:var(--muted);line-height:1.6}
+footer b{color:var(--ink);font-weight:600}
+
+@media print{
+  @page{size:A4 landscape;margin:9mm}
+  body{background:#fff;font-size:11.5px}
+  .page{padding:0;max-width:none}
+  .fig .n{font-size:21px}
+  .card p{font-size:10.5px}
+  td{padding:3.5px 6px}
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <div>
+      <h1>utils.property —— 一页看进化</h1>
+      <p class="sub">从 R62 缺陷原版（seqlock）到 R70 定稿：正确性、主路径延迟、订阅成本、可移植后端</p>
+      <div class="tagline">
+        <span class="tag fatal">R62 读 43 字符 wstring 失败率 78% ~ 99.95%</span>
+        <span class="tag good">R70 5600 万次读：撕裂 0 / 空读 0</span>
+        <span class="tag note">7 轮优化：R63 → R64 → R66 → R67 → R68 → R69 → R70</span>
+      </div>
+    </div>
+    <div class="rev">
+      <b>R70 定稿</b><br>
+      tag <b>r70</b> · 540a24d<br>
+      2026-12-12
+    </div>
+  </header>
+
+  <div class="figures">
+    <div class="fig">
+      <div class="n a">0</div>
+      <div class="k">跨线程读失败 / 撕裂<br>（原先 <b>78% ~ 99.95%</b> 读不到值）</div>
+    </div>
+    <div class="fig">
+      <div class="n c">10.1×</div>
+      <div class="k">同值写 wstring（每帧主路径）<br><b>41.5 → 4.1 ns</b></div>
+    </div>
+    <div class="fig">
+      <div class="n b">3.9×</div>
+      <div class="k">注册 8 个订阅者<br><b>3555 → 922 ns</b></div>
+    </div>
+    <div class="fig">
+      <div class="n">−30%</div>
+      <div class="k">对象体积<br><b>sizeof(Property&lt;int&gt;) 80 → 56 B</b></div>
+    </div>
+  </div>
+
+  <div class="body">
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:40%">指标</th>
+          <th class="num" style="width:17%">起点</th>
+          <th class="num" style="width:17%">现在（R70）</th>
+          <th style="width:26%">变化</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="grp"><td colspan="4">正确性 · R62 → R70（质变，不可逆）</td></tr>
+        <tr>
+          <td>跨线程读 43 字符 wstring 的失败率</td>
+          <td class="num was">78% ~ 99.95%</td>
+          <td class="num now">0</td>
+          <td class="delta"><span class="up">从不可用变为可用</span></td>
+        </tr>
+        <tr>
+          <td>撕裂 / 空读（5600 万次读）</td>
+          <td class="num was">存在</td>
+          <td class="num now">0 / 0</td>
+          <td class="delta"><span class="up">不变式已钉住</span></td>
+        </tr>
+        <tr>
+          <td>churn 512 次后派发劣化</td>
+          <td class="num was">38×</td>
+          <td class="num now">无劣化</td>
+          <td class="delta"><span class="up">O(n) 重建已去掉</span></td>
+        </tr>
+
+        <tr class="grp"><td colspan="4">主路径延迟 · R63 → R70</td></tr>
+        <tr>
+          <td>同值写 wstring（每帧主路径）</td>
+          <td class="num was">41.5 ns</td>
+          <td class="num now">4.1 ns</td>
+          <td class="delta"><span class="up">10.1×</span></td>
+        </tr>
+        <tr>
+          <td>异值写 wstring（每次发布快照）</td>
+          <td class="num was">104 ns</td>
+          <td class="num now">58.4 ns</td>
+          <td class="delta"><span class="up">1.8×</span></td>
+        </tr>
+        <tr>
+          <td>1 订阅者派发（int，立即派发）</td>
+          <td class="num was">38.2 ns</td>
+          <td class="num now">14.6 ns</td>
+          <td class="delta"><span class="up">2.6×</span></td>
+        </tr>
+        <tr>
+          <td>Property&lt;int&gt;(0, onDirty)</td>
+          <td class="num was">50.0 ns</td>
+          <td class="num now">16.9 ns</td>
+          <td class="delta"><span class="up">3.0×</span></td>
+        </tr>
+        <tr>
+          <td>跨线程读 wstring（零拷贝租约）</td>
+          <td class="num was">43.7 ns</td>
+          <td class="num now">15.7 ns</td>
+          <td class="delta"><span class="up">2.8×，且新增零拷贝</span></td>
+        </tr>
+
+        <tr class="grp"><td colspan="4">订阅成本与体积 · R63 → R70</td></tr>
+        <tr>
+          <td>注册 8 个订阅者</td>
+          <td class="num was">3555 ns</td>
+          <td class="num now">922 ns</td>
+          <td class="delta"><span class="up">3.9×</span></td>
+        </tr>
+        <tr>
+          <td>注册 16 个订阅者</td>
+          <td class="num was">3456 ns</td>
+          <td class="num now">1788 ns</td>
+          <td class="delta"><span class="up">1.9×</span></td>
+        </tr>
+        <tr>
+          <td>注册 1 个 + 断开 1 个</td>
+          <td class="num was">293 ns</td>
+          <td class="num now">166.8 ns</td>
+          <td class="delta"><span class="up">1.8×</span></td>
+        </tr>
+        <tr>
+          <td>sizeof(Property&lt;int&gt;)</td>
+          <td class="num was">80 B</td>
+          <td class="num now">56 B（wstring 96 B）</td>
+          <td class="delta"><span class="up">−30%</span></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="side">
+      <div class="card">
+        <h3><span class="bad">代价</span> —— 明码标价的交换，不是 bug</h3>
+        <p><b>满速多读 −42%</b>：1 写 8 读从 7.54 M 降到 4.28 M 读/秒。为了让快照节点的内存
+        能真的还给系统，读侧从 1 条原子变成 2 条。<b>拒绝「内存永不归还」换吞吐</b>。</p>
+        <p><b>PeekCopy 39.2 → 47.0 ns</b>：它本质是「一次分配 + 一次拷贝」，高频路径应用
+        <span class="hl">PeekLease</span>（15.7 ns）。</p>
+        <p><b>异值写 44.3 → 58.4 ns</b>：同一笔交换的写侧。58 ns 在 16.7 ms 帧预算里是
+        0.0003%，用户无感。</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="bad">唯一剩余硬缺口</span></h3>
+        <p><b>内存序只在 x86-64（TSO）上验证过</b>；无 TSan、无 ARM64 实测。
+        TSO 会替我们掩盖 <span class="hl">relaxed</span> 用错的地方。</p>
+        <p>换平台前必须：重跑 <span class="hl">race_snapshot</span> 九阶段 + 补 TSan 构建。
+        这是「能不能换平台」的唯一未决项。</p>
+      </div>
+
+      <div class="card">
+        <h3>可移植性（R70 新增）</h3>
+        <p>队列 16 字节 CAS 三条通道：MSVC <span class="hl">_InterlockedCompareExchange128</span> /
+        GCC <span class="hl">__sync</span> / Clang <span class="hl">std::atomic</span>。</p>
+        <p><span class="hl">is_lock_free()</span> 是编译期常量；<span class="hl">MPMC_REQUIRE_LOCK_FREE</span>
+        可把「退化成带锁」变成构建失败。三台真编译器实测通过。</p>
+      </div>
+    </div>
+
+  </div>
+
+  <footer>
+    <b>验证</b>：check 12 项 65 断言全绿 · race_snapshot 九阶段 5600 万次读零撕裂 ·
+    ASan 下 check 与 race_snapshot 干净 · 三编译器实测（MSVC 19.52 / g++ 15.2.0 / g++ 16.0.1 / clang 21.1.8）
+    &nbsp;|&nbsp;
+    <b>机制</b>：docs/COST-R64.md ~ COST-R70.md　<b>原始数据</b>：results/msvc/
+  </footer>
+
+</div>
+</body>
+</html>
