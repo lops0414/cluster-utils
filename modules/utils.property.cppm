@@ -1,5 +1,5 @@
 // ============================================================================
-//  utils.property —— 全仓唯一的 Property 实现（R68）
+//  utils.property —— 全仓唯一的 Property 实现（R69）
 //
 //  两个模板、一个文件：
 //    · Property<T>      T 非引用 → **值 + 订阅派发**（原 fusion::ui::Property）
@@ -61,7 +61,7 @@
 //       退场链从 vector 换成表自带的 intrusive 链，首表 2 槽落进块池
 //       → 注册 1 个 260 → 162 ns，注册+断开 293 → 146 ns
 //    4. 快照节点改"类型稳定"（同 T 内存永不还系统，每 T 一条无锁队列跨线程流通），
-//       内存上界 = 线程数 × 16，与写入次数无关
+//       内存上界 = 线程数 × 16，与写入次数无关   ← R69 已撤回，见下
 //    5. blockcache 的四条队列改为永不销毁（静态析构顺序不再重要）
 //
 //  R68：断开去掉 O(n) 重建 + 派发不再拷 T（机制见 docs/COST-R68.md）：
@@ -72,11 +72,26 @@
 //    3. inTable / liveCount / staleCount 全部住在一把 mutex 之下，
 //       用普通 bool 而不是 atomic（每次断开少一条带 lock 前缀的指令）
 //
-//  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md / COST-R67.md / COST-R68.md）：
-//    · PeekCopy 的 ~40 ns 仍含"一次分配 + 一次拷贝"：读侧想省只能改用 PeekLease
+//  R69：把 R67 的"类型稳定"退回去 —— 内存必须能还给系统（机制见 docs/COST-R69.md）：
+//    R67 为了"读侧只写一次共享状态"要求节点内存永不归还：读者是"先拿裸指针、
+//    再加计数"，这个窗口里节点可能已被写者换下并销毁；让内存永不销毁就没有窗口。
+//    但一块内存用到进程结束都不还，等于把分配器的责任转嫁给使用方，不成立。
+//    1. 引用计数回到 shared_ptr 控制块 —— 指针和计数在同一条原子操作里取，
+//       不存在"裸指针在手但还没计数"的窗口，计数归零就能真的 delete
+//    2. 节点池保留（T 的堆缓冲仍然复用），但**有上限**：本地缓存满了直接 delete，
+//       线程退出时缓存整体销毁。运行期和退出时都不留常驻
+//   3. 代价（bench_probe P10 + bench_race 组 R1）：租约 11.5 → 15.7 ns、
+//       异值写 44 → 58 ns、1 写 8 读的读吞吐 −42%。读者从 1 条原子变成 2 条
+//       （取指针 + 加计数），这是 x64 上"精确回收"的物理价格 ——
+//       读侧只写一次共享状态的方案，必然要求节点永不销毁。二者不可兼得。
+//
+//  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md / COST-R67.md / COST-R68.md / COST-R69.md）：
+//    · PeekCopy 的 ~47 ns 仍含"一次分配 + 一次拷贝"：读侧想省只能改用 PeekLease
 //    · 订阅表压缩/扩容时仍要一次新表 + 一次整表复制（只是不再是"每次断开"）
 //    · 墓碑会短暂让派发多走几条空条目（阈值是"至少 4 条且占比过半"）
-//    · 快照节点**不做**跨类型复用：那会破坏"类型稳定"（读者拿的是裸指针）
+//    · 1 写 N 读的吞吐受 shared_ptr 计数影响（1 写 8 读相对 R67 −42%）
+//    · 快照节点池按 T 分开（模板天然如此），跨类型复用需要先析构 T，
+//      与"保住 wstring 缓冲热度"互斥
 //    · PropertyChangeQueue 仍是 128 KB（把消息体内联进 2048 个槽位换来的零分配）
 //
 //  本文件只依赖 std。模块层次：utils.property（叶） ← utils.console ← fusion:base ← fusion:core。
@@ -1482,152 +1497,92 @@ export namespace common {
 	// （R67 起令牌不再需要单独的删除器：allocate_shared 把令牌内嵌在控制块里，
 	//  控制块本身由 BlockAllocator 从块池来、归零即还，见 AddChangedSubscriber。）
 
-	// 快照节点：值单独活在一个堆节点里，**节点本身可以复用**。
+	// 快照节点：值单独活在一个堆节点里，节点本身复用。
 	//
-	// 为什么复用：每次写一份新快照 = 一次分配 + T 的一次深拷贝。43 字符 wstring
-	// 上实测 63.8 ns，其中两次 malloc/free 就占了约 48 ns（见 bench_probe 的 P0）。
-	// 复用节点之后，T 对象还在原地、它的堆缓冲也还在（wstring 的 capacity 保留），
-	// 于是“发布一份新快照”只剩一次赋值（实测 4.7 ns）。
+	// 复用的理由没变：每次写一份新快照 = 一次分配 + T 的一次深拷贝。43 字符
+	// wstring 上实测 63.8 ns，其中两次 malloc/free 就占约 48 ns。复用节点之后，
+	// T 还在原地、它的堆缓冲也还在（wstring 的 capacity 保留），发布一份新快照
+	// 只剩一次赋值（4.7 ns）。
 	//
-	// 为什么不引入新的并发风险：节点只在引用计数归零时回到池里 ——
-	// 那是“确实没有任何读者还拿着它”的确定性时刻。
+	// R67 曾把引用计数搬进节点，省掉控制块；但那要求节点内存"类型稳定"
+	// （同 T 的内存永不还给系统），因为读者是"先拿裸指针、再加计数"，
+	// 两步之间节点可能已经被换下并销毁。这条约束不成立：一块内存用到进程
+	// 结束都不还，等于把分配器的责任转嫁给使用方。R69 把它退回去了。
 	//
-	// R67：引用计数从 shared_ptr 控制块搬进节点自己。为什么值得搬：
-	//   · std::atomic<std::shared_ptr> 在 MSVC 上是「内部自旋锁 + 一次计数自增」，
-	//     读一次要 15~18 ns，而整个"读一份快照"本该只有几纳秒；
-	//   · 发布一份新快照要额外分配一个控制块（又一块内存、又一次原子操作）。
-	// 回收时机没有变：仍然只由"引用计数归零"那一刻决定，不是延迟回收。
+	// 现在计数回到 shared_ptr 控制块：指针和计数在同一条原子操作里取
+	// （`atomic<shared_ptr>::load` 本身就是"取指针 + 加计数"一体），
+	// 所以不存在"裸指针在手但还没计数"的窗口，计数归零就能真的 delete。
+	// 实测代价（bench_probe P10）：租约一次 10.6 → 15.5 ns，换零常驻内存。
 	//
-	// 计数状态机只有两个状态族，所有迁移都是单条 CAS：
-	//   kSnapshotFree → 节点在池里，等 Acquire 认领
-	//   n >= 1        → 还有 n 个拥有者（值槽自己一份 + 每份租约一份）
-	// 完成 1→kSnapshotFree 那次 CAS 的线程负责把节点送回池 —— 回收就在归零的同一瞬时。
-	inline constexpr int kSnapshotFree = -1;
-
+	// 节点仍然池化，但**池有上限**：本地缓存满了就直接 delete（连 T 的堆缓冲
+	// 一起放掉）。稳态下节点数 = 峰值并发租约数，碰不到上限；线程退出时
+	// 缓存里的节点全部销毁 —— 运行期和退出时都不留常驻。
 	template <class T>
 	struct SnapshotNode {
-		std::atomic<int> refs{ kSnapshotFree };
 		T value;
 	};
 
-	// 进程级诊断：某个 T 一共创建过多少个快照节点。
-	// 它不是"内存占用"，而是"节点池够不够用"的证明 —— 稳态下它应该一动不动
-	// （check 里断言：写 2 万次，一个都不新增）。
+	// 进程级诊断：某个 T 一共 new 过多少个快照节点、当前还活着多少个。
+	// 池子够用时 CreatedNodes 一动不动（check 断言：写 2 万次，一个都不新增）；
+	// AliveNodes 是"内存确实还回去了"的直接证据（线程退出后必须归零或接近零）。
 	template <class T>
 	inline std::atomic<long> g_snapshotNodesCreated{ 0 };
 
 	template <class T>
+	inline std::atomic<long> g_snapshotNodesAlive{ 0 };
+
+	template <class T>
 	class SnapshotNodePool {
 	public:
-		// 一条硬约束决定了这里的设计：读者是从 published_ 里拿到**裸指针**，之后才去
-		// 增加引用计数。在这个窗口里，节点完全可能已经被写者换下、计数归零、回到空闲
-		// 链；如果那一刻节点内存被 delete 或者被别的类型接管，读者那次增加就是
-		// use-after-free / 类型混淆（ASan 在 check 的"1 写 4 读"上直接抓到过）。
-		//
-		// 既不允许 hazard pointer / EBR 那种延迟回收，又要裸指针读，就只剩一条路：
-		// **节点内存按 T 类型稳定（type-stable）** —— 同一类型的节点内存永不归还给
-		// 系统，只在池内复用。于是"过期的指针"永远指向一个仍然合法的
-		// SnapshotNode<T>，读者的计数增减只是暂时的数字，接在后面的
-		// "它还是当前发布的那一个吗"检查会把语义纠回来（见 SnapshotValueSlot::Take）。
-		//
-		// 代价是内存不还给系统，但它**有界**：每次 Acquire 都配一次 Release，节点只在
-		// "本地缓存和 Bin 都空"时才新建，而缓存总量是 线程数 × kLocalCapacity，
-		// 所以节点总数 ≤ 线程数 × 16 + 少量在飞，与写入次数无关
-		// （CreatedNodes() 在 check 里直接钉住"写 2 万次、一个都不新增"）。
-		//
-		// 也因此，快照节点**不做跨类型复用**：跨类型复用意味着节点内存会在类型之间
-		// 流转，正好破坏上面那条"类型稳定"。跨类型能省的那点内存，换不来一个
-		// use-after-free。（另外它和"保住 wstring 缓冲热度"也天生互斥 —— 想换类型
-		// 就必须先析构 T。）
 		static constexpr std::uint32_t kLocalCapacity = 16;
-		static constexpr std::uint32_t kBatchSize = 16;
 
-		// 取一个节点，返回时 refs == 1（调用方那一份）。
+		// 取一个节点。**不在这里设计数**：计数属于 shared_ptr 控制块，
+		// 节点只是"值 + 一块可复用的内存"。
 		static SnapshotNode<T>* Acquire() {
 			Local& local = LocalCache();
 			if (local.count == 0) [[unlikely]] {
-				if (!Refill(local)) {
-					auto* node = ::new SnapshotNode<T>{};
-					node->refs.store(1, std::memory_order_relaxed);
-					g_snapshotNodesCreated<T>.fetch_add(1, std::memory_order_relaxed);
-					return node;
-				}
+				auto* node = ::new SnapshotNode<T>{};
+				g_snapshotNodesCreated<T>.fetch_add(1, std::memory_order_relaxed);
+				g_snapshotNodesAlive<T>.fetch_add(1, std::memory_order_relaxed);
+				return node;
 			}
-			SnapshotNode<T>* node = local.items[--local.count];
-			node->refs.store(1, std::memory_order_relaxed);
-			return node;
+			return local.items[--local.count];
 		}
 
-		// 放掉一份引用；归零的那一次立刻把节点送回池。
-		//
-		// 这里敢用一条 fetch_sub 而不是 CAS 循环，是因为调用方**确实持有一份**：
-		// refs 在调用前必然 >= 1。返回值 1 表示"我是最后一个"，此刻 refs 已经是 0，
-		// 且不可能有别人还能把它加到 1（TryRetain 只接受 >= 1，Acquire 只认
-		// kSnapshotFree）—— 所以直接把 0 推成 kSnapshotFree、然后回池，中间没有
-		// 可被插进来的窗口。
-		static void Release(SnapshotNode<T>* node) noexcept {
-			const int previous = node->refs.fetch_sub(1, std::memory_order_acq_rel);
-			if (previous == 1) {
-				node->refs.store(kSnapshotFree, std::memory_order_relaxed);
-				Recycle(node);
+		// 引用计数归零时由 shared_ptr 的 deleter 调用。
+		// 回本地缓存复用（保住 T 的堆缓冲）；缓存满就 delete —— 到这里内存
+		// 才真正还给系统，而不是留到进程结束。
+		static void Recycle(SnapshotNode<T>* node) noexcept {
+			Local& local = LocalCache();
+			if (local.count >= kLocalCapacity) {
+				g_snapshotNodesAlive<T>.fetch_sub(1, std::memory_order_relaxed);
+				delete node;
+				return;
 			}
-			else if (previous < 1) {
-				// 多放了一份引用（调用方没持有就 Release）。计数已经乱了，
-				// 再把节点往池里塞只会更糟：就地放弃，宁可少一个节点。
-				node->refs.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-
-		// 读者认领：只有 refs >= 1 才成功。成功后这份节点在租约期内不会被改写
-		// （写者必须先 Acquire 到 kSnapshotFree 的节点才敢赋值）。
-		static bool TryRetain(SnapshotNode<T>* node) noexcept {
-			int expected = node->refs.load(std::memory_order_acquire);
-			for (;;) {
-				if (expected < 1) {
-					return false;
-				}
-				if (node->refs.compare_exchange_weak(expected, expected + 1,
-					std::memory_order_acq_rel, std::memory_order_acquire)) {
-					return true;
-				}
-			}
+			local.items[local.count++] = node;
 		}
 
 		[[nodiscard]] static long CreatedNodes() noexcept {
 			return g_snapshotNodesCreated<T>.load(std::memory_order_relaxed);
 		}
 
-	private:
-		// 队列元素是"一批节点指针"：队列的 push 自己还要分配一个节点，
-		// 按单个送进去比直接 new 还贵。
-		struct Batch {
-			std::uint32_t count = 0;
-			SnapshotNode<T>* items[kBatchSize]{};
-		};
-
-		// 每 T 一条进程级队列，永不销毁（和 blockcache 的队列同理：跨线程流通靠它）。
-		static mpmc_queue<Batch>& Bin() {
-			static mpmc_queue<Batch>* const bin = new mpmc_queue<Batch>;
-			return *bin;
+		[[nodiscard]] static long AliveNodes() noexcept {
+			return g_snapshotNodesAlive<T>.load(std::memory_order_relaxed);
 		}
 
+	private:
 		struct Local {
 			SnapshotNode<T>* items[kLocalCapacity]{};
 			std::uint32_t count = 0;
 
-			// 线程退出：剩下的节点**整批送进 Bin，而不是删掉** —— 删掉就破坏了
-			// 类型稳定（别的线程可能还握着一个刚归零的裸指针）。
+			// 线程退出：缓存里的节点**一定**没有持有者（能进缓存就说明计数已
+			// 归零），所以直接销毁。不跨线程转手 —— 那会让这些内存在进程里
+			// 无主地漂着，正是 R67 那条约束的来源。
 			~Local() {
-				if (count == 0) {
-					return;
-				}
-				Batch batch;
-				batch.count = count;
+				g_snapshotNodesAlive<T>.fetch_sub(static_cast<long>(count), std::memory_order_relaxed);
 				for (std::uint32_t index = 0; index < count; ++index) {
-					batch.items[index] = items[index];
+					delete items[index];
 				}
-				count = 0;
-				Bin().push(std::move(batch));
 			}
 		};
 
@@ -1635,49 +1590,15 @@ export namespace common {
 			static thread_local Local local;
 			return local;
 		}
-
-		// 本地空了：从 Bin 搬一批回来。返回 false 表示队列也空了（该 new 一个）。
-		static bool Refill(Local& local) {
-			while (auto batch = Bin().pop()) {
-				const std::uint32_t count = batch->count;
-				if (count == 0) {
-					continue;
-				}
-				const std::uint32_t take = count < kLocalCapacity ? count : kLocalCapacity;
-				for (std::uint32_t index = 0; index < take; ++index) {
-					local.items[index] = batch->items[index];
-				}
-				local.count = take;
-				return true;
-			}
-			return false;
-		}
-
-		static void Recycle(SnapshotNode<T>* node) noexcept {
-			Local& local = LocalCache();
-			if (local.count < kLocalCapacity) {
-				local.items[local.count++] = node;
-				return;
-			}
-			// 本地满：整批送回 Bin，然后把这个节点放进刚腾出来的位置。
-			Batch batch;
-			batch.count = kLocalCapacity;
-			for (std::uint32_t index = 0; index < kLocalCapacity; ++index) {
-				batch.items[index] = local.items[index];
-			}
-			local.count = 0;
-			Bin().push(std::move(batch));
-			local.items[local.count++] = node;
-		}
 	};
 
-	// 只读租约：**不拷贝 T**，只把"这份快照在租约期内不会被回收/改写"钉住。
+	// 只读租约：不拷贝 T，只把"这份快照在租约期内不会被回收/改写"钉住。
 	//
-	// 43 字符的 wstring 上，PeekCopy 的 38.4 ns 里有约 28 ns 是"真的拷一份 43 字符"；
-	// 走租约只剩恰好一次认领 + 一次归还（一条 CAS + 一条 fetch_sub），
-	// 读侧零分配、零拷贝，实测 13.5 ns。
+	// 内部持一份 shared_ptr<const T>：构造即认领、析构即归还，都是计数操作，
+	// 没有额外的原子协议。43 字符 wstring 上 PeekCopy 的 38.4 ns 里约 28 ns
+	// 是"真的拷一份 43 字符"；走租约只剩一次计数（实测 15.5 ns）。
 	//
-	// 视图形态（Property<T&>）没有租约：它的 getter 本来就返回 T，没有可借的东西。
+	// 视图形态（Property<T&>）没有租约：它的 getter 本来就返回 T。
 	template <class T>
 	struct SnapshotValueSlot;
 
@@ -1687,100 +1608,65 @@ export namespace common {
 		SnapshotLease() noexcept = default;
 		SnapshotLease(const SnapshotLease&) = delete;
 		SnapshotLease& operator=(const SnapshotLease&) = delete;
+		SnapshotLease(SnapshotLease&&) noexcept = default;
+		SnapshotLease& operator=(SnapshotLease&&) noexcept = default;
 
-		SnapshotLease(SnapshotLease&& other) noexcept : node_(other.node_) {
-			other.node_ = nullptr;
-		}
-
-		SnapshotLease& operator=(SnapshotLease&& other) noexcept {
-			if (this != &other) {
-				Reset();
-				node_ = other.node_;
-				other.node_ = nullptr;
-			}
-			return *this;
-		}
-
-		~SnapshotLease() {
-			Reset();
-		}
-
-		[[nodiscard]] bool Valid() const noexcept { return node_ != nullptr; }
-		explicit operator bool() const noexcept { return node_ != nullptr; }
-		[[nodiscard]] const T& Value() const noexcept { return node_->value; }
-		[[nodiscard]] const T& operator*() const noexcept { return node_->value; }
-		[[nodiscard]] const T* operator->() const noexcept { return &node_->value; }
+		[[nodiscard]] bool Valid() const noexcept { return snapshot_ != nullptr; }
+		explicit operator bool() const noexcept { return snapshot_ != nullptr; }
+		[[nodiscard]] const T& Value() const noexcept { return *snapshot_; }
+		[[nodiscard]] const T& operator*() const noexcept { return *snapshot_; }
+		[[nodiscard]] const T* operator->() const noexcept { return snapshot_.get(); }
 
 	private:
-		explicit SnapshotLease(SnapshotNode<T>* node) noexcept : node_(node) {}
+		explicit SnapshotLease(std::shared_ptr<const T> snapshot) noexcept
+			: snapshot_(std::move(snapshot)) {}
 
-		void Reset() noexcept {
-			if (node_ != nullptr) {
-				SnapshotNodePool<T>::Release(node_);
-				node_ = nullptr;
-			}
-		}
-
-		SnapshotNode<T>* node_ = nullptr;
+		std::shared_ptr<const T> snapshot_;
 
 		friend struct SnapshotValueSlot<T>;
 	};
 
 	// 大类型的值槽：不可变快照 + 原子发布（RCU）。
 	//
-	// 为什么不再用 seqlock：读者的“拷贝窗口”和写者的“写入周期”是同一个量级时，
+	// 为什么不用 seqlock：读者的"拷贝窗口"和写者的"写入周期"是同一个量级时，
 	// 读者永远抢不到一个完整窗口 —— 实测 43 字符 wstring 在高频写下 99.95% 读失败，
-	// 而失败路径返回的是 T{}（空字符串），不是注释承诺的“上次快照”。
-	// 现在换成的模型：
-	//   · 写者：从池里取一个节点、把值赋进去（缓冲是热的）、原子发布指针；
-	//   · 读者：取一份**租约**（不拷贝），读一份不可变数据 —— 永不失败、永不撕裂。
+	// 而失败路径返回 T{}（空串），不是注释承诺的"上次快照"。
+	// 现在的模型：
+	//   · 写者：从池里取一个节点、把值赋进去（缓冲是热的）、原子发布；
+	//   · 读者：取一份租约（不拷贝），读一份不可变数据 —— 永不失败、永不撕裂。
 	template <class T>
 	struct SnapshotValueSlot {
 		using Lease = SnapshotLease<T>;
+
+		// shared_ptr 的销毁动作：不是 delete 节点，是送回池（池满时才 delete）。
+		struct Releaser {
+			SnapshotNode<T>* node;
+
+			void operator()(const T*) const noexcept {
+				SnapshotNodePool<T>::Recycle(node);
+			}
+		};
 
 		SnapshotValueSlot() = default;
 		SnapshotValueSlot(const SnapshotValueSlot&) = delete;
 		SnapshotValueSlot& operator=(const SnapshotValueSlot&) = delete;
 
-		// 值槽自己也持有一份引用：析构时放掉。此时若还有租约在飞，归零会推后到
-		// 最后一份租约析构的那一刻 —— 仍是"计数归零即回收"，只是归零的人变了。
-		~SnapshotValueSlot() {
-			SnapshotNode<T>* node = published_.load(std::memory_order_relaxed);
-			if (node != nullptr) {
-				SnapshotNodePool<T>::Release(node);
-			}
-		}
-
 		void Store(const T& value) {
 			SnapshotNode<T>* node = SnapshotNodePool<T>::Acquire();
 			node->value = value;
-			// 发布 = 新旧交换：被换下来的那一份引用由这里还。两个写者并发时
-			// 各自只还"自己换出去的那一个"，计数依然配平。
-			SnapshotNode<T>* old = published_.exchange(node, std::memory_order_acq_rel);
-			if (old != nullptr) {
-				SnapshotNodePool<T>::Release(old);
-			}
+			// 控制块从块池来（BlockAllocator），归零即还；节点本身由 Releaser
+			// 送回池。两条归还路径都发生在"计数归零"的同一瞬时。
+			std::shared_ptr<const T> next(&node->value, Releaser{ node }, BlockAllocator<const T>{});
+			published_.store(std::move(next), std::memory_order_release);
 		}
 
 		// 取一份租约（零拷贝）。只有"还没发布过任何快照"时才返回空租约。
 		Lease Take() const {
-			for (;;) {
-				SnapshotNode<T>* node = published_.load(std::memory_order_acquire);
-				if (node == nullptr) {
-					return Lease{};
-				}
-				if (!SnapshotNodePool<T>::TryRetain(node)) {
-					continue;   // 刚好被换走并归零：下一轮重新取指针，不会读到半旧的值
-				}
-				// 认领成功后再确认一次"它还是当前发布的那一个"。
-				// 这段窗口里如果写者已经换走、节点回池、又被下一个写者拿走，那么
-				// 它可能正被赋值（refs 已经是 1，TryRetain 会误判成功）→ 指针比较
-				// 直接把这个情形排除掉：只有"已发布的当前值"才允许读出去。
-				if (published_.load(std::memory_order_acquire) == node) {
-					return Lease{ node };
-				}
-				SnapshotNodePool<T>::Release(node);
+			std::shared_ptr<const T> snapshot = published_.load(std::memory_order_acquire);
+			if (snapshot == nullptr) {
+				return Lease{};
 			}
+			return Lease{ std::move(snapshot) };
 		}
 
 		// 只有"还没有任何快照"时才会返回 false（默认构造从未写过的对象）。
@@ -1794,9 +1680,6 @@ export namespace common {
 		}
 
 		// 拷一份出去（PeekCopy）：一次分配 + 一次拷贝。
-		//
-		// 原来这里还多一次：`T copy{}; Load(copy); return copy;` —— 先默认构造、
-		// 再赋值、再拷给返回值（43 字符 = 两次分配 + 两次拷贝）。现在只剩一次。
 		T Copy() const {
 			Lease lease = Take();
 			if (!lease) {
@@ -1805,7 +1688,7 @@ export namespace common {
 			return *lease;
 		}
 
-		std::atomic<SnapshotNode<T>*> published_{ nullptr };
+		std::atomic<std::shared_ptr<const T>> published_{};
 	};
 
 	// =====================================================================

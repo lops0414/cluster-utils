@@ -11,10 +11,11 @@
 | `r66-cost-run{1,2,3}.txt` | R66：控制块改「每线程缓存 + 无锁 MPMC 队列」 |
 | `r67-*.txt` | R67：读侧零拷贝（`PeekLease`）+ 注册路径零分配 + 快照节点类型稳定 |
 | `r68-*.txt` | R68：断开打墓碑 + 阈值压缩、派发借快照（不再拷 `T`） |
+| `r69-*.txt` | R69：节点计数回到 `shared_ptr` 控制块，池满即还、线程退出即销毁 |
 
 `r67` 之后还多了 `race_snapshot`（快照协议不变式：撕裂/长度错/空读必须全 0）
 与 `*-asan`（AddressSanitizer 下的同一份回归）。
-`check` 的项数随轮次增长：R63 是 9 项，R67 是 11 项，R68 是 12 项。
+`check` 的项数随轮次增长：R63 是 9 项，R67 是 11 项，R68 起是 12 项。
 
 两边都包含 `check`、`bench_core`、`bench_race`、`bench_cost`
 （`r63-baseline` 那份叫 `r63-baseline-bench_cost.txt`，`r64` 那份叫 `r64-cost.txt`）。

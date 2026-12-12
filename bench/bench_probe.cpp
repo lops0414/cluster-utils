@@ -13,6 +13,12 @@ import utils.property;
 
 #include "bench_util.hpp"
 
+// 16 字节 CAS：判断"能不能把取指针和加计数合成一条原子操作"要用到它。
+extern "C" unsigned char _InterlockedCompareExchange128(
+	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
+	long long* comparandResult);
+#pragma intrinsic(_InterlockedCompareExchange128)
+
 using bu::keep;
 using bu::table;
 using bu::timeit;
@@ -492,6 +498,109 @@ int main() {
 			keep(total);
 		}));
 		dispatchT.print();
+	}
+
+	// P10：租约的"认领 + 归还"值多少 —— 三种实现的同一条测量路径。
+	//
+	// 现状（A）是 8 字节指针 + 节点内计数：读者先 load 指针，再 CAS 加计数。
+	// 这两步之间节点可能已被写者换下并销毁 —— 正是"节点内存不能还系统"的根源。
+	// 要能还，只有两条路：把"取指针 + 加计数"做成一条 16 字节 CAS（B），
+	// 或者退回 atomic<shared_ptr>（C）。
+	{
+		table claim("P10：租约认领/归还的三种实现（同一节点、同一路径）");
+		constexpr std::size_t M = 1000000;
+		using Node = ProbeNode;
+
+		static Node* const anchor = new Node{};
+		anchor->value = MakeText(L'z');
+
+		struct alignas(16) WideSlot {
+			void* ptr;
+			std::uint64_t meta;   // 高 32 = 版本号，低 32 = 持有数（含发布那份）
+		};
+		static WideSlot wide{ anchor, 1 };
+
+		static std::atomic<Node*> published{ anchor };
+		static std::atomic<int> nodeRefs{ 1 };
+
+		// A —— 现状：一条 load + 一条 8B CAS + 一条 fetch_sub。
+		claim.add("A 8B 指针 + 8B CAS 认领 + fetch_sub 归还（现状）", timeit(M, 7, [](std::size_t n) {
+			std::size_t hit = 0;
+			for (std::size_t index = 0; index < n; ++index) {
+				Node* node = published.load(std::memory_order_acquire);
+				int expected = nodeRefs.load(std::memory_order_relaxed);
+				while (!nodeRefs.compare_exchange_weak(expected, expected + 1,
+					std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+				hit += node->value.size();
+				nodeRefs.fetch_sub(1, std::memory_order_release);
+			}
+			keep(hit);
+		}));
+
+		// B —— 16B CAS：一条 CAS 同时"取指针 + 加计数"，中间没有窗口。
+		//     单线程无争用，认领和归还各一次成功 —— 这是这套方案的最好情况。
+		auto claimWide = [](Node* node) noexcept {
+			long long expected[2] = {
+				static_cast<long long>(reinterpret_cast<std::uintptr_t>(wide.ptr)),
+				static_cast<long long>(wide.meta) };
+			const long long desiredLow = static_cast<long long>(reinterpret_cast<std::uintptr_t>(node));
+			const long long desiredHigh = static_cast<long long>(wide.meta + 1);
+			return _InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(&wide),
+				desiredHigh, desiredLow, expected) != 0;
+		};
+		auto releaseWide = [](Node* node) noexcept {
+			long long expected[2] = {
+				static_cast<long long>(reinterpret_cast<std::uintptr_t>(node)),
+				static_cast<long long>(wide.meta) };
+			const long long desiredLow = static_cast<long long>(reinterpret_cast<std::uintptr_t>(node));
+			const long long desiredHigh = static_cast<long long>(wide.meta - 1);
+			return _InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(&wide),
+				desiredHigh, desiredLow, expected) != 0;
+		};
+		claim.add("B 16B CAS 认领 + 16B CAS 归还", timeit(M, 7, [&](std::size_t n) {
+			std::size_t hit = 0;
+			for (std::size_t index = 0; index < n; ++index) {
+				Node* node = static_cast<Node*>(wide.ptr);
+				while (!claimWide(node)) {}
+				hit += node->value.size();
+				while (!releaseWide(node)) {}
+			}
+			keep(hit);
+		}));
+
+		// C —— atomic<shared_ptr>：一次 load 自带引用计数，归零即释放，天然可还。
+		std::atomic<std::shared_ptr<const Node>> shared{
+			std::shared_ptr<const Node>(anchor, NoopReleaser{}) };
+		claim.add("C atomic<shared_ptr> 取一份 + 出作用域释放", timeit(M, 7, [&](std::size_t n) {
+			std::size_t hit = 0;
+			for (std::size_t index = 0; index < n; ++index) {
+				std::shared_ptr<const Node> lease = shared.load(std::memory_order_acquire);
+				hit += lease->value.size();
+			}
+			keep(hit);
+		}));
+
+		// D/E —— 对照：单条原子指令的裸价，用来解释上面两条的差额。
+		static std::atomic<int> counter{ 0 };
+		claim.add("D 对照：单条 8B lock cmpxchg", timeit(M * 2, 7, [](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				int expected = counter.load(std::memory_order_relaxed);
+				counter.compare_exchange_strong(expected, expected + 1);
+			}
+		}));
+		claim.add("E 对照：单条 16B lock cmpxchg16b", timeit(M * 2, 7, [](std::size_t n) {
+			for (std::size_t index = 0; index < n; ++index) {
+				long long expected[2] = {
+					static_cast<long long>(reinterpret_cast<std::uintptr_t>(wide.ptr)),
+					static_cast<long long>(wide.meta) };
+				_InterlockedCompareExchange128(
+					reinterpret_cast<volatile long long*>(&wide),
+					expected[1], expected[0], expected);
+			}
+		}));
+		claim.print();
 	}
 
 	publish.print();

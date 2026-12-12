@@ -359,6 +359,10 @@ void case11_thread_churn() {
 	std::printf("11. 线程反复创建/退出（块池 + 快照池的退出路径）\n");
 	std::atomic<std::uint64_t> bad{ 0 };
 	std::atomic<std::uint64_t> done{ 0 };
+	// R69：节点池不再"类型稳定"，线程退出就要真的销毁节点。这里钉住这件事 ——
+	// 每波退出后统计一次存活数，它必须回到基线而不是随波数堆上去。
+	long aliveBaseline = -1;
+	long alivePeak = 0;
 
 	for (int wave = 0; wave < 6; ++wave) {
 		std::vector<std::thread> threads;
@@ -384,9 +388,17 @@ void case11_thread_churn() {
 			});
 		}
 		for (auto& thread : threads) { thread.join(); }
+
+		// 线程已经全部退出，它们的本地缓存也已析构：存活节点数必须落回基线。
+		const long alive = SnapshotNodePool<std::wstring>::AliveNodes();
+		if (aliveBaseline < 0) { aliveBaseline = alive; }
+		alivePeak = alive > alivePeak ? alive : alivePeak;
 	}
 	expect(done.load() == 6u * 8u * 40u, "1920 轮注册/读写/断开全部完成");
 	expect(bad.load() == 0, "没有读到撕裂/空值");
+	std::printf("   快照节点：创建 %ld，6 波线程退出后仍存活 %ld（峰值 %ld）\n",
+		SnapshotNodePool<std::wstring>::CreatedNodes(), SnapshotNodePool<std::wstring>::AliveNodes(), alivePeak);
+	expect(alivePeak <= aliveBaseline + 8, "线程退出后节点被销毁：存活数不随波数增长");
 }
 
 }  // namespace
