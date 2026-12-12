@@ -391,6 +391,70 @@ void case11_thread_churn() {
 
 }  // namespace
 
+// R68 把"断开 = 立刻重建整表"换成"打墓碑 + 墓碑过半才压缩"。压缩是延迟发生的，
+// 所以这里专门钉它的语义：活订阅者一次都不能少、墓碑一次都不能多、压缩之后
+// 新条目照样进得来。
+void case12_tombstone_compaction() {
+	std::printf("12. 墓碑 + 阈值压缩（断开 O(1) 之后语义不变）\n");
+	constexpr int kTotal = 32;
+	Property<int> p(0);
+	std::vector<int> hits(kTotal, 0);
+	std::vector<Connection> subs;
+	subs.reserve(kTotal);
+	for (int k = 0; k < kTotal; ++k) {
+		subs.push_back(p.OnChanged([&hits, k](const int&) { ++hits[k]; }));
+	}
+	expect(p.ChangedSubscriberCount() == kTotal, "32 个全部计数");
+
+	p = 1;
+	bool allOne = true;
+	for (int k = 0; k < kTotal; ++k) { if (hits[k] != 1) { allOne = false; } }
+	expect(allOne, "32 个各回调 1 次");
+
+	// 逐个断开一半：中途必然跨过"墓碑 >= 4 且占比过半"的阈值 → 至少压缩一次。
+	for (int k = 0; k < 16; ++k) { subs[static_cast<std::size_t>(k)].Disconnect(); }
+	expect(p.ChangedSubscriberCount() == 16, "断开 16 个后计数 16");
+
+	p = 2;
+	bool exact = true;
+	for (int k = 0; k < 16; ++k) { if (hits[k] != 1) { exact = false; } }
+	for (int k = 16; k < kTotal; ++k) { if (hits[k] != 2) { exact = false; } }
+	expect(exact, "压缩之后：活订阅者各 +1，墓碑一次都不调");
+
+	// 压缩之后表是新分配的，新条目必须能正常追加并被派发到。
+	std::vector<int> second(8, 0);
+	std::vector<Connection> more;
+	more.reserve(8);
+	for (int k = 0; k < 8; ++k) {
+		more.push_back(p.OnChanged([&second, k](const int&) { ++second[k]; }));
+	}
+	expect(p.ChangedSubscriberCount() == 24, "再注册 8 个，计数 24");
+
+	p = 3;
+	bool appended = true;
+	for (int k = 0; k < 8; ++k) { if (second[k] != 1) { appended = false; } }
+	for (int k = 16; k < kTotal; ++k) { if (hits[k] != 3) { appended = false; } }
+	expect(appended, "新增 8 个各回调 1 次，老订阅者各回调 3 次");
+
+	// 全断开：计数归零，且从此不再派发。
+	for (auto& c : subs) { c.Disconnect(); }
+	for (auto& c : more) { c.Disconnect(); }
+	expect(p.ChangedSubscriberCount() == 0, "全部断开后计数 0");
+
+	const int before = hits[20] + second[0];
+	p = 4;
+	expect(hits[20] + second[0] == before, "全部断开后不再回调");
+
+	// 断开再重注册：表里若残留墓碑，新订阅者不能受影响。
+	// hits[0] 属于 subs[0]，它在 p=1 之后就被断开了，所以此后一直是 1。
+	int lateHits = 0;
+	auto late = p.OnChanged([&lateHits](const int&) { ++lateHits; });
+	expect(p.ChangedSubscriberCount() == 1, "重新注册后计数 1");
+	p = 5;
+	expect(lateHits == 1, "重新注册的订阅者恰好收到 1 次");
+	expect(hits[0] == 1, "旧墓碑（已断开的 subs[0]）一次都没被调");
+}
+
 int main() {
 	// 失败时（尤其 ASan 直接 abort）要能看到死在哪个用例：关掉 stdout 缓冲。
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -406,6 +470,7 @@ int main() {
 	case9_queue();
 	case10_lease();
 	case11_thread_churn();
+	case12_tombstone_compaction();
 
 	if (g_failures == 0) {
 		std::printf("\n全部通过。\n");

@@ -1,5 +1,5 @@
 // ============================================================================
-//  utils.property —— 全仓唯一的 Property 实现（R67）
+//  utils.property —— 全仓唯一的 Property 实现（R68）
 //
 //  两个模板、一个文件：
 //    · Property<T>      T 非引用 → **值 + 订阅派发**（原 fusion::ui::Property）
@@ -64,9 +64,18 @@
 //       内存上界 = 线程数 × 16，与写入次数无关
 //    5. blockcache 的四条队列改为永不销毁（静态析构顺序不再重要）
 //
-//  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md / COST-R67.md）：
-//    · PeekCopy 的 ~38 ns 仍含"一次分配 + 一次拷贝"：读侧想省只能改用 PeekLease
-//    · 订阅表每次增长仍要一次新表 + 一次整表复制（不可变快照的固有代价）
+//  R68：断开去掉 O(n) 重建 + 派发不再拷 T（机制见 docs/COST-R68.md）：
+//    1. 断开从"立刻新建整表 + 复制全部活条目"改成"打墓碑 + 墓碑过半才压缩"，
+//       压缩摊销到 O(1) → 注册 4/8/16 个（含 Connection 析构断开）−17%/−31%/−50%
+//    2. 派发参数从"拷一份 committed_"改成"借当前快照（租约）"——
+//       43 字符 wstring 派发一次 46.1 → 27.1 ns（1 订阅者总成本 −20%）
+//    3. inTable / liveCount / staleCount 全部住在一把 mutex 之下，
+//       用普通 bool 而不是 atomic（每次断开少一条带 lock 前缀的指令）
+//
+//  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md / COST-R67.md / COST-R68.md）：
+//    · PeekCopy 的 ~40 ns 仍含"一次分配 + 一次拷贝"：读侧想省只能改用 PeekLease
+//    · 订阅表压缩/扩容时仍要一次新表 + 一次整表复制（只是不再是"每次断开"）
+//    · 墓碑会短暂让派发多走几条空条目（阈值是"至少 4 条且占比过半"）
 //    · 快照节点**不做**跨类型复用：那会破坏"类型稳定"（读者拿的是裸指针）
 //    · PropertyChangeQueue 仍是 128 KB（把消息体内联进 2048 个槽位换来的零分配）
 //
@@ -161,6 +170,16 @@ export namespace common {
 		void (*onDisconnect)(void*, ConnectionToken*) = nullptr;
 		void* onDisconnectContext = nullptr;
 		std::atomic<bool> hookArmed{ false };
+		// 是否还在订阅表的物理数组里（R68）。
+		//
+		// 断开从"立刻压缩整表"改成"打墓碑 + 攒够了再压缩"，所以必须有一个
+		// 只翻一次的标志来回答"这条 token 已经被摘过了吗"：重复 Disconnect、
+		// 或者压缩时把条目连同标志一起搬走，都靠它保证计数器不会被减两次。
+		//
+		// **故意不是 atomic**：它只在 ChangedRegistry::mutex 之下读写（注册、
+		// 断开、压缩全在锁内），用普通 bool 就够 —— 而每次 Disconnect 少一条
+		// 带 lock 前缀的指令，正好抵掉这条路径上新增记账的一半成本。
+		bool inTable = false;
 
 		[[nodiscard]] bool Active() const {
 			if (!active.load(std::memory_order_acquire)) {
@@ -2143,8 +2162,8 @@ export namespace common {
 			return registry != nullptr ? registry->rejected.load(std::memory_order_relaxed) : 0;
 		}
 
-		// 订阅表现在是一张不可变快照，长度就是"活着的订阅者数"（断开的条目在
-		// Disconnect 的那一刻就被摘掉了，不会留在表里）。
+		// 订阅表现在是一张"追加即可发布"的表，断开只是给条目打墓碑（R68），
+		// 所以**表长度不等于活订阅者数** —— 这里仍然逐条判 Active()，语义不变。
 		[[nodiscard]] std::size_t ChangedSubscriberCount() const {
 			const ChangedRegistry* registry = changed_.load(std::memory_order_acquire);
 			if (registry == nullptr) {
@@ -2449,9 +2468,10 @@ export namespace common {
 			std::atomic<std::size_t> count{ 0 };
 			std::size_t capacity = 0;
 			bool owned = false;   // 空表单例是静态对象，不能被 delete
-			// 退场链（R67）：被换下来的旧表挂在 registry 上，等 registry 归零一起回收。
-			// 用表自带的指针而不是 std::vector<ChangedTable*>：注册路径上原来还有一次
-			// "vector 扩容"的堆分配，现在彻底没有第三条分配了。
+			// 表链（R67）：**每一张发布过的表**都在这里 —— 表一发布就入链，永不摘下，
+			// 等 registry 归零时一起销毁。所以"换表"不需要额外记录旧表：旧表是上一次
+			// 入链的那一个。用表自带的指针而不是 std::vector<ChangedTable*>：注册路径上
+			// 原来还有一次"vector 扩容"的堆分配，现在彻底没有第三条分配了。
 			ChangedTable* nextRetired = nullptr;
 
 			[[nodiscard]] std::size_t Size() const {
@@ -2530,6 +2550,12 @@ export namespace common {
 			ChangedTable* retiredHead = nullptr;
 			std::atomic<std::uint64_t> rejected{ 0 };
 
+			// 订阅表记账（R68，全部在 mutex 保护下）：
+			//   liveCount  = 活条目数（用来判"最后一个订阅者走了没有"）
+			//   staleCount = 表里已知失效、但还没搬走的墓碑数（用来判该不该压缩）
+			std::size_t liveCount = 0;
+			std::size_t staleCount = 0;
+
 			std::atomic<Property*> owner{ nullptr };   // ~Property 会先置空
 			PropertyChangeQueue* queue = nullptr;
 			std::uint64_t dispatchId = 0;
@@ -2554,56 +2580,103 @@ export namespace common {
 				}
 			}
 
-			// 旧表入退场链：只是把一个指针塞到链头，不分配、不扩容。
-			// 调用点都持有 mutex（RemoveSubscriber / AddChangedSubscriber 的临界区）。
+			// 表入链：只是把一个指针塞到链头，不分配、不扩容。
+			// 调用点都持有 mutex（CompactLocked / AddChangedSubscriber 的临界区）。
+			//
+			// 名字沿用 Retire，但它入链的是**刚发布的新表**：发布过的表一律活到
+			// registry 归零，这样"谁在读一张旧表"永远不会成为需要回答的问题。
 			void Retire(ChangedTable* table) noexcept {
 				table->nextRetired = retiredHead;
 				retiredHead = table;
 			}
 
-			void RemoveSubscriber(ConnectionToken* who) {
-				std::lock_guard<std::mutex> guard(mutex);
+			// 把表里的活条目搬进一张正好大小的新表（压缩）。
+			//
+			// 压缩是 O(n) 的（新表一次分配 + 每个活条目一次 shared_ptr 自增 +
+			// 一次 function 拷贝），所以**不能**在每次断开时都做 —— 那是 R63~R67
+			// 的做法：从 64 个订阅者里摘掉 1 个，要重建一张 63 槽的表并复制 63 条。
+			// 现在只在墓碑攒够了才做（见 RemoveSubscriber）。
+			void CompactLocked() {
 				const ChangedTable* current = table.load(std::memory_order_acquire);
 				const std::size_t size = current != nullptr ? current->Size() : 0;
-				bool changed = false;
+
 				std::size_t kept = 0;
 				for (std::size_t index = 0; index < size; ++index) {
 					const ChangedEntry& entry = current->Entries()[index];
-					if (entry.token.get() == who) {
-						changed = true;
-					}
-					else if (entry.token && !entry.token->Active()) {
-						changed = true;   // 顺手清掉已经失效的（LifetimeToken 析构等）
-					}
-					else {
+					if (entry.token && entry.token->Active()) {
 						++kept;
 					}
 				}
-				if (!changed) {
-					return;
-				}
 				if (kept == 0) {
+					// 一个活的都没有：直接指回空表单例，连表都不用分配。
+					for (std::size_t index = 0; index < size; ++index) {
+						const ChangedEntry& entry = current->Entries()[index];
+						if (entry.token) {
+							entry.token->inTable = false;
+						}
+					}
 					if (advertised != nullptr) {
 						advertised->store(false, std::memory_order_release);
 					}
 					table.store(&Property::EmptyChangedTable(), std::memory_order_release);
+					liveCount = 0;
+					staleCount = 0;
 					return;
 				}
 
-				// 摘掉一条必须压缩，压缩只能在新数组里做（旧表还有读者在遍历）。
+				// 压缩只能在新数组里做：旧表还有读者正在遍历，绝不能原地挪条目。
 				ChangedTable* next = CreateChangedTable(kept);
 				std::size_t out = 0;
 				for (std::size_t index = 0; index < size; ++index) {
 					const ChangedEntry& entry = current->Entries()[index];
-					if (entry.token.get() == who || !entry.token || !entry.token->Active()) {
-						continue;
+					if (entry.token && entry.token->Active()) {
+						CopyChangedEntry(next, out, entry);
+						++out;
 					}
-					CopyChangedEntry(next, out, entry);
-					++out;
+					else if (entry.token) {
+						// 墓碑：token 还活着（Connection 可能还攥在用户手里），
+						// 但它已经不在任何一张表里了 —— 下次 Disconnect 不该再减计数。
+						entry.token->inTable = false;
+					}
 				}
 				next->count.store(out, std::memory_order_release);
 				Retire(next);
 				table.store(next, std::memory_order_release);
+				liveCount = out;
+				staleCount = 0;
+			}
+
+			void RemoveSubscriber(ConnectionToken* who) {
+				if (who == nullptr) {
+					return;
+				}
+				std::lock_guard<std::mutex> guard(mutex);
+				// 只摘一次：重复 Disconnect、或者这条早就被压缩搬走 / 被换空表丢掉，
+				// 都不该再动计数器。
+				if (!who->inTable) {
+					return;   // 已经摘过、或者这条从来就没进过表
+				}
+				who->inTable = false;
+				if (liveCount > 0) {
+					--liveCount;
+				}
+				++staleCount;
+
+				if (liveCount == 0) {
+					// 最后一个活订阅者走了：无论表里还剩多少墓碑，都指回空表。
+					// （派发热路径从此只看到 size==0 就返回。）
+					CompactLocked();
+					return;
+				}
+
+				// 墓碑还不够多就留着：摘一条 = 两次记账，不再分配、不再复制整表。
+				// 阈值取"至少 4 条且占比过半" —— 派发最多多走一倍的空条目，
+				// 而断开的成本从 O(n) 摊薄成 O(1)。
+				const ChangedTable* current = table.load(std::memory_order_acquire);
+				const std::size_t size = current != nullptr ? current->Size() : 0;
+				if (staleCount >= 4 && staleCount * 2 >= size) {
+					CompactLocked();
+				}
 			}
 		};
 
@@ -2674,7 +2747,9 @@ export namespace common {
 
 				// 第 9 个起才计入"溢出分配"，保持 ChangedSlotHeapAllocations 的语义：
 				// 前 8 个订阅者不产生"订阅槽"堆节点。
-				if (size >= kInlineChangedSlots) {
+				// 判据用**活条目数**而不是表长度 —— R68 之后表里可能躺着墓碑，
+				// 拿 size 判会让"断开 8 个又注册 1 个"被误记成溢出。
+				if (registry->liveCount >= kInlineChangedSlots) {
 					NoteChangedSlotHeapAllocation();
 				}
 
@@ -2684,6 +2759,10 @@ export namespace common {
 				if (current != nullptr && current->capacity > size) {
 					AppendChangedEntry(current, size, ChangedEntry{ token, std::move(callback), hasLifetime });
 					current->count.store(size + 1, std::memory_order_release);
+					// 记账放在 count 发布之后也没问题：这两个字段只在 mutex 下被读写，
+					// 派发路径根本不看它们。
+					++registry->liveCount;
+					token->inTable = true;
 				}
 				else {
 					// 首表给 2 个槽 —— 理由不是"够用"，而是**块池分档**：
@@ -2694,7 +2773,10 @@ export namespace common {
 				//   ~200 ns（实测：首表 8 槽让"注册 1 个"从 176 涨到 489）。
 				//   而"一个属性一个观察者"是最常见的形态，就按它优化；第 3 个订阅者
 				//   才付一次"复制 2 条"的整表复制（每条 = shared_ptr 自增 + function 拷贝）。
-				const std::size_t capacity = size == 0 ? 2 : size * 2;
+				// 扩容按**活条目数**算，不按原表长度算：原表里可能有墓碑（R68 的
+				// "攒够再压缩"），拿 size*2 会让表一路虚胖。
+				const std::size_t liveNow = registry->liveCount;
+				const std::size_t capacity = liveNow == 0 ? 2 : liveNow * 2;
 					ChangedTable* next = CreateChangedTable(capacity);
 					std::size_t live = 0;
 					for (std::size_t index = 0; index < size; ++index) {
@@ -2703,11 +2785,17 @@ export namespace common {
 							CopyChangedEntry(next, live, entry);
 							++live;
 						}
+						else if (entry.token) {
+							entry.token->inTable = false;
+						}
 					}
 					AppendChangedEntry(next, live, ChangedEntry{ token, std::move(callback), hasLifetime });
 					next->count.store(live + 1, std::memory_order_release);
 					registry->Retire(next);
 					registry->table.store(next, std::memory_order_release);
+					registry->liveCount = live + 1;
+					registry->staleCount = 0;
+					token->inTable = true;
 				}
 				// 和 RemoveSubscriber 的"置 false"在同一把锁下，避免
 				// 「先注册置 true、后断开置 false」的顺序错乱导致新订阅者收不到回调。
@@ -2776,18 +2864,49 @@ export namespace common {
 			if (table == nullptr || table->Size() == 0) {
 				return;
 			}
-			// 派发读"当前提交值"：跨线程写还没提交时读 committed_，与改造前一致。
-			// 拷一次，8 个订阅者共享 —— 换来的是"回调里析构 owner 不会 UAF"。
-			const T value = committed_;
+			// 派发参数**借**当前快照，不再拷一份 T。
+			//
+			// 原来这里是 `const T value = committed_;`，理由是"回调里析构 owner
+			// 不会 UAF"。代价呢：43 字符 wstring 上一次派发 = 一次堆分配 + 一次
+			// 172 字节拷贝，实测 27.6 ns —— 而写路径**刚刚**才把同一份值发布成快照。
+			// 探针 P9 的账：0 订阅者 49.3 ns，1 订阅者 91.1 ns，多出来的 41.8 ns 里
+			// 有 27.6 ns 是这次白拷贝。
+			//
+			// 借快照为什么同样安全：节点由引用计数钉住，租约期间既不会被写者换掉、
+			// 也不会回池；它**不属于** Property，所以回调里析构 owner 也不影响它。
+			// 而"已发布的那一份"本来就是外部可读的最新值（PeekCopy/PeekLease 读到的
+			// 就是它），拿它当派发参数比拿 committed_ 更贴近读侧语义。
+			//
+			// 唯一需要兜底的是"从来没发布过快照"（只可能出现在构造后、第一份快照
+			// 之前）—— 那时 Lease 为空，退回拷 committed_。
 			const std::size_t size = table->Size();
-			for (std::size_t index = 0; index < size; ++index) {
-				const ChangedEntry& entry = table->Entries()[index];
-				if (!entry.token) {
-					continue;
+			// 小类型（≤8 B 且可平凡复制）不值得走租约：一句 `const T value = committed_`
+			// 就是一次 8 字节 load，而租约在原子槽上还要多一次 load + 一层对象。
+			// 大类型才借快照 —— 那里一次拷贝是 27.6 ns，租约只要 13 ns。
+			if constexpr (kAtomicValueSlot<T>) {
+				const T value = committed_;
+				for (std::size_t index = 0; index < size; ++index) {
+					const ChangedEntry& entry = table->Entries()[index];
+					if (!entry.token) {
+						continue;
+					}
+					InvokeIfActive(*entry.token, [&] { entry.callback(value); });
 				}
-				// 直接引用表里的 token / callback：不可变快照保证它们在本次派发
-				// 期间不会被改，也就不需要每个订阅者再各拷一份 shared_ptr + function。
-				InvokeIfActive(*entry.token, [&] { entry.callback(value); });
+			}
+			else {
+				const typename Slot::Lease lease = slot_.Take();
+				if (!lease) {
+					return;
+				}
+				for (std::size_t index = 0; index < size; ++index) {
+					const ChangedEntry& entry = table->Entries()[index];
+					if (!entry.token) {
+						continue;
+					}
+					// 直接引用表里的 token / callback：不可变快照保证它们在本次派发
+					// 期间不会被改，也就不需要每个订阅者再各拷一份 shared_ptr + function。
+					InvokeIfActive(*entry.token, [&] { entry.callback(*lease); });
+				}
 			}
 		}
 

@@ -9,8 +9,14 @@
 | `r64-*.txt` | R64：把 R63 的代价回收之后 |
 | `r65-*.txt` | R65：快照节点池 + 订阅表一次分配 + 控制块池 |
 | `r66-cost-run{1,2,3}.txt` | R66：控制块改「每线程缓存 + 无锁 MPMC 队列」 |
+| `r67-*.txt` | R67：读侧零拷贝（`PeekLease`）+ 注册路径零分配 + 快照节点类型稳定 |
+| `r68-*.txt` | R68：断开打墓碑 + 阈值压缩、派发借快照（不再拷 `T`） |
 
-两边都包含 `check`（9 项回归）、`bench_core`、`bench_race`、`bench_cost`
+`r67` 之后还多了 `race_snapshot`（快照协议不变式：撕裂/长度错/空读必须全 0）
+与 `*-asan`（AddressSanitizer 下的同一份回归）。
+`check` 的项数随轮次增长：R63 是 9 项，R67 是 11 项，R68 是 12 项。
+
+两边都包含 `check`、`bench_core`、`bench_race`、`bench_cost`
 （`r63-baseline` 那份叫 `r63-baseline-bench_cost.txt`，`r64` 那份叫 `r64-cost.txt`）。
 
 ## 读这些数字时的三条注意事项

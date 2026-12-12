@@ -425,6 +425,75 @@ int main() {
 		keep(anchorNode->value.size());
 	}
 
+	// P9：派发路径里的"T 拷一份"到底值多少。
+	// DispatchChanged 里有一句 `const T value = committed_;`，注释说是为了
+	// "回调里析构 owner 不会 UAF"。对 int 无所谓，对 43 字符的 wstring 就是
+	// 一次堆分配 + 一次 172 字节拷贝 —— 而写路径本来已经发布过一份快照了。
+	{
+		using common::Property;
+		using common::Connection;
+		table dispatchT("P9：wstring 派发时的 T 拷贝（写一次，43 字符）");
+		constexpr std::size_t M = 200000;
+
+		dispatchT.add("0 订阅者（只写，无派发）", timeit(M, 5, [](std::size_t n) {
+			Property<std::wstring> probe(MakeText(L'a'));
+			std::wstring value = MakeText(L'a');
+			for (std::size_t r = 0; r < n; ++r) {
+				value[0] = wchar_t(L'a' + (r & 15));
+				probe = value;
+			}
+			keep(probe.Get().size());
+		}));
+
+		dispatchT.add("1 订阅者（写 + 派发）", timeit(M, 5, [](std::size_t n) {
+			Property<std::wstring> probe(MakeText(L'a'));
+			auto connection = probe.OnChanged([](const std::wstring&) {});
+			std::wstring value = MakeText(L'a');
+			for (std::size_t r = 0; r < n; ++r) {
+				value[0] = wchar_t(L'a' + (r & 15));
+				probe = value;
+			}
+			keep(connection.Connected());
+		}));
+
+		dispatchT.add("8 订阅者（写 + 派发 8 次）", timeit(M / 2, 5, [](std::size_t n) {
+			Property<std::wstring> probe(MakeText(L'a'));
+			std::vector<Connection> connections;
+			for (int index = 0; index < 8; ++index) {
+				connections.push_back(probe.OnChanged([](const std::wstring&) {}));
+			}
+			std::wstring value = MakeText(L'a');
+			for (std::size_t r = 0; r < n; ++r) {
+				value[0] = wchar_t(L'a' + (r & 15));
+				probe = value;
+			}
+			keep(connections.size());
+		}));
+
+		// 对照：单独拷一份 43 字符 wstring
+		const std::wstring source = MakeText(L'b');
+		dispatchT.add("对照：拷一份 43 字符 wstring", timeit(M, 5, [&](std::size_t n) {
+			std::size_t total = 0;
+			for (std::size_t r = 0; r < n; ++r) {
+				const std::wstring copy = source;
+				total += copy.size();
+			}
+			keep(total);
+		}));
+
+		// 对照：从快照租约读（零拷贝）—— 派发如果改成这条路，钱就省在这里
+		Property<std::wstring> leased(MakeText(L'c'));
+		dispatchT.add("对照：PeekLease 读一次（零拷贝）", timeit(M, 5, [&](std::size_t n) {
+			std::size_t total = 0;
+			for (std::size_t r = 0; r < n; ++r) {
+				auto lease = leased.PeekLease();
+				total += lease ? lease->size() : 0;
+			}
+			keep(total);
+		}));
+		dispatchT.print();
+	}
+
 	publish.print();
 	alloc.print();
 	atomic.print();

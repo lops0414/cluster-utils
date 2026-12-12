@@ -65,6 +65,35 @@ void write_section() {
 			keep(p.Get().size());
 		}));
 	}
+	// R68：派发参数从"拷一份 committed_"改成"借当前快照"。
+	// 43 字符 wstring 上一次派发原本要多付一次堆分配 + 一次 172 字节拷贝。
+	{
+		Property<std::wstring> p(Payload43(L'a'));
+		int hits = 0;
+		auto c = p.OnChanged([&hits](const std::wstring&) { ++hits; });
+		std::wstring v = Payload43(L'a');
+		t.add("wstring 异值写，1 订阅者（派发借快照）", timeit(N / 2, 7, [&](std::size_t n) {
+			for (std::size_t i = 0; i < n; ++i) {
+				v[0] = wchar_t(L'a' + (i & 15));
+				p = v;
+			}
+			keep(hits);
+		}), "派发不拷贝 T，只借一次租约");
+	}
+	{
+		Property<std::wstring> p(Payload43(L'a'));
+		int hits = 0;
+		std::vector<Connection> subs;
+		for (int k = 0; k < 8; ++k) { subs.push_back(p.OnChanged([&hits](const std::wstring&) { ++hits; })); }
+		std::wstring v = Payload43(L'a');
+		t.add("wstring 异值写，8 订阅者", timeit(N / 2, 7, [&](std::size_t n) {
+			for (std::size_t i = 0; i < n; ++i) {
+				v[0] = wchar_t(L'a' + (i & 15));
+				p = v;
+			}
+			keep(hits);
+		}));
+	}
 	{
 		Property<int> p(0);
 		t.add("int 异值写，0 订阅者", timeit(N * 4, 7, [&](std::size_t n) {

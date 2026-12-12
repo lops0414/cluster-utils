@@ -9,14 +9,14 @@
 | 路径 | 是什么 |
 | --- | --- |
 | `modules/utils.aver.cppm` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
-| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R67，当前实现） |
+| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R68，当前实现） |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
-| `bench/check.cpp` | 11 项正确性回归（改性能前必须先全绿） |
+| `bench/check.cpp` | 12 项正确性回归（改性能前必须先全绿） |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
-| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` | 代价回收的机制说明（R64 / R66 / R67） |
+| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` | 代价回收的机制说明（R64 / R66 / R67 / R68） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
@@ -54,7 +54,7 @@ target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
 ## 跑一遍
 
 ```bash
-build/bin/check        # 11 项回归，全绿才好动性能
+build/bin/check        # 12 项回归，全绿才好动性能
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）
@@ -77,25 +77,31 @@ R63 用体积和一次分配换来了上面三件事，代价是 9 项回退，�
 
 **R64 已经把这些代价收回来一大半**（本机 MSVC 前后对比）：
 
-| | R63 | R64 | R66 | R67 |
-| --- | --- | --- | --- | --- |
-| `sizeof(Property<int>)` | 80 B | **56 B** | 56 B | 56 B |
-| `sizeof(Property<wstring>)` | — | — | 96 B | **88 B** |
-| 同值写 wstring（UI 每帧主路径） | 41.5 ns | 4.2 ns | 4.1 ns | **3.9 ns** |
-| 异值写 wstring（每次发布快照） | 104 ns | 77.9 ns | 60.0 ns | **45.2 ns** |
-| 跨线程读 wstring：`PeekCopy` | 43.7 ns | — | 42.9 ns | **38.4 ns** |
-| 跨线程读 wstring：`PeekLease`（零拷贝） | — | — | — | **13.5 ns** |
-| 1 订阅者派发 | 38.2 ns | 14.5 ns | 14.3 ns | 14.3 ns |
-| churn=512 后派发 | 38.6 ns | 16.3 ns | **13.8 ns** | 14.2 ns |
-| `Property<int>(0, onDirty)` | 50.0 ns | 17.5 ns | 17.2 ns | **16.4 ns** |
-| 注册 1 个订阅者 | — | — | 260 ns | **162 ns** |
-| 注册 8 个订阅者 | 3555 ns | 2464 ns | 1542 ns | **1298 ns** |
-| 注册 1 + 断开 1 | — | — | 293 ns | **146 ns** |
+| | R63 | R64 | R66 | R67 | R68 |
+| --- | --- | --- | --- | --- | --- |
+| `sizeof(Property<int>)` | 80 B | **56 B** | 56 B | 56 B | 56 B |
+| `sizeof(Property<wstring>)` | — | — | 96 B | **88 B** | 88 B |
+| 同值写 wstring（UI 每帧主路径） | 41.5 ns | 4.2 ns | 4.1 ns | 3.9 ns | **4.1 ns** |
+| 异值写 wstring（每次发布快照） | 104 ns | 77.9 ns | 60.0 ns | 45.2 ns | **46.5 ns** |
+| 异值写 wstring，1 订阅者 | — | — | — | 91.8 ns | **73.6 ns** |
+| 异值写 wstring，8 订阅者 | — | — | — | 114.5 ns | **88.7 ns** |
+| 跨线程读 wstring：`PeekCopy` | 43.7 ns | — | 42.9 ns | 38.4 ns | **40.1 ns** |
+| 跨线程读 wstring：`PeekLease`（零拷贝） | — | — | — | 13.5 ns | **11.4 ns** |
+| 1 订阅者派发（int，立即派发） | 38.2 ns | 14.5 ns | 14.3 ns | 14.3 ns | **14.4 ns** |
+| churn=512 后派发 | 38.6 ns | 16.3 ns | 13.8 ns | 14.2 ns | 14.7 ns |
+| `Property<int>(0, onDirty)` | 50.0 ns | 17.5 ns | 17.2 ns | 16.4 ns | 17.4 ns |
+| 注册 1 个订阅者 | — | — | 260 ns | 162 ns | **166 ns** |
+| 注册 8 个订阅者 | 3555 ns | 2464 ns | 1542 ns | 1298 ns | **926 ns** |
+| 注册 16 个订阅者 | — | — | — | 3456 ns | **1798 ns** |
+| 注册 1 + 断开 1 | — | — | 293 ns | 146 ns | **154 ns** |
 
-机制、为什么安全、以及哪几项**故意没拿**，见 `docs/COST-R64.md`、`COST-R66.md`、`COST-R67.md`。
+机制、为什么安全、以及哪几项**故意没拿**，见 `docs/COST-R64.md`、`COST-R66.md`、
+`COST-R67.md`、`COST-R68.md`。
 R66 把控制块内存换成"每线程缓存 + 无锁 MPMC 队列 + 单次 `operator new`"：
 块不属于任何线程、谁都能回收，归还时机仍是引用计数归零那一瞬时。
 R67 把引用计数搬进快照节点，读侧改"借一份"（`PeekLease`，零拷贝），
 并把注册路径上的四次堆分配清零；快照节点改成"类型稳定"，内存上界 = 线程数 × 16。
+R68 把断开从"每次重建整表"改成"打墓碑 + 攒够再压缩"（摊销 O(1)），
+并让派发借当前快照而不是拷一份 `T`。
 原始数据在 `results/msvc/`。
 
