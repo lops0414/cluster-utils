@@ -304,7 +304,7 @@ void queue_section() {
 
 int main() {
 	bu::init_console();
-	std::printf("### bench_cost —— R63 的「代价」基线（MSVC 19.52 / C++23 modules / Release）\n");
+	std::printf("### bench_cost —— 「代价」基线（MSVC 19.52 / C++23 modules / Release）\n");
 
 	layout_section();
 	write_section();
