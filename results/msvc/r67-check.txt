@@ -1,0 +1,67 @@
+1. 高频跨线程读（1 写 + 4 读，200 ms）
+   读 1377258 次，空读 0 次，撕裂 0 次
+   [ok]   读到了东西
+   [ok]   空读 0 次（R62 这里是 78%~99%）
+   [ok]   没有撕裂
+2. 断开订阅
+   [ok]   断开前回调 1 次
+   [ok]   断开前计数 1
+   [ok]   Connected() 为 false
+   [ok]   断开后计数 0（R62 要等析构才减）
+   [ok]   断开后不再回调
+3. 重复 Disconnect
+   [ok]   重复断开只生效一次，且不再回调
+4. Connection 比 Property 活得久
+   [ok]   析构前回调过 1 次
+   [ok]   析构后 Connected() 为 false
+   [ok]   析构后 Disconnect() 不崩
+5. 回调里断开自己 + 订阅新回调
+   [ok]   本帧调用自己 1 次
+   [ok]   本帧不派发新订阅者
+   [ok]   下一帧新订阅者生效
+6. 回调里析构 Property
+   [ok]   回调执行了 1 次
+   [ok]   回调里把 Property 析构掉了
+   [ok]   之后 Disconnect() 不崩
+7. LifetimeToken
+   [ok]   令牌有效时回调 1 次
+   [ok]   令牌失效后不再回调
+   [ok]   失效订阅不计入活订阅者
+   [ok]   令牌析构不崩
+8. 视图模式
+   [ok]   operator T() 读 getter
+   [ok]   operator= 转发 setter
+   [ok]   operator==(Property<T&>, 字面量)
+   [ok]   operator!=
+   [ok]   默认没有拦截器
+   [ok]   ChangedInvolve 同步回调
+   [ok]   HasWriteInterceptor() 为 true
+   [ok]   拦截器吞掉写入
+9. PropertyChangeQueue
+   [ok]   前 2048 条全部入队
+   [ok]   第 2049 条被拒绝
+   [ok]   RejectedCount() == 1
+   [ok]   Cancel 掉的那条没有派发
+   [ok]   CanceledCount() == 1
+   [ok]   PostedCount() 正确
+   [ok]   Drain 完全排空
+10. PeekLease 只读租约
+   [ok]   从未写过 → 空租约
+   [ok]   从未写过 → PeekCopy 是空串
+   [ok]   写过之后租约有值
+   [ok]   租约里读到完整值
+   [ok]   operator-> 可用
+   [ok]   Value() 与 operator* 一致
+   [ok]   写新值后租约跟着换
+   [ok]   租约读到新值
+   [ok]   小类型租约同样可用
+   [ok]   写两次之后老租约仍指向旧值
+   [ok]   租约可移动，移出后原对象为空
+   [ok]   2 万轮认领/归还，值始终完整
+   快照节点创建总数：写 2 万次前 67，之后 67（新增 0）
+   [ok]   节点总数不随写入次数增长（池子复用）
+11. 线程反复创建/退出（块池 + 快照池的退出路径）
+   [ok]   1920 轮注册/读写/断开全部完成
+   [ok]   没有读到撕裂/空值
+
+全部通过。

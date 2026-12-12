@@ -1,5 +1,5 @@
 // ============================================================================
-//  check.cpp —— 9 项正确性回归（改性能之前先钉住语义）
+//  check.cpp —— 11 项正确性回归（改性能之前先钉住语义）
 //
 //  这些用例对应 docs/FIXES.html 第 05 节那张表：每条都钉住"优化不能踩坏"的东西。
 //  任何一项失败 → 退出码 1。
@@ -284,9 +284,117 @@ void case9_queue() {
 	expect(queue.PendingApprox() == 0, "Drain 完全排空");
 }
 
+// ---------------------------------------------------------------------------
+//  10. 只读租约（R67）：零拷贝读的形状、以及"写了之后老租约还在"的存活语义
+// ---------------------------------------------------------------------------
+void case10_lease() {
+	std::printf("10. PeekLease 只读租约\n");
+
+	// 默认构造、从未写过 → 空租约（PeekCopy 此时返回 T{}）。
+	{
+		Property<std::wstring> empty;
+		auto lease = empty.PeekLease();
+		expect(!lease && !lease.Valid(), "从未写过 → 空租约");
+		expect(empty.PeekCopy().empty(), "从未写过 → PeekCopy 是空串");
+	}
+
+	// 写过 → 有租约，值正确。
+	Property<std::wstring> p(MakePayload(L'x'));
+	{
+		auto lease = p.PeekLease();
+		expect(static_cast<bool>(lease), "写过之后租约有值");
+		expect(IsIntact(*lease), "租约里读到完整值");
+		expect(lease->size() == kLen, "operator-> 可用");
+		expect(lease.Value() == *lease, "Value() 与 operator* 一致");
+	}
+	p = MakePayload(L'a');
+	{
+		auto lease = p.PeekLease();
+		expect(static_cast<bool>(lease), "写新值后租约跟着换");
+		expect(IsIntact(*lease) && (*lease)[0] == L'a', "租约读到新值");
+	}
+	// int 走原子槽：租约形态相同（值本身就是一次 load）。
+	{
+		Property<int> n(41);
+		auto lease = n.PeekLease();
+		expect(static_cast<bool>(lease) && *lease == 41, "小类型租约同样可用");
+	}
+
+	// 关键存活语义：拿着租约，再写两次新值 —— 老租约必须仍然指向它那份旧值
+	// （节点计数归零之前不会被复用，更不会被改写）。
+	{
+		auto lease = p.PeekLease();
+		const wchar_t held = (*lease)[0];
+		p = MakePayload(L'b');
+		p = MakePayload(L'c');
+		expect(IsIntact(*lease) && (*lease)[0] == held, "写两次之后老租约仍指向旧值");
+		auto moved = std::move(lease);
+		expect(!lease.Valid() && IsIntact(*moved), "租约可移动，移出后原对象为空");
+	}
+
+	// 反复认领/归还：池子回收路径跑很多轮，不能崩、不能读到错值。
+	// 同时钉住"类型稳定"的代价边界：节点内存永不还给系统，但**不随写入次数增长** ——
+	// 2 万轮写之后再创建数必须一动不动（池子已经够用了）。
+	{
+		const long before = SnapshotNodePool<std::wstring>::CreatedNodes();
+		std::uint64_t bad = 0;
+		for (int round = 0; round < 20000; ++round) {
+			p = MakePayload(wchar_t(L'a' + (round & 15)));
+			auto lease = p.PeekLease();
+			if (!lease || !IsIntact(*lease)) { ++bad; }
+		}
+		const long after = SnapshotNodePool<std::wstring>::CreatedNodes();
+		expect(bad == 0, "2 万轮认领/归还，值始终完整");
+		std::printf("   快照节点创建总数：写 2 万次前 %ld，之后 %ld（新增 %ld）\n",
+			before, after, after - before);
+		expect(after == before, "节点总数不随写入次数增长（池子复用）");
+	}
+}
+
+// ---------------------------------------------------------------------------
+//  11. 线程反复创建/退出（R67）：块池与快照池都在线程退出时归还，
+//      这里专门撞"最后一个引用由退出的线程放掉"这条路径。
+// ---------------------------------------------------------------------------
+void case11_thread_churn() {
+	std::printf("11. 线程反复创建/退出（块池 + 快照池的退出路径）\n");
+	std::atomic<std::uint64_t> bad{ 0 };
+	std::atomic<std::uint64_t> done{ 0 };
+
+	for (int wave = 0; wave < 6; ++wave) {
+		std::vector<std::thread> threads;
+		for (int index = 0; index < 8; ++index) {
+			threads.emplace_back([&bad, &done, index] {
+				for (int round = 0; round < 40; ++round) {
+					Property<std::wstring> p(MakePayload(wchar_t(L'a' + ((round + index) & 15))));
+					std::vector<Connection> subs;
+					for (int k = 0; k < 4; ++k) {
+						subs.push_back(p.OnChanged([](const std::wstring&) {}));
+					}
+					// 读写交替：一部分快照在别的线程上被放掉（跨线程回收）。
+					for (int step = 0; step < 4; ++step) {
+						p = MakePayload(wchar_t(L'a' + ((step + index) & 15)));
+						auto lease = p.PeekLease();
+						if (!lease || !IsIntact(*lease)) { bad.fetch_add(1, std::memory_order_relaxed); }
+						const std::wstring copy = p.PeekCopy();
+						if (!IsIntact(copy)) { bad.fetch_add(1, std::memory_order_relaxed); }
+					}
+					subs.clear();   // 断开：表回收 + 令牌归零 → 可能落在这个线程的缓存里
+					done.fetch_add(1, std::memory_order_relaxed);
+				}
+			});
+		}
+		for (auto& thread : threads) { thread.join(); }
+	}
+	expect(done.load() == 6u * 8u * 40u, "1920 轮注册/读写/断开全部完成");
+	expect(bad.load() == 0, "没有读到撕裂/空值");
+}
+
 }  // namespace
 
 int main() {
+	// 失败时（尤其 ASan 直接 abort）要能看到死在哪个用例：关掉 stdout 缓冲。
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
+
 	case1_concurrent_read();
 	case2_disconnect();
 	case3_repeat_disconnect();
@@ -296,6 +404,8 @@ int main() {
 	case7_lifetime_token();
 	case8_view_mode();
 	case9_queue();
+	case10_lease();
+	case11_thread_churn();
 
 	if (g_failures == 0) {
 		std::printf("\n全部通过。\n");

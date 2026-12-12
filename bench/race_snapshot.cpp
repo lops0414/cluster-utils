@@ -274,6 +274,61 @@ namespace {
 		Report(title, Verdict{ reads.load(), torn.load(), 0, 0 });
 	}
 
+	// 阶段五（R67）：读者走**租约**而不是拷贝 —— 写者每代换一个节点，
+	// 读者在节点上直接读 43 个字符。这条路径最怕的情形是"认领到的节点其实已经
+	// 回池、正被下一个写者赋值"（计数 ABA），那会立刻读到半新半旧的值。
+	void LeaseReaders(int readers, int millis) {
+		Property<std::wstring> property(MakeUniform(0));
+		std::atomic<bool> stop{ false };
+		std::atomic<std::uint64_t> writes{ 0 };
+
+		std::thread writer([&] {
+			std::uint64_t counter = 0;
+			while (!stop.load(std::memory_order_relaxed)) {
+				property = MakeUniform(++counter);
+			}
+			writes.store(counter, std::memory_order_relaxed);
+		});
+
+		std::vector<Verdict> verdicts(static_cast<std::size_t>(readers));
+		std::vector<std::thread> readThreads;
+		for (int index = 0; index < readers; ++index) {
+			readThreads.emplace_back([&property, &stop, &verdicts, index] {
+				Verdict& verdict = verdicts[static_cast<std::size_t>(index)];
+				while (!stop.load(std::memory_order_relaxed)) {
+					auto lease = property.PeekLease();
+					if (!lease) {
+						++verdict.emptyReads;
+						continue;
+					}
+					// 在租约上多读几遍：租约期内值必须完全不变（不可变快照）。
+					for (int repeat = 0; repeat < 4; ++repeat) {
+						Check(*lease, verdict);
+					}
+				}
+			});
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(millis));
+		stop.store(true);
+		writer.join();
+		for (auto& thread : readThreads) {
+			thread.join();
+		}
+
+		Verdict total;
+		for (const Verdict& verdict : verdicts) {
+			total.reads += verdict.reads;
+			total.torn += verdict.torn;
+			total.wrongSize += verdict.wrongSize;
+			total.emptyReads += verdict.emptyReads;
+		}
+		char title[96];
+		std::snprintf(title, sizeof title, "阶段五 租约读 %d 读者 / 写 %llu 次", readers,
+			static_cast<unsigned long long>(writes.load()));
+		Report(title, total);
+	}
+
 }  // namespace
 
 int main() {
@@ -286,6 +341,9 @@ int main() {
 	MultiProperty(4, 700);
 	PropertyChurn(4, 700);
 	VectorPayload(4, 700);
+	LeaseReaders(1, 700);
+	LeaseReaders(4, 700);
+	LeaseReaders(8, 700);
 
 	std::printf("\n（撕裂/长度错/空读都必须为 0；非 0 说明快照读写协议有问题）\n");
 	keep(0);

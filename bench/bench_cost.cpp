@@ -137,6 +137,35 @@ void read_section() {
 		for (std::size_t i = 0; i < n; ++i) { s += std::wstring(w[i & 7]).size(); }
 		keep(s);
 	}));
+
+	// R67：租约路径 —— 不拷贝，只认领一次、归还一次。
+	t.add("PeekLease wstring（跨线程，零拷贝）", timeit(N / 2, 7, [&](std::size_t n) {
+		std::size_t s = 0;
+		for (std::size_t i = 0; i < n; ++i) {
+			auto lease = w[i & 7].PeekLease();
+			s += lease ? lease->size() : 0;
+		}
+		keep(s);
+	}), "两次指针比较 + 两条 CAS，无堆分配");
+
+	t.add("PeekLease int（跨线程槽）", timeit(N * 4, 7, [&](std::size_t n) {
+		int s = 0;
+		for (std::size_t i = 0; i < n; ++i) {
+			auto lease = ih[i & 7].PeekLease();
+			s += *lease;
+		}
+		keep(s);
+	}));
+
+	// 对照：租约在"同一个快照上连读 8 次"时的摊薄成本（认领一次、读多次）。
+	t.add("PeekLease 一次认领读 8 次（摊薄）", timeit(N / 2, 7, [&](std::size_t n) {
+		std::size_t s = 0;
+		for (std::size_t i = 0; i < n; ++i) {
+			auto lease = w[i & 7].PeekLease();
+			for (int k = 0; k < 8; ++k) { s += lease->size() + static_cast<std::size_t>(k); }
+		}
+		keep(s);
+	}));
 	t.print();
 }
 
