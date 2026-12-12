@@ -85,6 +85,21 @@
 //       （取指针 + 加计数），这是 x64 上"精确回收"的物理价格 ——
 //       读侧只写一次共享状态的方案，必然要求节点永不销毁。二者不可兼得。
 //
+//  R70：队列的 16 字节 CAS 对齐到三大工具链（不改任何算法，只补后端）：
+//    R66 起 mpmc_queue 的 16 字节原子只有两条路：MSVC x64 的 intrinsic，
+//    以及其它工具链的 std::atomic<counted_node_ptr>。第二条在 GCC 上是个陷阱 ——
+//    std::atomic / __atomic 对 16 字节一律调用 libatomic，而 libatomic 的 16B
+//    实现内部用锁表，即使加了 -mcx16 也一样；更糟的是 is_always_lock_free
+//    可能仍报 true，"看起来无锁、实际带锁"。
+//    1. 新增 GCC 的 __sync 通道：__sync_bool/val_compare_and_swap 作用于 __int128，
+//       在 __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 下内联成单条 lock cmpxchg16b
+//    2. Clang 保持 std::atomic 通道：-mcx16（或 -march=x86-64-v2 及以上）下
+//       内联 cmpxchg16b，未开时 is_always_lock_free 为 false，编译期即可查出
+//    3. 对外新增 static constexpr bool is_lock_free() —— 三条通道各自判定，
+//       但对调用方是同一个问题；另加 MPMC_REQUIRE_LOCK_FREE 开关，
+//       定义后"退化"变成编译错误而不是线上才发现
+//    4. 算法零改动：仍是 Williams 第 7 章 + 7 处修复（F1~F7），push/pop 一行未动
+//
 //  仍然没解决（原因见 docs/COST-R64.md / COST-R66.md / COST-R67.md / COST-R68.md / COST-R69.md）：
 //    · PeekCopy 的 ~47 ns 仍含"一次分配 + 一次拷贝"：读侧想省只能改用 PeekLease
 //    · 订阅表压缩/扩容时仍要一次新表 + 一次整表复制（只是不再是"每次断开"）
@@ -100,10 +115,13 @@
 // ============================================================================
 // 16 字节 CAS 的内建指令：不走 <intrin.h>，自己声明 + #pragma intrinsic，
 // 免得往全局模块片段里塞系统头（会改变模块里 thread_local 析构注册的发射方式）。
+// 只有 MSVC 分支会调到它；GCC / Clang 走各自的 __sync / std::atomic 通道。
+#if defined(_MSC_VER)
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
 	long long* comparandResult);
 #pragma intrinsic(_InterlockedCompareExchange128)
+#endif
 
 export module utils.property;
 
@@ -957,8 +975,16 @@ export namespace common {
 	//    * pop()：std::unique_ptr<T>；push 认领槽位但未发布时返回 nullptr（假空）；
 	//    * size() / empty()：近似规模，仅供水位线与动态批大小作启发式调节。
 	//
-	//  MSVC x64 的 16 字节 CAS 不走 std::atomic，而是内建指令强制的单条
-	//  lock cmpxchg16b；其它工具链仍用 std::atomic<counted_node_ptr>。
+	//  16 字节 CAS 的三条通道（这才是"编译期就知道锁不锁"的关键）：
+	//    · MSVC x64：自声明 _InterlockedCompareExchange128 + #pragma intrinsic，
+	//      每次 load / CAS 都是单条 lock cmpxchg16b。MSVC 的 std::atomic<16B>
+	//      走自旋锁，所以不能用它。
+	//    · GCC：std::atomic / __atomic 对 16 字节一律落到 libatomic 的库调用，
+	//      而 libatomic 的 16B 实现内部是带锁的 —— 即使加了 -mcx16 也一样。
+	//      只有 __sync 系列会内联成 cmpxchg16b，因此单独一条分支，
+	//      并由编译器预定义宏 __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 把关。
+	//    · Clang：__atomic / std::atomic 在 -mcx16（或 -march=x86-64-v2 及以上）
+	//      下内联 cmpxchg16b，未开时 is_always_lock_free 为 false，编译期就能查出。
 	namespace queue_detail {
 
 		inline std::atomic<long> g_live_nodes{ 0 };
@@ -985,6 +1011,19 @@ export namespace common {
 #else
 		static constexpr bool uses_cmpxchg16b_intrinsic = false;
 #endif
+
+		// 16 字节 CAS 实际走的是哪条通道（R70）。编译期常量，供启动日志打印：
+		// 三大工具链各有各的最优路径，把"现在走的是哪条"摆在日志里，
+		// 换平台时退化会当场看得见。
+		[[nodiscard]] static constexpr const char* atomic_backend() noexcept {
+#if defined(_MSC_VER) && defined(_M_X64)
+			return "MSVC intrinsic (lock cmpxchg16b)";
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+			return "GCC __sync (lock cmpxchg16b)";
+#else
+			return "std::atomic<16B>";
+#endif
+		}
 
 		[[nodiscard]] static long live_nodes() noexcept {
 			return queue_detail::g_live_nodes.load(std::memory_order_relaxed);
@@ -1018,6 +1057,12 @@ export namespace common {
 		static_assert(std::is_trivially_copyable_v<counted_node_ptr>);
 
 #if defined(_MSC_VER) && defined(_M_X64)
+		// 证据：MSVC 的 std::atomic<16B> 从来不是 lock-free（它用 STL 内部自旋锁），
+		// 所以这条路必须自己走 intrinsic。哪天这条断言失败，说明 MSVC 改了实现，
+		// 这个分支就可以退休了。
+		static_assert(!std::atomic<counted_node_ptr>::is_always_lock_free,
+			"MSVC std::atomic<16B> 预期非 lock-free");
+
 		// 16 字节原子节点指针：每次 load / CAS 都是单条 lock cmpxchg16b。
 		class counted_node_ptr_atomic {
 		public:
@@ -1075,6 +1120,56 @@ export namespace common {
 
 		private:
 			alignas(16) mutable counted_node_ptr value_{};
+		};
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+		// GCC：std::atomic / __atomic 对 16 字节一律走 libatomic 的函数调用，
+		// 而 libatomic 的 16B 实现内部用锁表（即使 -mcx16 也一样）；
+		// 只有 __sync 系列会内联成单条 cmpxchg16b。这里用 __int128 承载 16 字节，
+		// 读写两侧都 memcpy，避免严格别名问题。
+		class counted_node_ptr_atomic {
+		public:
+			static constexpr bool is_always_lock_free = true;
+
+			[[nodiscard]] counted_node_ptr load(
+				std::memory_order = std::memory_order_seq_cst) const noexcept {
+				// 与自身比较：内容不变，等价于一次原子读（同 MSVC 分支的写法）
+				__int128 raw = __sync_val_compare_and_swap(&value_, __int128{0}, __int128{0});
+				counted_node_ptr out{};
+				std::memcpy(&out, &raw, sizeof(out));
+				return out;
+			}
+
+			void store(counted_node_ptr desired,
+				std::memory_order = std::memory_order_seq_cst) noexcept {
+				counted_node_ptr expected = load();
+				while (!compare_exchange_weak(expected, desired)) {
+				}
+			}
+
+			bool compare_exchange_strong(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order = std::memory_order_seq_cst,
+				std::memory_order = std::memory_order_seq_cst) noexcept {
+				__int128 exp_raw, des_raw;
+				std::memcpy(&exp_raw, &expected, sizeof(exp_raw));
+				std::memcpy(&des_raw, &desired, sizeof(des_raw));
+				if (__sync_bool_compare_and_swap(&value_, exp_raw, des_raw)) {
+					return true;
+				}
+				exp_raw = __sync_val_compare_and_swap(&value_, exp_raw, exp_raw);
+				std::memcpy(&expected, &exp_raw, sizeof(expected));
+				return false;
+			}
+
+			bool compare_exchange_weak(
+				counted_node_ptr& expected, counted_node_ptr desired,
+				std::memory_order success = std::memory_order_seq_cst,
+				std::memory_order failure = std::memory_order_seq_cst) noexcept {
+				return compare_exchange_strong(expected, desired, success, failure);
+			}
+
+		private:
+			alignas(16) mutable __int128 value_{};
 		};
 #else
 		class counted_node_ptr_atomic {
@@ -1211,6 +1306,15 @@ export namespace common {
 		std::atomic<std::int64_t> m_size{ 0 };
 
 	public:
+		// 编译期常量：16 字节 CAS 是否单条指令完成。
+		// 三条通道的判定方式不同（MSVC 走 intrinsic、GCC 走 __sync、Clang 走
+		// std::atomic 的 is_always_lock_free），但对调用方是同一个问题。
+		// 返回 false 时队列仍然正确，只是落到 libatomic + 锁的路径上
+		// —— 这个判定存在的意义就是让"退化"在编译期可见，而不是到线上才发现。
+		[[nodiscard]] static constexpr bool is_lock_free() noexcept {
+			return counted_node_ptr_atomic::is_always_lock_free;
+		}
+
 		mpmc_queue() {
 			// F2：位置自身算 1 个引用，初值必须是 1
 			counted_node_ptr p{ .external_count = 1, .padding = {}, .ptr = new node };
@@ -1306,6 +1410,16 @@ export namespace common {
 			return size() == 0;
 		}
 	};
+
+	// 「要么无锁，要么构建失败」开关。
+	// 默认不开：非 x86-64 或未开 -mcx16 的构建仍然可以跑通（只是慢，走 libatomic）。
+	// 定义 MPMC_REQUIRE_LOCK_FREE 之后，编译期就替你把「退化」挡在门外 ——
+	// 这正是三平台分支要解决的原始问题：不能让带锁的路径悄悄上线。
+#if defined(MPMC_REQUIRE_LOCK_FREE)
+	static_assert(mpmc_queue<int>::is_lock_free(),
+		"16 字节 CAS 退化成了带锁实现：MSVC 需要 x64，GCC 需要 -mcx16，"
+		"Clang 需要 -mcx16 或 -march=x86-64-v2 及以上");
+#endif
 
 	// =====================================================================
 	//  控制块 / 令牌的裸内存池

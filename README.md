@@ -9,14 +9,14 @@
 | 路径 | 是什么 |
 | --- | --- |
 | `modules/utils.aver.cppm` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
-| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R69，当前实现） |
+| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R70，当前实现） |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
 | `bench/check.cpp` | 12 项正确性回归（改性能前必须先全绿） |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
-| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` | 代价回收的机制说明（R64 / R66 / R67 / R68 / R69） |
+| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` | 代价回收的机制说明（R64 / R66 / R67 / R68 / R69）与队列三平台后端（R70） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
@@ -113,5 +113,12 @@ R69 把 R67 的"类型稳定"退回去：节点计数回到 `shared_ptr` 控制�
 内存全部有主、回收时机仍是引用计数归零那一瞬时、公共接口从 R63 起未变。
 唯一不能称"彻底"的是**内存序只在 x86-64 上验证过** —— 换平台须先重跑
 `race_snapshot`，并补 TSan / ARM64 实测。
+
+R70 不动算法，只把无锁 MPMC 队列的 16 字节 CAS 对齐到三大工具链：MSVC 走
+`_InterlockedCompareExchange128`、GCC 走 `__sync`（`std::atomic` 会落到 libatomic 的
+锁表上，`-mcx16` 也拦不住）、Clang 走 `std::atomic`（`-mcx16` 以上内联
+`cmpxchg16b`）。`is_lock_free()` 现在是编译期常量，`check` 启动第一行会打印实际通道；
+定义 `MPMC_REQUIRE_LOCK_FREE` 后，退化会直接变成编译错误。机制与验证方式见
+`docs/COST-R70.md`，跨编译器验证用 `tools/verify_queue_backends.py`。
 原始数据在 `results/msvc/`。
 

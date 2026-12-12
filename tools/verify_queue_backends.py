@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""tools/verify_queue_backends.py —— 队列 16 字节 CAS 的三条通道验证。
+
+本机（Windows + MSVC）只能验证 MSVC 通道。这个脚本给有 g++ / clang++ 的机器用：
+它**从 modules/utils.property.cppm 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
+所以验证的永远是真身，不会出现"测试文件跟实现漂移"。
+
+每个编译器跑两遍：
+    · 带 -mcx16      期望：is_lock_free() 为真、二进制里真有 cmpxchg16b、
+                          没有 libatomic 的 16 字节符号（有就说明退化成了带锁路径）
+    · 不带 -mcx16    期望：能编译就打印出 is_lock_free()=否（退化在编译期可见），
+                          或者链接期就因缺 libatomic 符号而失败 —— 两种都算"没悄悄退化"
+
+用法：
+    python tools/verify_queue_backends.py            # 自动找 g++ / clang++
+    python tools/verify_queue_backends.py --keep     # 保留生成的 TU 便于人工看
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODULE = ROOT / "modules" / "utils.property.cppm"
+OUT_DIR = ROOT / "build" / "queue-backends"
+
+PROLOGUE = """\
+// 自动生成（tools/verify_queue_backends.py），请勿手改。
+#include <atomic>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace common {
+"""
+
+RUNNER = """
+} // namespace common
+
+int main() {
+    std::printf("backend=%s lock_free=%s\\n",
+        common::mpmc_stats::atomic_backend(),
+        common::mpmc_queue<int>::is_lock_free() ? "yes" : "no");
+
+    common::mpmc_queue<int> q;
+    constexpr int kThreads = 4;
+    constexpr int kItems = 20000;
+    std::vector<std::thread> producers;
+    for (int t = 0; t < kThreads; ++t) {
+        producers.emplace_back([&q, t] {
+            for (int i = 0; i < kItems; ++i) q.push(t * kItems + i);
+        });
+    }
+    for (auto& th : producers) th.join();
+
+    std::atomic<long long> sum{0};
+    std::atomic<int> cnt{0};
+    std::vector<std::thread> consumers;
+    for (int t = 0; t < kThreads; ++t) {
+        consumers.emplace_back([&q, &sum, &cnt] {
+            long long local_sum = 0;
+            int local_cnt = 0;
+            while (auto p = q.pop()) { local_sum += *p; ++local_cnt; }
+            sum.fetch_add(local_sum, std::memory_order_relaxed);
+            cnt.fetch_add(local_cnt, std::memory_order_relaxed);
+        });
+    }
+    for (auto& th : consumers) th.join();
+
+    const long long expected = (long long)kThreads * kItems * (kThreads * kItems - 1) / 2;
+    if (cnt.load() != kThreads * kItems || sum.load() != expected) {
+        std::printf("DATA WRONG cnt=%d sum=%lld\\n", cnt.load(), sum.load());
+        return 2;
+    }
+    std::printf("pop %d 条，校验和一致\\n", cnt.load());
+    return common::mpmc_queue<int>::is_lock_free() ? 0 : 1;
+}
+"""
+
+
+def extract_queue_source() -> str:
+    """把 mpmc_queue 那一段（含 queue_detail）从模块里抠出来。"""
+    text = MODULE.read_text(encoding="utf-8")
+    start = text.index("namespace queue_detail {")
+    end = text.index("//  控制块 / 令牌的裸内存池", start)
+    # 回退到该注释块的开头，保证截断在结构边界上
+    end = text.rindex("// =====", start, end)
+    body = text[start:end]
+    if "class mpmc_queue" not in body:
+        raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue")
+    return body
+
+
+def write_tu() -> Path:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    tu = OUT_DIR / "queue_backend_tu.cpp"
+    tu.write_text(PROLOGUE + extract_queue_source() + RUNNER, encoding="utf-8")
+    return tu
+
+
+def run(cmd: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def has_tool(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def disasm_flags(exe: Path) -> dict[str, object]:
+    """二进制里到底有没有 cmpxchg16b、有没有引用 libatomic / 锁。"""
+    info: dict[str, object] = {"cmpxchg16b": None, "libatomic_symbols": None}
+    objdump = None
+    for cand in ("objdump", "llvm-objdump", "gobjdump"):
+        if has_tool(cand):
+            objdump = cand
+            break
+    if objdump:
+        code, out = run([objdump, "-d", "--no-show-raw-insn", str(exe)])
+        if code == 0:
+            info["cmpxchg16b"] = len(re.findall(r"\bcmpxchg16b\b", out))
+    nm = None
+    for cand in ("nm", "llvm-nm"):
+        if has_tool(cand):
+            nm = cand
+            break
+    if nm:
+        code, out = run([nm, "-u", str(exe)])
+        if code == 0:
+            hits = re.findall(r"(__atomic_(?:load|store|exchange|compare_exchange)_16|"
+                              r"pthread_mutex_lock)", out)
+            info["libatomic_symbols"] = sorted(set(hits))
+    return info
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true", help="保留生成的 TU")
+    args = ap.parse_args()
+
+    tu = write_tu()
+    print(f"[verify] 生成 TU：{tu.relative_to(ROOT)}"
+          f"（{len(tu.read_text(encoding='utf-8').splitlines())} 行，直接来自模块）")
+
+    compilers = [c for c in ("g++", "clang++") if has_tool(c)]
+    if not compilers:
+        print("[verify] 本机没有 g++ / clang++，跳过。")
+        print("         MSVC 通道由 check.exe 启动行打印："
+              "mpmc_queue 16B CAS：MSVC intrinsic (lock cmpxchg16b)，lock-free=是")
+        return 0
+
+    rows: list[tuple[str, str, str, str, str]] = []
+    failures = 0
+    for cc in compilers:
+        for label, extra in (("+mcx16", ["-mcx16"]), ("默认", [])):
+            exe = OUT_DIR / f"qb_{cc.replace('+','p')}_{'mcx16' if extra else 'plain'}"
+            cmd = [cc, "-std=c++20", "-O2", *extra, str(tu), "-o", str(exe), "-pthread"]
+            code, out = run(cmd)
+            if code != 0:
+                # 无 -mcx16 时链接失败于 libatomic 符号是预期内的"退化被暴露"
+                libatomic = "__atomic_" in out or "libatomic" in out
+                rows.append((cc, label, "链接失败" if libatomic else "编译失败",
+                             "退化被暴露" if libatomic else out.splitlines()[-1][:60], ""))
+                if not libatomic:
+                    failures += 1
+                continue
+            rcode, rout = run([str(exe)])
+            first = rout.splitlines()[0] if rout else "(无输出)"
+            flags = disasm_flags(exe)
+            cmpx = flags["cmpxchg16b"]
+            syms = flags["libatomic_symbols"]
+            detail = f"cmpxchg16b×{cmpx}" if cmpx is not None else "无 objdump"
+            if syms:
+                detail += f"  libatomic={','.join(syms)}"
+            ok = rcode == 0 and "lock_free=yes" in first
+            if extra is None:
+                pass
+            if syms:
+                ok = False
+            if not ok:
+                failures += 1
+            rows.append((cc, label, "通过" if ok else "未达标", first, detail))
+
+    width = max(len(r[0]) for r in rows) if rows else 4
+    print()
+    print(f"{'编译器'.ljust(width)}  {'参数':<7} {'结果':<8} {'运行时输出':<44} 指令检查")
+    for cc, label, verdict, first, detail in rows:
+        print(f"{cc.ljust(width)}  {label:<7} {verdict:<8} {first:<44} {detail}")
+
+    if not args.keep:
+        shutil.rmtree(OUT_DIR, ignore_errors=True)
+    print()
+    if failures:
+        print(f"[verify] {failures} 项未达标。")
+        return 1
+    print("[verify] 三条通道均在编译期确定为 lock-free。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

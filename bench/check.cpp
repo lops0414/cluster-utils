@@ -471,6 +471,15 @@ int main() {
 	// 失败时（尤其 ASan 直接 abort）要能看到死在哪个用例：关掉 stdout 缓冲。
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 
+	// R70：队列的 16 字节 CAS 后端。三条通道都应当是"单条指令"；
+	// 若 is_lock_free 为假，说明落到了 libatomic 的锁表路径上。
+	std::printf("mpmc_queue 16B CAS：%s，lock-free=%s\n",
+		common::mpmc_stats::atomic_backend(),
+		common::mpmc_queue<int>::is_lock_free() ? "是" : "否");
+#if defined(MPMC_REQUIRE_LOCK_FREE)
+	expect(common::mpmc_queue<int>::is_lock_free(), "队列 16 字节 CAS 是单条指令");
+#endif
+
 	case1_concurrent_read();
 	case2_disconnect();
 	case3_repeat_disconnect();
