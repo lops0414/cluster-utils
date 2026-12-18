@@ -20,11 +20,11 @@ endif()
 
 # ---------------------------------------------------------------------------
 #  模块库：五个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer）
-#  统一由 utils/utils.cmake 引入：外部项目可直接 include() 同一份配置，
+#  统一由 src/utils.cmake 引入：外部项目可直接 include() 同一份配置，
 #  它会设置 CMAKE_CXX_MODULE_STD、把 .hpp 显式声明为 CXX 源，并把
 #  -mcx16 / MPMC_REQUIRE_LOCK_FREE / msvcrt 这些强依赖选项传给宿主。
 # ---------------------------------------------------------------------------
-include("${CMAKE_CURRENT_LIST_DIR}/utils/utils.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/src/utils.cmake")
 
 # ---------------------------------------------------------------------------
 #  压测程序（仅性能基准，正确性用例统一在 test/ 与各模块内置测试集里）

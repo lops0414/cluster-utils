@@ -2,7 +2,7 @@
 """tools/verify_queue_backends.py —— 队列 16 字节 CAS 的三条通道验证。
 
 本机（Windows + MSVC）只能验证 MSVC 通道。这个脚本给有 g++ / clang++ 的机器用：
-它**从 utils/modules/utils.concurrency.hpp 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
+它**从 src/modules/utils.concurrency.hpp 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
 所以验证的永远是真身，不会出现"测试文件跟实现漂移"。
 
 每个编译器四个用例：
@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = ROOT / "utils" / "modules" / "utils.concurrency.hpp"
+MODULE = ROOT / "src" / "modules" / "utils.concurrency.hpp"
 OUT_DIR = ROOT / "build" / "queue-backends"
 
 # 每个家族按"最新到最旧"探测；Ubuntu 上装的是 g++-16 / clang++-21 这种带版本号的名字
