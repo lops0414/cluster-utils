@@ -14,15 +14,13 @@
 | `modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
 | `modules/utils.timer.hpp` | 模块接口单元 `utils.timer`（线程级定时器：超时/周期任务、句柄取消；Windows 线程调优改为 RAII 守卫自动还原） |
 | `utils.cmake` | 外部项目可直接 `include()` 的入口：建 `utils_modules` 目标并把构建选项（`MPMC_REQUIRE_LOCK_FREE` / `-mcx16` / `/utf-8` 等）传播给宿主 |
-| `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
-| `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
-| `bench/timer_test.cpp` | `utils.timer` 冒烟用例与 `main` 启动点 |
-| `bench/modules_test.cpp` | 汇总五个模块内置测试集（`Test::<module>::run()`）的 `main` 启动点；测试集位于各 `modules/*.hpp` 末尾，断言统一用 `aver::verify` |
+| `test/modules_test.cpp` | 唯一测试入口：汇总五个模块内置测试集（`Test::<module>::run()`）的 `main` 启动点；测试集位于各 `modules/*.hpp` 末尾，断言统一用 `aver::verify` |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
-| `bench/check.cpp` | 12 项正确性回归（改性能前必须先全绿） |
+| `bench/bench_probe.cpp` | 原语探针：只量分配 / 原子 / 回调单价 |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
+| `archive/tests/` | 旧测试程序归档（`check` / `race_snapshot` / `mpmc_test` / `console_test` / `timer_test`），仅作历史对照 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
 | `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` / `COST-R71.md` / `COST-R72.md` | 代价回收的机制说明（R64~R69）、队列三平台后端（R70）、双端队列 + 模块拆分（R71）与 `utils.console` 归位（R72） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
@@ -73,16 +71,15 @@ import utils.console; import utils.timer;` 即可使用。`utils.cmake` 负责�
 ## 跑一遍
 
 ```bash
-build/bin/check        # 12 项回归，全绿才好动性能
-build/bin/mpmc_test    # utils.concurrency 用例：队列 10 + 内存池 7 + 线程池 10
-build/bin/console_test # utils.console 冒烟用例（17 断言）
-build/bin/timer_test   # utils.timer 冒烟用例
-build/bin/modules_test # 五个模块内置测试集（Test::aver_test/concurrency/property/console/timer::run）
+build/bin/modules_test # 唯一测试入口：五个模块内置测试集（Test::aver_test/concurrency/property/console/timer::run）
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）
-build/bin/race_snapshot  # 快照协议不变式（撕裂/长度错/空读必须全 0）
+build/bin/bench_probe  # 原语探针
 ```
+
+旧的 `check` / `race_snapshot` / `mpmc_test` / `console_test` / `timer_test` 已归档到
+`archive/tests/`，不再参与构建；它们覆盖的断言已并入各模块末尾的 `Test::<module>` 测试集。
 
 ## 三个最重要的结论（来自容器里的 g++ 13 数据）
 

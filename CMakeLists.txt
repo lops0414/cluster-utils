@@ -27,7 +27,7 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/utils.cmake")
 
 # ---------------------------------------------------------------------------
-#  压测程序
+#  压测程序（仅性能基准，正确性用例统一在 test/ 与各模块内置测试集里）
 # ---------------------------------------------------------------------------
 add_executable(bench_core bench/bench_core.cpp)
 target_link_libraries(bench_core PRIVATE utils_modules)
@@ -35,31 +35,15 @@ target_link_libraries(bench_core PRIVATE utils_modules)
 add_executable(bench_race bench/bench_race.cpp)
 target_link_libraries(bench_race PRIVATE utils_modules)
 
-add_executable(race_snapshot bench/race_snapshot.cpp)
-target_link_libraries(race_snapshot PRIVATE utils_modules)
-
 add_executable(bench_cost bench/bench_cost.cpp)
 target_link_libraries(bench_cost PRIVATE utils_modules)
-
-add_executable(check bench/check.cpp)
-target_link_libraries(check PRIVATE utils_modules)
 
 # 原语探针：只量分配/原子/回调的单价，用来决定"剩下的代价"还值不值得改。
 add_executable(bench_probe bench/bench_probe.cpp)
 target_link_libraries(bench_probe PRIVATE utils_modules)
 
-# utils.concurrency 的用例集（队列 10 + 内存池 7 + 线程池 10）+ main 启动点。
-add_executable(mpmc_test bench/mpmc_test.cpp)
-target_link_libraries(mpmc_test PRIVATE utils_modules)
-
-# utils.console 冒烟用例 + main 启动点（验证导出模板 / 协程被 import 方实例化）。
-add_executable(console_test bench/console_test.cpp)
-target_link_libraries(console_test PRIVATE utils_modules)
-
-# utils.timer 冒烟用例 + main 启动点。
-add_executable(timer_test bench/timer_test.cpp)
-target_link_libraries(timer_test PRIVATE utils_modules)
-
-# 五个模块内置测试集（Test::aver_test/concurrency/property/console/timer::run）+ main 启动点。
-add_executable(modules_test bench/modules_test.cpp)
+# ---------------------------------------------------------------------------
+#  测试（唯一入口：五个模块内置测试集 Test::<module>::run()）
+# ---------------------------------------------------------------------------
+add_executable(modules_test test/modules_test.cpp)
 target_link_libraries(modules_test PRIVATE utils_modules)
