@@ -20,14 +20,12 @@
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
 | `bench/bench_probe.cpp` | 原语探针：只量分配 / 原子 / 回调单价 |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
-| `archive/tests/` | 旧测试程序归档（`check` / `race_snapshot` / `mpmc_test` / `console_test` / `timer_test`），仅作历史对照 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
 | `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` / `COST-R71.md` / `COST-R72.md` | 代价回收的机制说明（R64~R69）、队列三平台后端（R70）、双端队列 + 模块拆分（R71）与 `utils.console` 归位（R72） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
 | `results/msvc/` | **本机**（MSVC 19.52）按阶段存的输出 |
-| `archive/r62/` `archive/gcc13/` | 旧的 R62 头文件版与旧的 g++ 构建脚本，只作对照 |
 | `results/README.md` | 18 份同名输出到底哪份是新的（按内容判定） |
 
 ## 构建：CMake 4.5 + C++23 模块 + MSVC
@@ -78,8 +76,10 @@ build/bin/bench_race   # 并发（会起线程，约 5 s）
 build/bin/bench_probe  # 原语探针
 ```
 
-旧的 `check` / `race_snapshot` / `mpmc_test` / `console_test` / `timer_test` 已归档到
-`archive/tests/`，不再参与构建；它们覆盖的断言已并入各模块末尾的 `Test::<module>` 测试集。
+旧的 `check` / `race_snapshot` / `mpmc_test` / `console_test` / `timer_test` 与更早的
+`archive/` 历史文件已移到独立分支 `archive`，`master` 不再携带；需要时用
+`git show archive:archive/tests/check.cpp` 或 `git checkout archive -- archive/` 取回。
+它们覆盖的断言已并入各模块末尾的 `Test::<module>` 测试集。
 
 ## 三个最重要的结论（来自容器里的 g++ 13 数据）
 
