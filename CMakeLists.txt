@@ -59,3 +59,7 @@ target_link_libraries(console_test PRIVATE utils_modules)
 # utils.timer 冒烟用例 + main 启动点。
 add_executable(timer_test bench/timer_test.cpp)
 target_link_libraries(timer_test PRIVATE utils_modules)
+
+# 五个模块内置测试集（Test::aver_test/concurrency/property/console/timer::run）+ main 启动点。
+add_executable(modules_test bench/modules_test.cpp)
+target_link_libraries(modules_test PRIVATE utils_modules)

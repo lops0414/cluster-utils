@@ -7,6 +7,7 @@ export module utils.console;
 #endif
 
 export import std;
+import utils.aver;
 import utils.property;
 import utils.concurrency;
 
@@ -1268,3 +1269,218 @@ namespace std {
 		}
 	};
 }
+
+export namespace Test {
+namespace console {
+
+namespace detail {
+
+struct only_stream {
+	int v;
+};
+
+std::ostream& operator<<(std::ostream& os, const only_stream& s) {
+	return os << "os:" << s.v;
+}
+
+std::string dynamic_prefix() {
+	return "[cb] ";
+}
+
+std::atomic<int> g_post_print_hits{ 0 };
+
+void on_post_print() {
+	g_post_print_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+// @brief 保存并还原全局日志配置，避免用例间相互影响。
+struct log_guard {
+	std::string prefix;
+	utils::async_print::PrefixFunc prefix_callback;
+	std::string cout_color;
+	std::string cerr_color;
+	bool source_location;
+	utils::async_print::PostPrintFunc post_print;
+	std::uint64_t memory_budget;
+
+	log_guard()
+		: prefix(static_cast<std::string>(utils::log().prefix)),
+		prefix_callback(static_cast<utils::async_print::PrefixFunc>(utils::log().prefix_callback)),
+		cout_color(static_cast<std::string>(utils::log().cout_color)),
+		cerr_color(static_cast<std::string>(utils::log().cerr_color)),
+		source_location(static_cast<bool>(utils::log().source_location)),
+		post_print(static_cast<utils::async_print::PostPrintFunc>(utils::log().post_print)),
+		memory_budget(static_cast<std::uint64_t>(utils::log().memory_budget)) {
+		restore_defaults();
+	}
+
+	~log_guard() {
+		auto& log = utils::log();
+		log.prefix_callback = nullptr;
+		log.post_print = nullptr;
+		log.prefix = prefix;
+		log.cout_color = cout_color;
+		log.cerr_color = cerr_color;
+		log.source_location = source_location;
+		log.memory_budget = memory_budget;
+		log.prefix_callback = prefix_callback;
+		log.post_print = post_print;
+	}
+
+	static void restore_defaults() {
+		auto& log = utils::log();
+		log.cout_color = "";
+		log.cerr_color = "";
+		log.prefix = "";
+		log.prefix_callback = nullptr;
+		log.post_print = nullptr;
+		log.source_location = false;
+	}
+
+	log_guard(const log_guard&) = delete;
+	log_guard& operator=(const log_guard&) = delete;
+};
+
+} // namespace detail
+using namespace detail;
+
+// @brief 容量单位换算：b/kb/mb/gb 与整数/浮点入参。
+void test_usage_units() {
+	aver::verify(utils::usage<utils::b>(7) == 7, "b 单位原样返回");
+	aver::verify(utils::usage<utils::kb>(2) == 2048, "kb 换算为 1024 倍");
+	aver::verify(utils::usage<utils::mb>(1) == 1024ULL * 1024, "mb 换算为 1024^2");
+	aver::verify(utils::usage<utils::gb>(1) == 1024ULL * 1024 * 1024, "gb 换算为 1024^3");
+	aver::verify(utils::usage<utils::gb>(1.5) == 1610612736ULL, "gb 支持浮点入参");
+}
+
+// @brief 7 个 Property 配置面：读写往返、指针回调与内存预算。
+void test_config_properties() {
+	log_guard guard;
+	auto& log = utils::log();
+	aver::verify(&utils::log() == &utils::log(), "log() 返回单例");
+
+	log.prefix = "[pfx] ";
+	aver::verify(static_cast<std::string>(log.prefix) == "[pfx] ", "prefix 读写往返");
+	log.cout_color = "\033[93m";
+	aver::verify(static_cast<std::string>(log.cout_color) == "\033[93m", "cout_color 读写往返");
+	log.cerr_color = "\033[91m";
+	aver::verify(static_cast<std::string>(log.cerr_color) == "\033[91m", "cerr_color 读写往返");
+
+	log.prefix_callback = &dynamic_prefix;
+	aver::verify(static_cast<utils::async_print::PrefixFunc>(log.prefix_callback) == &dynamic_prefix,
+		"prefix_callback 读写往返");
+	log.prefix_callback = nullptr;
+
+	log.post_print = &on_post_print;
+	aver::verify(static_cast<utils::async_print::PostPrintFunc>(log.post_print) == &on_post_print,
+		"post_print 读写往返");
+	log.post_print = nullptr;
+
+	log.source_location = true;
+	aver::verify(static_cast<bool>(log.source_location), "source_location 写入 true");
+	log.source_location = false;
+	aver::verify(!static_cast<bool>(log.source_location), "source_location 写入 false");
+
+	const std::uint64_t budget = utils::usage<utils::mb>(64);
+	log.memory_budget = budget;
+	aver::verify(static_cast<std::uint64_t>(log.memory_budget) == budget, "memory_budget 读写往返");
+}
+
+// @brief ostream 重载的格式化、空前缀/空消息、源码位置、动态前缀与 ANSI 清理。
+void test_console_ostream_format() {
+	log_guard guard;
+	auto& log = utils::log();
+	log.prefix = "[pfx] ";
+
+	std::ostringstream os;
+	utils::console(os, "hello {}", 42).wait();
+	aver::verify(os.str() == "[pfx] hello 42", "ostream 重载格式化并带静态前缀");
+
+	std::ostringstream empty_os;
+	utils::console(empty_os).wait();
+	aver::verify(empty_os.str() == "[pfx] ", "console(os) 空消息仍输出前缀");
+
+	log.source_location = true;
+	std::ostringstream loc_os;
+	utils::console(loc_os, "loc {}", 7).wait();
+	const std::string loc_text = loc_os.str();
+	aver::verify(loc_text.find("utils.console.hpp:") != std::string::npos, "source_location 输出文件名与行号");
+	aver::verify(loc_text.find("loc 7") != std::string::npos, "source_location 下消息完整");
+	log.source_location = false;
+
+	log.prefix_callback = &dynamic_prefix;
+	std::ostringstream cb_os;
+	utils::console(cb_os, "cb").wait();
+	aver::verify(cb_os.str() == "[cb] cb", "prefix_callback 优先于静态前缀");
+	log.prefix_callback = nullptr;
+
+	log.prefix = "\033[93mP\033[0m ";
+	std::ostringstream ansi_os;
+	utils::console(ansi_os, "\033[31mred\033[0m").wait();
+	const std::string ansi_text = ansi_os.str();
+	aver::verify(ansi_text.find('\033') == std::string::npos, "非控制台流过滤 ANSI 转义");
+	aver::verify(ansi_text == "P red", "过滤 ANSI 后保留可见文本");
+
+	log.prefix = "";
+	std::ostringstream plain_os;
+	utils::console(plain_os, "plain {}", 1).wait();
+	aver::verify(plain_os.str() == "plain 1", "清空前缀后无前缀输出");
+}
+
+// @brief 仅有 operator<< 的类型通过 AsStream 包装进入 std::format。
+void test_as_stream_format() {
+	log_guard guard;
+	std::ostringstream os;
+	utils::console(os, "as={}", only_stream{ 9 }).wait();
+	aver::verify(os.str() == "as=os:9", "AsStream 适配 operator<< 类型");
+}
+
+// @brief log_format 预处理与 log_future 等待状态。
+void test_log_format_and_future() {
+	utils::log_format fmt{ "x {}" };
+	aver::verify(fmt.fmt == "x {}", "log_format 保留格式串");
+	aver::verify(fmt.loc.line() > 0, "log_format 捕获源码位置");
+
+	utils::log_future default_future;
+	default_future.wait();
+	aver::verify(!default_future.is_active_wait(), "默认 log_future 不处于活动等待");
+}
+
+// @brief post_print 回调在日志打印后触发。
+void test_post_print_callback() {
+	log_guard guard;
+	g_post_print_hits.store(0, std::memory_order_relaxed);
+	utils::log().post_print = &on_post_print;
+
+	std::ostringstream os;
+	utils::console(os, "post print {}", 1).wait();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (g_post_print_hits.load(std::memory_order_relaxed) == 0
+		&& std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	aver::verify(g_post_print_hits.load(std::memory_order_relaxed) >= 1, "post_print 在打印后被调用");
+	utils::log().post_print = nullptr;
+}
+
+// @brief std::cout 重载与格式化重载（真实输出一行以验证可用性）。
+void test_console_cout_overloads() {
+	log_guard guard;
+	utils::console("utils.console test: cout overload ok\n").wait();
+	utils::console(std::cout, "utils.console test: ostream overload ok\n").wait();
+	aver::verify(true, "std::cout 与显式 std::cout 重载均可调用并等待");
+}
+
+// @brief console 模块自测入口。
+void run() {
+	test_usage_units();
+	test_config_properties();
+	test_console_ostream_format();
+	test_as_stream_format();
+	test_log_format_and_future();
+	test_post_print_callback();
+	test_console_cout_overloads();
+}
+
+} // namespace console
+} // namespace Test

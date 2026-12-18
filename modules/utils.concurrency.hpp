@@ -11,6 +11,7 @@ extern "C" void _mm_pause(void);
 #endif
 
 export import std;
+import utils.aver;
 
 export namespace common {
 
@@ -1317,3 +1318,527 @@ export namespace common {
 	static_assert(!std::is_move_constructible_v<thread_pool>);
 
 }
+
+export namespace Test {
+namespace concurrency {
+
+namespace detail {
+
+struct alignas(16) pair16 {
+	std::uint64_t lo;
+	std::uint64_t hi;
+	bool operator==(const pair16&) const = default;
+};
+
+std::atomic<long> g_push_hook_hits{ 0 };
+std::atomic<long> g_writing_hook_hits{ 0 };
+std::atomic<long> g_filled_hook_hits{ 0 };
+
+void on_push_hook() {
+	g_push_hook_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void on_writing_hook() {
+	g_writing_hook_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void on_filled_hook() {
+	g_filled_hook_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void reset_hooks() {
+	common::mpmc_set_push_hook(nullptr);
+	common::mpmc_set_slot_hooks(nullptr, nullptr);
+}
+
+} // namespace detail
+using namespace detail;
+
+// @brief atomic16 装载、存储、强/弱 CAS 与编译期无锁属性。
+void test_atomic16_basic() {
+	common::atomic16<pair16> atom{};
+	aver::verify(sizeof(pair16) == 16 && alignof(pair16) == 16, "pair16 尺寸与对齐");
+	aver::verify(atom.load() == pair16{ 0, 0 }, "atomic16 默认零值");
+
+	pair16 desired{ 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL };
+	atom.store(desired);
+	aver::verify(atom.load() == desired, "atomic16 store/load 往返");
+
+	pair16 expected = desired;
+	pair16 next{ 1, 2 };
+	aver::verify(atom.compare_exchange_strong(expected, next), "atomic16 CAS 成功");
+	aver::verify(atom.load() == next, "atomic16 CAS 成功后值更新");
+
+	expected = desired;
+	aver::verify(!atom.compare_exchange_strong(expected, desired), "atomic16 CAS 失败");
+	aver::verify(expected == next, "CAS 失败时 expected 被更新为当前值");
+
+	expected = next;
+	pair16 weak_next{ 3, 4 };
+	aver::verify(atom.compare_exchange_weak(expected, weak_next), "atomic16 weak CAS 成功");
+	aver::verify(atom.load() == weak_next, "atomic16 weak CAS 值更新");
+}
+
+// @brief 队列 16 字节 CAS 后端与统计接口。
+void test_queue_backend_and_stats() {
+	aver::verify(common::mpmc_stats::atomic_backend() != nullptr, "后端名称非空");
+#if defined(MPMC_REQUIRE_LOCK_FREE)
+	aver::verify(common::mpmc_queue<int>::is_lock_free(), "队列 16 字节 CAS 必须无锁");
+#endif
+	const long created_before = common::mpmc_stats::created_nodes();
+	{
+		common::mpmc_queue<int> q;
+		q.push(1);
+		q.push(2);
+	}
+	aver::verify(common::mpmc_stats::created_nodes() >= created_before + 2, "节点创建计数递增");
+}
+
+// @brief 单线程 FIFO / LIFO 双端语义、空队列行为与 size()。
+void test_queue_fifo_lifo() {
+	common::mpmc_queue<int> q;
+	aver::verify(q.empty() && q.size() == 0, "新队列为空");
+	aver::verify(q.pop() == nullptr, "空队列 pop 返回 nullptr");
+	aver::verify(q.pop_tail() == nullptr, "空队列 pop_tail 返回 nullptr");
+
+	q.push(1);
+	q.push(2);
+	q.push(3);
+	aver::verify(q.size() == 3 && !q.empty(), "push 后 size 为 3");
+
+	auto head = q.pop();
+	aver::verify(head && *head == 1, "pop 从 head 端 FIFO 推出 1");
+	auto tail = q.pop_tail();
+	aver::verify(tail && *tail == 3, "pop_tail 从 tail 端 LIFO 窃取 3");
+	auto middle = q.pop();
+	aver::verify(middle && *middle == 2, "剩余元素 2 由 pop 推出");
+	aver::verify(q.empty(), "推出全部元素后队列为空");
+	aver::verify(q.pop() == nullptr, "再次 pop 返回 nullptr");
+}
+
+// @brief 移动语义与仅移动类型入队。
+void test_queue_move_and_move_only() {
+	common::mpmc_queue<std::string> q;
+	std::string payload = "a long string payload that defeats small string optimization";
+	q.push(std::move(payload));
+	aver::verify(payload.empty(), "push 完美转发移动后源对象为空");
+	auto out = q.pop();
+	aver::verify(out && *out == "a long string payload that defeats small string optimization",
+		"队列保存移动后的字符串");
+
+	common::mpmc_queue<std::unique_ptr<int>> uq;
+	uq.push(std::make_unique<int>(77));
+	auto item = uq.pop();
+	aver::verify(item && *item && **item == 77, "仅移动类型可正常入队出队");
+}
+
+// @brief 批量推出 pop_chunk 与 pop_all。
+void test_queue_batch_helpers() {
+	common::mpmc_queue<int> q;
+	for (int i = 0; i < 10; ++i) {
+		q.push(i);
+	}
+	std::vector<int> chunk;
+	common::pop_chunk(q, chunk, 4);
+	aver::verify(chunk.size() == 4, "pop_chunk 最多推出 chunk_size 个");
+	aver::verify(chunk[0] == 0 && chunk[1] == 1 && chunk[2] == 2 && chunk[3] == 3, "pop_chunk 顺序正确");
+	aver::verify(q.size() == 6, "pop_chunk 后剩余 6 个");
+
+	std::vector<int> rest;
+	common::pop_all(q, rest);
+	aver::verify(rest.size() == 6, "pop_all 推出剩余全部");
+	aver::verify(rest.front() == 4 && rest.back() == 9, "pop_all 顺序正确");
+	aver::verify(q.empty(), "pop_all 后队列为空");
+}
+
+// @brief 测试缝 hook 在 push 路径被调用，并且可恢复为空。
+void test_queue_hooks() {
+	reset_hooks();
+	g_push_hook_hits.store(0, std::memory_order_relaxed);
+	g_writing_hook_hits.store(0, std::memory_order_relaxed);
+	g_filled_hook_hits.store(0, std::memory_order_relaxed);
+
+	common::mpmc_set_push_hook(&on_push_hook);
+	common::mpmc_set_slot_hooks(&on_writing_hook, &on_filled_hook);
+	{
+		common::mpmc_queue<int> q;
+		q.push(1);
+		q.push(2);
+		while (q.pop()) {
+		}
+	}
+	reset_hooks();
+	aver::verify(g_push_hook_hits.load() > 0, "push hook 被调用");
+	aver::verify(g_writing_hook_hits.load() >= 2, "writing hook 每次 push 至少调用一次");
+	aver::verify(g_filled_hook_hits.load() >= 2, "filled hook 每次 push 至少调用一次");
+}
+
+// @brief 多生产者/多消费者并发收发，校验计数与求和精确。
+void test_queue_multithread_stress() {
+	constexpr int producer_count = 4;
+	constexpr int items_per_producer = 4000;
+	constexpr int total = producer_count * items_per_producer;
+
+	common::mpmc_queue<int> q;
+	std::vector<std::thread> producers;
+	producers.reserve(producer_count);
+	for (int t = 0; t < producer_count; ++t) {
+		producers.emplace_back([&q, t] {
+			for (int i = 0; i < items_per_producer; ++i) {
+				q.push(t * items_per_producer + i);
+			}
+			});
+	}
+	for (auto& th : producers) {
+		th.join();
+	}
+	aver::verify(q.size() == static_cast<std::size_t>(total), "全员入队后 size 精确");
+
+	std::atomic<long long> sum{ 0 };
+	std::atomic<int> count{ 0 };
+	std::vector<std::thread> consumers;
+	consumers.reserve(producer_count);
+	for (int t = 0; t < producer_count; ++t) {
+		consumers.emplace_back([&q, &sum, &count] {
+			long long local_sum = 0;
+			int local_count = 0;
+			while (auto item = q.pop()) {
+				local_sum += *item;
+				++local_count;
+			}
+			sum.fetch_add(local_sum, std::memory_order_relaxed);
+			count.fetch_add(local_count, std::memory_order_relaxed);
+			});
+	}
+	for (auto& th : consumers) {
+		th.join();
+	}
+	long long expected = 0;
+	for (int i = 0; i < total; ++i) {
+		expected += i;
+	}
+	aver::verify(count.load() == total, "并发消费计数精确");
+	aver::verify(sum.load() == expected, "并发消费求和精确");
+	aver::verify(q.empty(), "消费结束后队列为空");
+}
+
+// @brief 边产边消：多线程同时 push/pop，校验无丢失无重复。
+void test_queue_produce_consume_concurrent() {
+	constexpr int producer_count = 3;
+	constexpr int consumer_count = 3;
+	constexpr int items_per_producer = 3000;
+	constexpr int total = producer_count * items_per_producer;
+
+	common::mpmc_queue<int> q;
+	std::atomic<int> produced{ 0 };
+	std::atomic<long long> sum{ 0 };
+	std::atomic<int> consumed{ 0 };
+
+	std::vector<std::thread> producers;
+	for (int t = 0; t < producer_count; ++t) {
+		producers.emplace_back([&q, &produced, t] {
+			for (int i = 0; i < items_per_producer; ++i) {
+				q.push(t * items_per_producer + i);
+				produced.fetch_add(1, std::memory_order_relaxed);
+			}
+			});
+	}
+	std::vector<std::thread> consumers;
+	for (int t = 0; t < consumer_count; ++t) {
+		consumers.emplace_back([&q, &sum, &consumed, total] {
+			long long local_sum = 0;
+			for (;;) {
+				if (consumed.load(std::memory_order_acquire) >= total) {
+					break;
+				}
+				if (auto item = q.pop()) {
+					local_sum += *item;
+					consumed.fetch_add(1, std::memory_order_release);
+				}
+			}
+			sum.fetch_add(local_sum, std::memory_order_relaxed);
+			});
+	}
+	for (auto& th : producers) {
+		th.join();
+	}
+	for (auto& th : consumers) {
+		th.join();
+	}
+	aver::verify(produced.load() == total, "生产计数等于总量");
+	aver::verify(consumed.load() == total, "消费计数等于总量");
+	long long expected = 0;
+	for (int i = 0; i < total; ++i) {
+		expected += i;
+	}
+	aver::verify(sum.load() == expected, "边产边消求和精确");
+	aver::verify(q.empty(), "边产边消结束后队列为空");
+}
+
+// @brief pop_tail 连续窃取呈 LIFO 顺序。
+void test_queue_pop_tail_lifo_order() {
+	common::mpmc_queue<int> q;
+	for (int i = 0; i < 8; ++i) {
+		q.push(i);
+	}
+	for (int expect = 7; expect >= 0; --expect) {
+		auto item = q.pop_tail();
+		aver::verify(item && *item == expect, "pop_tail 呈 LIFO 顺序");
+	}
+	aver::verify(q.empty() && q.pop_tail() == nullptr, "全部窃取后队列为空");
+}
+
+// @brief PMR 内存池：分配/回收复用、对齐回退、大块回退与释放。
+void test_pool_resource_basic() {
+	common::mpmc_pool_resource pool;
+	constexpr std::size_t alignment = alignof(std::max_align_t);
+	const std::size_t class_index = 3; // 64 字节档
+	aver::verify(pool.queue_is_lock_free() == common::mpmc_queue<int>::is_lock_free(),
+		"内存池空闲链与队列采用同一原子后端");
+
+	void* warm = pool.allocate(64, alignment);
+	aver::verify(warm != nullptr, "预热分配非空");
+	pool.deallocate(warm, 64, alignment);
+
+	const std::size_t free_before = pool.free_count(class_index);
+	void* p = pool.allocate(64, alignment);
+	aver::verify(p != nullptr, "池分配非空");
+	aver::verify(reinterpret_cast<std::uintptr_t>(p) % alignment == 0, "分配地址满足对齐");
+	aver::verify(pool.free_count(class_index) == free_before - 1, "分配消耗一个空闲块");
+	pool.deallocate(p, 64, alignment);
+	aver::verify(pool.free_count(class_index) == free_before, "回收后空闲块数恢复");
+
+	void* over_aligned = pool.allocate(64, 64);
+	aver::verify(over_aligned != nullptr && reinterpret_cast<std::uintptr_t>(over_aligned) % 64 == 0,
+		"超对齐请求回退到 upstream");
+	pool.deallocate(over_aligned, 64, 64);
+
+	void* huge = pool.allocate(8192, 8);
+	aver::verify(huge != nullptr, "超出最大档位的请求回退成功");
+	pool.deallocate(huge, 8192, 8);
+
+	void* zero = pool.allocate(0, 8);
+	aver::verify(zero != nullptr, "零字节分配返回有效指针");
+	pool.deallocate(zero, 0, 8);
+
+	pool.release();
+	aver::verify(pool.free_count(class_index) == 0, "release 清空空闲链");
+}
+
+// @brief 默认内存池资源是 unsynchronized_pool_resource 派生且非空。
+void test_pool_default_resource() {
+	std::pmr::memory_resource* resource = common::get_mpmc_default_resource();
+	aver::verify(resource != nullptr, "默认池资源非空");
+	aver::verify(dynamic_cast<std::pmr::unsynchronized_pool_resource*>(resource) != nullptr,
+		"默认池资源派生自 unsynchronized_pool_resource");
+	void* p = resource->allocate(48, 16);
+	aver::verify(p != nullptr, "默认池资源可分配");
+	resource->deallocate(p, 48, 16);
+}
+
+// @brief 线程池基础：线程数、submit 返回值与参数、空任务、快照统计。
+void test_thread_pool_basic() {
+	aver::verify(common::thread_pool::default_thread_count() >= 1, "默认线程数至少 1");
+	common::thread_pool pool(2);
+	aver::verify(pool.thread_count() == 2, "线程池按参数创建 2 个工作线程");
+
+	auto sum_future = pool.submit([](int a, int b) { return a + b; }, 20, 22);
+	aver::verify(sum_future.get() == 42, "submit 支持参数并返回结果");
+
+	std::atomic<bool> done{ false };
+	auto void_future = pool.submit([&done] { done.store(true, std::memory_order_release); });
+	void_future.wait();
+	aver::verify(done.load(std::memory_order_acquire), "submit 支持 void 任务");
+	pool.wait_for_idle();
+	const auto stats = pool.snapshot();
+	aver::verify(stats.submitted == 2 && stats.completed == 2, "快照 submitted/completed 精确");
+	aver::verify(stats.thread_count == 2, "快照 thread_count 等于构造线程数");
+	aver::verify(stats.dequeued + stats.stolen == 2, "任务通过 peek/pop 两条路径之一执行");
+	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::stop_pool,
+		"默认异常策略为 stop_pool");
+	aver::verify(!pool.stop_requested(), "正常运行时未请求停止");
+}
+
+// @brief 线程池并发任务：多线程求和与已完成计数一致。
+void test_thread_pool_parallel_tasks() {
+	common::thread_pool pool(4);
+	constexpr int task_count = 200;
+	std::atomic<long long> sum{ 0 };
+	std::vector<std::future<void>> futures;
+	futures.reserve(task_count);
+	for (int i = 0; i < task_count; ++i) {
+		futures.push_back(pool.submit([&sum, i] {
+			sum.fetch_add(i, std::memory_order_relaxed);
+			}));
+	}
+	for (auto& f : futures) {
+		f.wait();
+	}
+	pool.wait_for_idle();
+	aver::verify(sum.load() == 1LL * task_count * (task_count - 1) / 2, "并发任务求和正确");
+	const auto stats = pool.snapshot();
+	aver::verify(stats.completed == task_count, "并发任务全部完成");
+}
+
+// @brief 异常策略 continue_：异常经 future 传播，线程池继续接受任务。
+void test_thread_pool_exception_continue() {
+	common::thread_pool pool(2, common::thread_pool::exception_policy::continue_);
+	auto bad = pool.submit([]() -> int { throw std::runtime_error("boom"); });
+	bool caught = false;
+	try {
+		(void)bad.get();
+	}
+	catch (const std::runtime_error&) {
+		caught = true;
+	}
+	aver::verify(caught, "任务异常经 future 传播");
+	auto good = pool.submit([] { return 7; });
+	aver::verify(good.get() == 7, "continue_ 策略下池子继续工作");
+	pool.wait_for_idle();
+	const auto stats = pool.snapshot();
+	aver::verify(stats.exceptions == 1, "异常计数为 1");
+	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::continue_,
+		"异常策略为 continue_");
+	aver::verify(!pool.stop_requested(), "continue_ 不触发停止");
+}
+
+// @brief 异常策略 stop_pool：异常触发停止请求。
+void test_thread_pool_exception_stop() {
+	common::thread_pool pool(1);
+	auto bad = pool.submit([]() -> int { throw std::runtime_error("stop"); });
+	bool caught = false;
+	try {
+		(void)bad.get();
+	}
+	catch (const std::runtime_error&) {
+		caught = true;
+	}
+	aver::verify(caught, "stop_pool 下异常仍经 future 传播");
+	pool.wait_for_stop_requested();
+	aver::verify(pool.stop_requested(), "stop_pool 触发停止请求");
+	aver::verify(pool.snapshot().exceptions == 1, "stop_pool 异常计数为 1");
+}
+
+// @brief shutdown(cancel_pending)：丢弃未执行任务并使 future 成 broken_promise。
+void test_thread_pool_shutdown_cancel_pending() {
+	common::thread_pool pool(1);
+	std::atomic<bool> started{ false };
+	std::atomic<bool> release{ false };
+	auto blocker = pool.submit([&started, &release] {
+		started.store(true, std::memory_order_release);
+		while (!release.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		});
+	while (!started.load(std::memory_order_acquire)) {
+		std::this_thread::yield();
+	}
+	std::vector<std::future<int>> pending;
+	for (int i = 0; i < 4; ++i) {
+		pending.push_back(pool.submit([i] { return i; }));
+	}
+	std::atomic<bool> closer_started{ false };
+	std::thread closer([&pool, &closer_started] {
+		closer_started.store(true, std::memory_order_release);
+		pool.shutdown(common::thread_pool::shutdown_policy::cancel_pending);
+		});
+	while (!closer_started.load(std::memory_order_acquire)) {
+		std::this_thread::yield();
+	}
+	pool.wait_for_cancelled(4);
+	aver::verify(pool.snapshot().cancelled == 4, "4 个待执行任务被取消");
+	aver::verify(pool.stop_requested(), "关闭后 stop_requested 为 true");
+	release.store(true, std::memory_order_release);
+	closer.join();
+	blocker.get();
+	for (auto& f : pending) {
+		bool broken = false;
+		try {
+			(void)f.get();
+		}
+		catch (const std::future_error& error) {
+			broken = error.code() == std::future_errc::broken_promise;
+		}
+		aver::verify(broken, "被取消任务的 future 报 broken_promise");
+	}
+	bool submit_after_shutdown_threw = false;
+	try {
+		(void)pool.submit([] {});
+	}
+	catch (const std::runtime_error&) {
+		submit_after_shutdown_threw = true;
+	}
+	aver::verify(submit_after_shutdown_threw, "关闭后 submit 抛出 runtime_error");
+	aver::verify(pool.snapshot().completed == 1, "关闭时已完成阻塞任务 1 个");
+}
+
+// @brief shutdown(drain_pending)：已入队任务全部执行完再退出。
+void test_thread_pool_shutdown_drain_pending() {
+	common::thread_pool pool(3);
+	constexpr int task_count = 60;
+	std::atomic<int> done{ 0 };
+	std::vector<std::future<int>> futures;
+	futures.reserve(task_count);
+	for (int i = 0; i < task_count; ++i) {
+		futures.push_back(pool.submit([&done, i] {
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+			done.fetch_add(1, std::memory_order_relaxed);
+			return i;
+			}));
+	}
+	pool.shutdown(common::thread_pool::shutdown_policy::drain_pending);
+	aver::verify(done.load() == task_count, "drain_pending 执行全部已入队任务");
+	for (int i = 0; i < task_count; ++i) {
+		aver::verify(futures[static_cast<std::size_t>(i)].get() == i, "drain_pending 结果完整");
+	}
+	const auto stats = pool.snapshot();
+	aver::verify(stats.cancelled == 0 && stats.completed == task_count, "drain_pending 无任务取消");
+}
+
+// @brief 线程池析构回收队列节点（非 MPMC_KEEP_NODES 配置下）。
+void test_thread_pool_raii_node_reclaim() {
+	const long live_before = common::mpmc_stats::live_nodes();
+	{
+		common::thread_pool pool(2);
+		std::vector<std::future<void>> futures;
+		for (int i = 0; i < 64; ++i) {
+			futures.push_back(pool.submit([] {}));
+		}
+		for (auto& f : futures) {
+			f.wait();
+		}
+		pool.wait_for_idle();
+	}
+	if constexpr (!common::queue_detail::keep_nodes) {
+		aver::verify(common::mpmc_stats::live_nodes() == live_before, "线程池析构后节点全部回收");
+	}
+	else {
+		aver::verify(common::mpmc_stats::live_nodes() >= 0, "节点保留模式计数有效");
+	}
+}
+
+// @brief concurrency 模块自测入口。
+void run() {
+	reset_hooks();
+	test_atomic16_basic();
+	test_queue_backend_and_stats();
+	test_queue_fifo_lifo();
+	test_queue_move_and_move_only();
+	test_queue_batch_helpers();
+	test_queue_hooks();
+	test_queue_pop_tail_lifo_order();
+	test_pool_resource_basic();
+	test_pool_default_resource();
+	test_queue_multithread_stress();
+	test_queue_produce_consume_concurrent();
+	test_thread_pool_basic();
+	test_thread_pool_parallel_tasks();
+	test_thread_pool_exception_continue();
+	test_thread_pool_exception_stop();
+	test_thread_pool_shutdown_cancel_pending();
+	test_thread_pool_shutdown_drain_pending();
+	test_thread_pool_raii_node_reclaim();
+}
+
+} // namespace concurrency
+} // namespace Test

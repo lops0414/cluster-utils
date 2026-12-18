@@ -2237,3 +2237,546 @@ namespace std {
 	};
 
 }
+
+export namespace Test {
+namespace property {
+
+namespace detail {
+
+constexpr std::size_t kPayloadLen = 43;
+
+std::wstring make_payload(wchar_t head) {
+	std::wstring s(kPayloadLen, L'y');
+	s[0] = head;
+	return s;
+}
+
+bool payload_intact(const std::wstring& s) {
+	if (s.size() != kPayloadLen) {
+		return false;
+	}
+	if (s[0] != L'x' && (s[0] < L'a' || s[0] > L'p')) {
+		return false;
+	}
+	for (std::size_t i = 1; i < kPayloadLen; ++i) {
+		if (s[i] != L'y') {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool same_length_equal(const std::string& lhs, const std::string& rhs) {
+	return lhs.size() == rhs.size();
+}
+
+struct test_host : common::PropertyHost {
+	bool on_host_thread = true;
+	int frame_requests = 0;
+
+	void RequestFrame() noexcept override {
+		frame_requests += 1;
+	}
+
+	[[nodiscard]] bool IsHostThread() const noexcept override {
+		return on_host_thread;
+	}
+};
+
+struct queue_counters {
+	int sink_calls = 0;
+	int dispatch_calls = 0;
+};
+
+void queue_sink(void* context, common::PropertyDispatchItem* item) {
+	auto* counters = static_cast<queue_counters*>(context);
+	++counters->sink_calls;
+	item->DispatchNow();
+}
+
+} // namespace detail
+using namespace detail;
+
+// @brief 值形态基础：构造、读取、PeekLease、operator->、移动语义。
+void test_value_accessors_and_move() {
+	common::Property<int> default_int;
+	aver::verify(default_int.Get() == 0, "默认构造成零值");
+	aver::verify(default_int.PeekCopy() == 0, "默认 PeekCopy 为零值");
+
+	common::Property<int> p(41);
+	aver::verify(p.Get() == 41, "Get 返回初值");
+	aver::verify(static_cast<int>(p) == 41, "operator T() 返回初值");
+	aver::verify(p.PeekCopy() == 41, "PeekCopy 返回初值");
+	aver::verify(p == 41 && !(p != 41), "Property<T> 与值比较");
+	aver::verify(41 == p, "值与 Property<T> 比较");
+
+	auto lease = p.PeekLease();
+	aver::verify(static_cast<bool>(lease) && *lease == 41, "PeekLease 读到初值");
+	p = 7;
+	aver::verify(p.Get() == 7, "赋值后 Get 更新");
+	aver::verify(lease && *lease == 41, "写入后旧租约仍指向旧值");
+	auto moved_lease = std::move(lease);
+	aver::verify(*moved_lease == 41, "原子槽租约可移动");
+
+	common::Property<std::wstring> snap_prop(make_payload(L'a'));
+	auto snap_lease = snap_prop.PeekLease();
+	aver::verify(static_cast<bool>(snap_lease) && (*snap_lease)[0] == L'a', "快照租约可读");
+	auto moved_snap = std::move(snap_lease);
+	aver::verify(!snap_lease.Valid() && (*moved_snap)[0] == L'a', "快照租约移动后源为空");
+
+	common::Property<std::string> text("hello");
+	aver::verify(text->size() == 5 && *text->data() == 'h', "operator-> 访问宿主线程值");
+	aver::verify(text == std::string("hello") && text != std::string("world"), "字符串 Property 比较");
+
+	common::Property<int> moved_from(8);
+	common::Property<int> moved_to(std::move(moved_from));
+	aver::verify(moved_to.Get() == 8, "移动构造保留原值");
+	aver::verify(moved_from.Get() == 0, "移动后源对象重置为默认值");
+}
+
+// @brief 赋值路径：相等不通知、写拦截器、清空拦截器、自定义比较器。
+void test_assignment_equality_interceptor_comparator() {
+	common::Property<int> p(10);
+	int hits = 0;
+	auto conn = p.OnChanged([&hits](const int&) { ++hits; });
+
+	p = 10;
+	aver::verify(hits == 0, "相同值不触发通知");
+	p = 11;
+	aver::verify(hits == 1, "不同值触发通知");
+	p = 11;
+	aver::verify(hits == 1, "重复写入相同值不再通知");
+
+	aver::verify(!p.HasWriteInterceptor(), "默认无写拦截器");
+	p.SetWriteInterceptor([](const int& value) { return value > 100; });
+	aver::verify(p.HasWriteInterceptor(), "设置后 HasWriteInterceptor 为 true");
+	p = 200;
+	aver::verify(p.Get() == 11 && hits == 1, "拦截器拒绝大于 100 的写入");
+	p = 50;
+	aver::verify(p.Get() == 50 && hits == 2, "拦截器放行合法写入");
+	p.SetWriteInterceptor(nullptr);
+	aver::verify(!p.HasWriteInterceptor(), "清空拦截器后 HasWriteInterceptor 为 false");
+	p = 200;
+	aver::verify(p.Get() == 200 && hits == 3, "清空拦截器后恢复写入");
+
+	common::Property<std::string> by_len("ab");
+	int len_hits = 0;
+	by_len.UseEqualComparator(&same_length_equal);
+	auto len_conn = by_len.OnChanged([&len_hits](const std::string&) { ++len_hits; });
+	by_len = "cd";
+	aver::verify(len_hits == 0, "自定义比较器判定相等时不通知");
+	by_len = "cde";
+	aver::verify(len_hits == 1 && by_len.PeekCopy() == "cde", "自定义比较器判定不等时通知");
+}
+
+// @brief Mutate/MutateSilently/StoreSilently 与 operator==、!=。
+void test_mutation_and_silent_paths() {
+	common::Property<int> p(10);
+	int hits = 0;
+	auto conn = p.OnChanged([&hits](const int&) { ++hits; });
+
+	int returned = p.Mutate([](int& v) {
+		v += 5;
+		return v * 2;
+		});
+	aver::verify(returned == 30 && p.Get() == 15, "Mutate 原地修改并返回回调结果");
+	aver::verify(hits == 1, "Mutate 修改后触发通知");
+
+	p.Mutate([](int& v) { v = 15; });
+	aver::verify(hits == 1, "Mutate 结果未变化时不通知");
+
+	p.StoreSilently(99);
+	aver::verify(p.Get() == 99 && hits == 1, "StoreSilently 不触发通知");
+	p.MutateSilently([](int& v) { v -= 9; });
+	aver::verify(p.Get() == 90 && hits == 1, "MutateSilently 不触发通知");
+}
+
+// @brief 初始化列表构造、自定义比较构造与脏回调添加/移除/替换。
+void test_initializer_list_and_dirty_callbacks() {
+	common::Property<std::vector<int>> vec_prop{ 1, 2, 3 };
+	const auto values = vec_prop.PeekCopy();
+	aver::verify(values.size() == 3 && values[0] == 1 && values[2] == 3,
+		"initializer_list 构造 vector Property");
+
+	int dirty_a = 0;
+	int dirty_b = 0;
+	common::Property<int> p(0);
+	auto token_a = p.AddOnDirty([&dirty_a] { ++dirty_a; });
+	auto token_b = p.AddOnDirty([&dirty_b] { ++dirty_b; });
+	p = 1;
+	aver::verify(dirty_a == 1 && dirty_b == 1, "两个 onDirty 回调都会触发");
+	aver::verify(p.RemoveOnDirty(token_a), "移除已注册的 onDirty 回调");
+	aver::verify(!p.RemoveOnDirty(token_a), "重复移除返回 false");
+	p = 2;
+	aver::verify(dirty_a == 1 && dirty_b == 2, "移除后的 onDirty 不再触发");
+	aver::verify(p.RemoveOnDirty(token_b), "移除剩余 onDirty 回调");
+
+	int dirty_new = 0;
+	auto token_new = p.BindOnDirty([&dirty_new] { ++dirty_new; });
+	p = 3;
+	aver::verify(dirty_new == 1, "BindOnDirty 注册的回调触发");
+	aver::verify(p.RemoveOnDirty(token_new), "BindOnDirty 返回的 token 可移除");
+}
+
+// @brief ChangedInvolve 同步回调与 Touch 强制脏通知。
+void test_changed_involve_and_touch() {
+	common::Property<int> p(5);
+	int sync_hits = 0;
+	int last_value = 0;
+	p.ChangedInvolve([&](const int& value) {
+		++sync_hits;
+		last_value = value;
+		});
+	p = 6;
+	aver::verify(sync_hits == 1 && last_value == 6, "ChangedInvolve 同步回调收到新值");
+	p = 6;
+	aver::verify(sync_hits == 1, "值未变化不触发 ChangedInvolve");
+
+	int dirty_hits = 0;
+	auto token = p.AddOnDirty([&dirty_hits] { ++dirty_hits; });
+	p.Touch();
+	aver::verify(dirty_hits == 1, "Touch 强制触发 onDirty");
+	(void)token;
+}
+
+// @brief 订阅：连接、断开、重复断开、Connection 比 Property 活得久。
+void test_subscription_lifecycle() {
+	common::Property<int> p(0);
+	int hits = 0;
+	auto conn = p.OnChanged([&hits](const int&) { ++hits; });
+	aver::verify(conn.Connected(), "新连接处于已连接状态");
+	aver::verify(hits == 0, "订阅本身不触发回调");
+
+	p = 1;
+	aver::verify(hits == 1, "首次写入触发订阅回调");
+	aver::verify(p.ChangedSubscriberCount() == 1, "订阅计数为 1");
+	conn.Disconnect();
+	aver::verify(!conn.Connected(), "Disconnect 后 Connected 为 false");
+	aver::verify(p.ChangedSubscriberCount() == 0, "Disconnect 后计数归零");
+	conn.Disconnect();
+	conn.Disconnect();
+	aver::verify(true, "重复 Disconnect 安全");
+	p = 2;
+	aver::verify(hits == 1, "断开后不再触发回调");
+
+	// Connection 比 Property 活得久。
+	auto* heap_property = new common::Property<int>(0);
+	int heap_hits = 0;
+	auto outliving = heap_property->OnChanged([&heap_hits](const int&) { ++heap_hits; });
+	*heap_property = 1;
+	delete heap_property;
+	outliving.Disconnect();
+	aver::verify(heap_hits == 1 && !outliving.Connected(), "Property 析构后 Disconnect 安全");
+
+	// Subscription 默认态与 Disconnect。
+	common::Subscription empty_subscription;
+	aver::verify(!empty_subscription.Connected(), "默认 Subscription 未连接");
+	empty_subscription.Disconnect();
+	aver::verify(true, "空 Subscription Disconnect 安全");
+}
+
+// @brief 回调内断开自己并订阅新回调；墓碑与压缩语义。
+void test_reentrant_and_tombstone_compaction() {
+	common::Property<int> p(0);
+	int first = 0;
+	int second = 0;
+	common::Connection slot;
+	common::Connection next;
+	slot = p.OnChanged([&](const int&) {
+		++first;
+		slot.Disconnect();
+		next = p.OnChanged([&second](const int&) { ++second; });
+		});
+	p = 1;
+	aver::verify(first == 1 && second == 0, "回调内断开自己且本帧不派发新订阅者");
+	p = 2;
+	aver::verify(second == 1, "下一帧新订阅者生效");
+	next.Disconnect();
+
+	constexpr int total = 32;
+	common::Property<int> many(0);
+	std::vector<int> hits(total, 0);
+	std::vector<common::Connection> connections;
+	connections.reserve(total);
+	for (int i = 0; i < total; ++i) {
+		connections.push_back(many.OnChanged([&hits, i](const int&) { ++hits[static_cast<std::size_t>(i)]; }));
+	}
+	aver::verify(many.ChangedSubscriberCount() == total, "32 个订阅全部计入");
+	many = 1;
+	bool all_one = true;
+	for (int i = 0; i < total; ++i) {
+		if (hits[static_cast<std::size_t>(i)] != 1) {
+			all_one = false;
+		}
+	}
+	aver::verify(all_one, "32 个订阅各回调一次");
+
+	for (int i = 0; i < total / 2; ++i) {
+		connections[static_cast<std::size_t>(i)].Disconnect();
+	}
+	aver::verify(many.ChangedSubscriberCount() == total / 2, "断开一半后计数剩余一半");
+	many = 2;
+	bool exact = true;
+	for (int i = 0; i < total / 2; ++i) {
+		if (hits[static_cast<std::size_t>(i)] != 1) {
+			exact = false;
+		}
+	}
+	for (int i = total / 2; i < total; ++i) {
+		if (hits[static_cast<std::size_t>(i)] != 2) {
+			exact = false;
+		}
+	}
+	aver::verify(exact, "墓碑压缩后活订阅者恰好各触发一次");
+
+	int new_hits = 0;
+	auto new_conn = many.OnChanged([&new_hits](const int&) { ++new_hits; });
+	aver::verify(many.ChangedSubscriberCount() == total / 2 + 1, "压缩后可继续追加订阅");
+	many = 3;
+	aver::verify(new_hits == 1, "新增订阅者正常触发");
+	new_conn.Disconnect();
+	for (int i = total / 2; i < total; ++i) {
+		connections[static_cast<std::size_t>(i)].Disconnect();
+	}
+	aver::verify(many.ChangedSubscriberCount() == 0, "全部断开后计数为 0");
+}
+
+// @brief LifetimeToken 失效会停止回调并解除订阅计数。
+void test_lifetime_token() {
+	common::Property<int> p(0);
+	int hits = 0;
+	{
+		common::LifetimeToken token;
+		aver::verify(token.Valid(), "新令牌有效");
+		auto conn = p.OnChanged(token, [&hits](const int&) { ++hits; });
+		p = 1;
+		aver::verify(hits == 1 && token.Valid(), "令牌有效时收到回调");
+		token.Invalidate();
+		aver::verify(!token.Valid(), "Invalidate 后令牌失效");
+		p = 2;
+		aver::verify(hits == 1, "令牌失效后不再回调");
+		aver::verify(p.ChangedSubscriberCount() == 0, "失效订阅不计入活订阅者");
+	}
+	aver::verify(true, "令牌析构安全");
+}
+
+// @brief 宿主绑定：AttachHost、Attached、宿主线程 Get/StoreSilently。
+void test_attach_host() {
+	test_host host;
+	common::Property<int> p(12);
+	aver::verify(!p.Attached(), "默认未绑定宿主");
+	p.AttachHost(&host);
+	aver::verify(p.Attached(), "AttachHost 后 Attached 为 true");
+	aver::verify(p.Get() == 12, "宿主线程 Get 可读");
+	p.StoreSilently(34);
+	aver::verify(p.Get() == 34, "宿主线程 StoreSilently 生效");
+	p.MutateSilently([](int& v) { v += 6; });
+	aver::verify(p.Get() == 40, "宿主线程 MutateSilently 生效");
+}
+
+// @brief 有界派发队列：容量、拒绝计数、取消、排空与 sink 派发。
+void test_property_change_queue() {
+	common::PropertyChangeQueue queue;
+	queue_counters counters;
+	queue.SetSink(&queue_sink, &counters);
+	aver::verify(queue.GetSink() == &queue_sink, "GetSink 返回已设置的 sink");
+
+	auto keep_alive = std::make_shared<std::atomic<bool>>(false);
+	common::PropertyDispatchItem view;
+	view.context = &counters;
+	view.dispatch = +[](void* context) { ++static_cast<queue_counters*>(context)->dispatch_calls; };
+
+	bool posted_all = true;
+	for (std::uint64_t i = 0; i < common::PropertyChangeQueue::kCapacity; ++i) {
+		posted_all = queue.Post(view, i, keep_alive) && posted_all;
+	}
+	aver::verify(posted_all, "队列容量以内全部入队");
+	aver::verify(!queue.Post(view, 9999, keep_alive), "超容量投递被拒绝");
+	aver::verify(queue.RejectedCount() == 1, "RejectedCount 为 1");
+	aver::verify(queue.PostedCount() == common::PropertyChangeQueue::kCapacity, "PostedCount 精确");
+
+	constexpr std::uint64_t canceled_id = 7;
+	queue.Cancel(canceled_id);
+	const std::size_t drained = queue.Drain();
+	aver::verify(drained == common::PropertyChangeQueue::kCapacity - 1, "Drain 派发除取消项的其余项");
+	aver::verify(counters.sink_calls == static_cast<int>(common::PropertyChangeQueue::kCapacity - 1),
+		"sink 实际派发次数正确");
+	aver::verify(counters.dispatch_calls == static_cast<int>(common::PropertyChangeQueue::kCapacity - 1),
+		"派发项的实际回调次数正确");
+	aver::verify(queue.CanceledCount() == 1, "CanceledCount 为 1");
+	aver::verify(queue.DrainedCount() == drained, "DrainedCount 与实际排空数一致");
+	aver::verify(queue.PendingApprox() == 0, "Drain 后队列为空");
+
+	// 无 sink 时 Drain 直接 DispatchNow。
+	common::PropertyChangeQueue direct_queue;
+	int direct_calls = 0;
+	common::PropertyDispatchItem direct_view;
+	direct_view.context = &direct_calls;
+	direct_view.dispatch = +[](void* context) { ++*static_cast<int*>(context); };
+	aver::verify(direct_queue.Post(direct_view, 1, keep_alive), "无 sink 队列接受投递");
+	direct_queue.Drain();
+	aver::verify(direct_calls == 1, "无 sink 时 Drain 直接调用 dispatch");
+	aver::verify(direct_view.Alive(), "无 alive 的派发项视为存活");
+}
+
+// @brief 线程局部派发作用域：Property 订阅经队列延迟到 Drain 再派发。
+void test_dispatch_scope_and_deferred_dispatch() {
+	common::PropertyChangeQueue queue;
+	common::PropertyDispatchScope scope(&queue);
+	aver::verify(common::CurrentPropertyDispatchQueue() == &queue, "作用域内当前队列为指定队列");
+
+	common::Property<int> p(0);
+	int hits = 0;
+	int last = 0;
+	auto conn = p.OnChanged([&](const int& value) {
+		++hits;
+		last = value;
+		});
+	p = 5;
+	aver::verify(hits == 0, "有派发队列时通知延迟到 Drain");
+	aver::verify(queue.Drain() == 1, "Drain 排空一条属性变更");
+	aver::verify(hits == 1 && last == 5, "Drain 后订阅收到最新值");
+	p = 6;
+	p = 7;
+	aver::verify(hits == 1, "连续写入合并且未 Drain 时不派发");
+	queue.Drain();
+	aver::verify(hits == 2 && last == 7, "再次 Drain 只派发一次且值最新");
+}
+
+// @brief 批量更新接口：BatchBegin/BatchEnd/all 与帧请求回调。
+void test_batch_api() {
+	auto saved_frame_request = common::g_propertyBatchRequestFrame;
+	int frames = 0;
+	common::g_propertyBatchRequestFrame = [&frames] { ++frames; };
+
+	common::Property<int> p(0);
+	int hits = 0;
+	auto conn = p.OnChanged([&hits](const int&) { ++hits; });
+	common::property::all([&] {
+		p = 1;
+		p = 2;
+		});
+	aver::verify(p.Get() == 2 && hits == 2, "property::all 内写入正常生效");
+	aver::verify(frames == 1, "批量结束时请求一帧");
+	aver::verify(!common::g_propertyBatchPending.load(std::memory_order_acquire),
+		"批量结束后 pending 复位");
+
+	common::property::BatchBegin();
+	aver::verify(common::g_propertyBatchDepth.load(std::memory_order_acquire) == 1, "BatchBegin 深度为 1");
+	common::property::BatchEnd();
+	aver::verify(common::g_propertyBatchDepth.load(std::memory_order_acquire) == 0, "BatchEnd 深度归零");
+	common::g_propertyBatchRequestFrame = std::move(saved_frame_request);
+}
+
+// @brief 视图形态：getter/setter、写拦截、同步回调、比较与 PropertyAccess。
+void test_view_property() {
+	std::wstring backing = L"hello";
+	int setter_calls = 0;
+	int changed_calls = 0;
+	std::wstring last_changed;
+
+	common::Property<std::wstring&> view(
+		[&] { return backing; },
+		[&](const std::wstring& value) {
+			backing = value;
+			++setter_calls;
+		});
+	aver::verify(static_cast<std::wstring>(view) == L"hello", "视图 operator T() 调 getter");
+	aver::verify(view == L"hello" && !(view != L"hello"), "视图与字面量比较");
+	aver::verify(view != L"other" && L"hello" == view, "视图不等比较");
+
+	view = L"world";
+	aver::verify(backing == L"world" && setter_calls == 1, "视图赋值转发 setter");
+
+	view.ChangedInvolve([&](const std::wstring& value) {
+		++changed_calls;
+		last_changed = value;
+		});
+	view = L"again";
+	aver::verify(changed_calls == 1 && last_changed == L"again", "视图 ChangedInvolve 同步回调");
+
+	aver::verify(!view.HasWriteInterceptor(), "视图默认无写拦截器");
+	view.SetWriteInterceptor([](const std::wstring& value) { return value == L"blocked"; });
+	aver::verify(view.HasWriteInterceptor(), "视图拦截器已设置");
+	view = L"blocked";
+	aver::verify(backing == L"again" && setter_calls == 2, "视图拦截器阻止写入且不回调");
+	view = L"allowed";
+	aver::verify(backing == L"allowed" && changed_calls == 2, "放行写入后更新并回调");
+
+	aver::verify(common::detail::PropertyAccess::Writable(view), "可写视图 Writable 为 true");
+	auto reader = common::detail::PropertyAccess::Reader(view);
+	aver::verify(reader() == L"allowed", "PropertyAccess::Reader 可用");
+	auto writer = common::detail::PropertyAccess::Writer(view);
+	writer(L"via-access");
+	aver::verify(backing == L"via-access", "PropertyAccess::Writer 可用");
+
+	common::Property<std::wstring&> read_only([&] { return backing; });
+	aver::verify(!common::detail::PropertyAccess::Writable(read_only), "只读视图 Writable 为 false");
+	aver::verify(static_cast<std::wstring>(read_only) == L"via-access", "只读视图可读取");
+}
+
+// @brief 高频跨线程读：1 写 + 3 读，无空读、无撕裂。
+void test_concurrent_read_write() {
+	common::Property<std::wstring> p(make_payload(L'x'));
+	std::atomic<bool> stop{ false };
+	std::atomic<std::uint64_t> reads{ 0 };
+	std::atomic<std::uint64_t> empties{ 0 };
+	std::atomic<std::uint64_t> torn{ 0 };
+
+	std::thread writer([&] {
+		std::uint64_t n = 0;
+		while (!stop.load(std::memory_order_relaxed)) {
+			p = make_payload(wchar_t(L'a' + (n & 15)));
+			++n;
+		}
+		});
+	std::vector<std::thread> readers;
+	for (int r = 0; r < 3; ++r) {
+		readers.emplace_back([&] {
+			std::uint64_t n = 0, e = 0, bad = 0;
+			while (!stop.load(std::memory_order_relaxed)) {
+				const std::wstring s = p.PeekCopy();
+				if (s.empty()) {
+					++e;
+				}
+				else if (!payload_intact(s)) {
+					++bad;
+				}
+				++n;
+			}
+			reads.fetch_add(n, std::memory_order_relaxed);
+			empties.fetch_add(e, std::memory_order_relaxed);
+			torn.fetch_add(bad, std::memory_order_relaxed);
+			});
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	stop.store(true);
+	writer.join();
+	for (auto& th : readers) {
+		th.join();
+	}
+	aver::verify(reads.load() > 0, "并发读取有实际样本");
+	aver::verify(empties.load() == 0, "并发读取无空值");
+	aver::verify(torn.load() == 0, "并发读取无撕裂");
+}
+
+// @brief property 模块自测入口。
+void run() {
+	test_value_accessors_and_move();
+	test_assignment_equality_interceptor_comparator();
+	test_mutation_and_silent_paths();
+	test_initializer_list_and_dirty_callbacks();
+	test_changed_involve_and_touch();
+	test_subscription_lifecycle();
+	test_reentrant_and_tombstone_compaction();
+	test_lifetime_token();
+	test_attach_host();
+	test_property_change_queue();
+	test_dispatch_scope_and_deferred_dispatch();
+	test_batch_api();
+	test_view_property();
+	test_concurrent_read_write();
+}
+
+} // namespace property
+} // namespace Test

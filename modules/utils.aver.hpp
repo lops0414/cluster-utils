@@ -59,3 +59,47 @@ constexpr bool verify(bool condition, source_msg msg = "Assertion failed") {
 #undef AVER_DETAIL_NOINLINE
 
 }
+
+export namespace Test {
+namespace aver_test {
+
+// @brief verify(true) 在运行期接受条件并返回 true，可带自定义消息。
+void test_verify_accepts_true() {
+	aver::verify(aver::verify(true), "verify(true) 应返回 true");
+	aver::verify(aver::verify(true, "custom message"), "verify 带消息也应返回 true");
+}
+
+// @brief source_msg 捕获文本与源码位置，支持 string_view 与显式位置。
+void test_source_msg_text_and_location() {
+	aver::source_msg msg{ "assert text" };
+	aver::verify(msg.text == "assert text", "source_msg 保留断言文本");
+	aver::verify(msg.loc.line() > 0, "source_msg 捕获有效行号");
+	aver::verify(msg.loc.column() > 0, "source_msg 捕获有效列号");
+	const char* file = msg.loc.file_name();
+	aver::verify(file != nullptr && file[0] != '\0', "source_msg 捕获文件路径");
+
+	aver::source_msg view_msg{ std::string_view{ "view text" } };
+	aver::verify(view_msg.text == "view text", "source_msg 接受 string_view");
+
+	const auto loc = std::source_location::current();
+	aver::source_msg explicit_msg{ "explicit", loc };
+	aver::verify(explicit_msg.loc.line() == loc.line(), "source_msg 保留显式行号");
+	aver::verify(explicit_msg.loc.column() == loc.column(), "source_msg 保留显式列号");
+}
+
+// @brief verify 支持常量求值，可用于 static_assert 场景。
+void test_verify_constant_evaluation() {
+	constexpr bool ok = aver::verify(true);
+	static_assert(ok, "verify 在常量求值中必须返回 true");
+	aver::verify(ok, "verify 的常量求值结果可用");
+}
+
+// @brief aver 模块自测入口。
+void run() {
+	test_verify_accepts_true();
+	test_source_msg_text_and_location();
+	test_verify_constant_evaluation();
+}
+
+} // namespace aver_test
+} // namespace Test

@@ -17,6 +17,7 @@
 | `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
 | `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
 | `bench/timer_test.cpp` | `utils.timer` 冒烟用例与 `main` 启动点 |
+| `bench/modules_test.cpp` | 汇总五个模块内置测试集（`Test::<module>::run()`）的 `main` 启动点；测试集位于各 `modules/*.hpp` 末尾，断言统一用 `aver::verify` |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
@@ -76,6 +77,7 @@ build/bin/check        # 12 项回归，全绿才好动性能
 build/bin/mpmc_test    # utils.concurrency 用例：队列 10 + 内存池 7 + 线程池 10
 build/bin/console_test # utils.console 冒烟用例（17 断言）
 build/bin/timer_test   # utils.timer 冒烟用例
+build/bin/modules_test # 五个模块内置测试集（Test::aver_test/concurrency/property/console/timer::run）
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）
