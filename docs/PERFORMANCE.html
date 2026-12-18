@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>组件性能报告（排除 aver::verify）</title>
+<style>
+:root {
+  --bg:#ffffff; --ink:#191817; --muted:#6d6a64; --line:#e4e1da;
+  --panel:#fbfaf7; --accent:#a4342a; --head:#f3f1ec;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 13px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.page { max-width: 860px; margin: 0 auto; padding: 34px 40px 40px; }
+h1 {
+  font-size: 22px; line-height: 1.3; margin: 0 0 14px; letter-spacing: -.2px;
+  padding-bottom: 10px; border-bottom: 2px solid var(--accent);
+}
+h2 {
+  font-size: 15.5px; margin: 24px 0 8px; padding-left: 9px;
+  border-left: 3px solid var(--accent); line-height: 1.35; break-after: avoid;
+}
+p { margin: 7px 0; }
+ul { margin: 6px 0 12px; padding-left: 20px; }
+li { margin: 3px 0; }
+code {
+  font-family: "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+  font-size: 11.5px; background: #f4f2ed; border-radius: 4px; padding: 1px 5px;
+  color: #2a2622; word-break: break-word;
+}
+table {
+  width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0 14px;
+  background: var(--bg);
+}
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th {
+  text-align: left; font-weight: 600; color: var(--muted); font-size: 11px;
+  letter-spacing: .03em; background: var(--head); padding: 6px 8px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+td {
+  padding: 5px 8px; border-bottom: 1px solid #efece6; vertical-align: top;
+}
+td:first-child { white-space: nowrap; }
+tbody tr:nth-child(even) td { background: #fcfbf9; }
+@page { size: A4; margin: 14mm 12mm; }
+@media print {
+  .page { max-width: none; padding: 0; }
+  h2 { break-after: avoid; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+<h1>组件性能报告（排除 aver::verify）</h1>
+<ul>
+<li>采集日期：2026-12-18</li>
+<li>环境：Windows 11 家庭版 / Intel Core Ultra 7 155H（16 核 22 逻辑处理器）/ MSVC 14.52.37025 / CMake 4.5 / Release（<code>/O2 /DNDEBUG</code>）</li>
+<li>范围：<code>property</code>、<code>concurrency</code>、<code>console</code>、<code>timer</code> 四个模块；<code>aver::verify</code> 不在本次测量范围内。</li>
+<li>方法：<code>bench/bench_components.cpp</code>（新增，覆盖四个模块）取多轮最小值；<code>property</code> 完整表取自 <code>bench/bench_cost.cpp</code>；并发/日志/定时取 3 次运行中位数（括号内为 3 次范围）。本机为共享/节能调度环境，同一操作跨运行波动较大，数据用于同机同构建下的相对比较。</li>
+</ul>
+<h2>1. property（值/引用视图、快照、订阅）</h2>
+<p>布局：</p>
+<table><thead><tr><th>类型</th><th>sizeof</th></tr></thead><tbody>
+<tr><td><code>Property&lt;int&gt;</code></td><td>56 B</td></tr>
+<tr><td><code>Property&lt;std::wstring&gt;</code></td><td>96 B</td></tr>
+<tr><td><code>Property&lt;std::wstring&amp;&gt;</code>（视图）</td><td>256 B</td></tr>
+<tr><td><code>PropertyChangeQueue</code>（2048 槽）</td><td>131584 B</td></tr>
+</tbody></table>
+<p>核心操作（<code>bench_cost</code> 本次运行）：</p>
+<table><thead><tr><th>场景</th><th>ns/op</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>Get()</code> int（宿主线程，零拷贝）</td><td>0.61</td><td>对照裸读约 0.15 ns</td></tr>
+<tr><td><code>PeekLease</code> wstring（跨线程，零拷贝）</td><td>19.5</td><td>租约路径，无堆分配</td></tr>
+<tr><td><code>PeekCopy</code> wstring（跨线程，43 字符）</td><td>78.2</td><td>快照取用 + 一次堆分配</td></tr>
+<tr><td>wstring 同值写（比较 43 字符）</td><td>4.3</td><td>UI 每帧主路径</td></tr>
+<tr><td>wstring 异值写（发布新快照）</td><td>84.1</td><td>每次一次分配</td></tr>
+<tr><td>wstring 异值写 + 1 订阅者派发</td><td>122.7</td><td>派发借快照，不拷贝 T</td></tr>
+<tr><td>wstring 异值写 + 8 订阅者</td><td>175.4</td><td></td></tr>
+<tr><td>int 异值写，0 订阅者</td><td>2.9</td><td></td></tr>
+<tr><td>int 异值写，1 订阅者（立即派发）</td><td>22.7</td><td></td></tr>
+<tr><td>int 异值写，8 订阅者</td><td>54.1</td><td></td></tr>
+<tr><td>注册 1 个订阅者</td><td>182.2</td><td></td></tr>
+<tr><td>注册 8 个订阅者</td><td>1372.2</td><td></td></tr>
+<tr><td>注册 1 + 断开 1</td><td>183.2</td><td></td></tr>
+<tr><td>churn=512 后派发 1 次</td><td>26.9</td><td>对比 churn=0 的 17.1（噪声范围内基本持平）</td></tr>
+<tr><td><code>Property&lt;int&gt;(0)</code></td><td>6.9</td><td></td></tr>
+<tr><td><code>Property&lt;int&gt;(0, onDirty)</code></td><td>18.2</td><td></td></tr>
+<tr><td><code>Post 1 条 + Drain 1 条</code></td><td>163.6</td><td>帧尾队列</td></tr>
+</tbody></table>
+<p>并发与帧合并（<code>bench_race</code>）：</p>
+<table><thead><tr><th>场景</th><th>结果</th></tr></thead><tbody>
+<tr><td>帧循环：CommitPending + Drain 每帧成本</td><td>289.6 ns</td></tr>
+<tr><td>合并率</td><td>生产者写 273669 次 → 实际提交 107359 帧（丢弃 166310 次中间值，约 61%）</td></tr>
+<tr><td>MPSC 4 生产者 Post</td><td>2.545 M Post/s（392.9 ns/成功入队）</td></tr>
+</tbody></table>
+<h2>2. concurrency（16B CAS、MPMC 队列、内存池、线程池）</h2>
+<table><thead><tr><th>场景</th><th>结果（中位数；范围）</th><th>说明</th></tr></thead><tbody>
+<tr><td>后端</td><td><code>MSVC intrinsic (lock cmpxchg16b)</code>，<code>is_lock_free = 1</code></td><td>编译期常量</td></tr>
+<tr><td><code>atomic16</code> CAS 成功（16 B）</td><td>12.9 ns（12.2–14.4）</td><td>87.9 Mops/s</td></tr>
+<tr><td><code>mpmc_queue&lt;int&gt;</code> push + pop（单线程一对）</td><td>372.8 ns（346.6–373.4）</td><td>约 186 ns/次，含节点与数据分配</td></tr>
+<tr><td><code>mpmc_queue</code> push + <code>pop_chunk(256)</code></td><td>约 100 us / 批（76–120 us）</td><td>约 390 ns/元素，与单条路径一致</td></tr>
+<tr><td>4 生产者 / 4 消费者（400 ms 窗口）</td><td>0.41 M ops/s push 与 pop（0.36–0.50）</td><td>争用下吞吐受 CAS/分配路径限制</td></tr>
+<tr><td><code>mpmc_pool_resource</code> alloc + dealloc 64 B</td><td>408 ns（276–460）</td><td></td></tr>
+<tr><td><code>thread_pool</code> submit + <code>wait_for_idle</code>（空任务/个）</td><td>3.38 us（1.40–5.10）</td><td>硬件线程数，含唤醒与等待</td></tr>
+</tbody></table>
+<h2>3. console（异步格式化日志）</h2>
+<p>输出重定向到丢弃 streambuf（无终端 IO），关闭源码位置与颜色前缀，格式为 <code>"value={} tag={}"</code>：</p>
+<table><thead><tr><th>场景</th><th>结果（中位数；范围）</th></tr></thead><tbody>
+<tr><td>单条 <code>console(...).wait()</code>（含后台打印）</td><td>2.96 us/条（2.18–4.36）</td></tr>
+<tr><td>批量入队 N 条后统一 wait</td><td>1.02 us/条（0.89–1.35）</td></tr>
+</tbody></table>
+<p>说明：格式化在调用线程完成，入队与后台批量输出异步进行；单条即等包含线程唤醒与等待成本。</p>
+<h2>4. timer（线程级定时器）</h2>
+<table><thead><tr><th>场景</th><th>结果（中位数；范围）</th></tr></thead><tbody>
+<tr><td><code>setTimeout(10 s)</code> + <code>clearTimeout</code>（一对）</td><td>207 ns（179–590）</td></tr>
+<tr><td><code>setInterval(10 s)</code> + <code>clearInterval</code>（一对）</td><td>293 ns（165–552）</td></tr>
+<tr><td><code>setTimeout(30 ms)</code> 实际触发相对目标</td><td>+985 us 偏晚（763–2102 us）</td></tr>
+<tr><td><code>setInterval(5 ms)</code> 20 次间隔</td><td>min 5.04 ms / mean 5.95 ms / max 7.03 ms</td></tr>
+</tbody></table>
+<p>说明：<code>ThreadTimer</code> 工作线程每次触发会通过 <code>utils::console</code> 打印 <code>passed time</code> 并重新入队，周期抖动与触发延迟包含这部分日志成本以及 Windows 调度精度，不能直接等同于裸 <code>sleep_until</code> 精度。</p>
+<h2>备注</h2>
+<ul>
+<li><code>aver::verify</code> 仅作为断言/测试设施，不纳入本报告。</li>
+<li>原始输出保存在 <code>results/perf-2026-12-18/</code>；<code>property</code> 的完整多组数据可由 <code>build-perf/bin/bench_cost.exe</code>、<code>bench_core.exe</code>、<code>bench_race.exe</code> 复现，其余三模块由 <code>build-perf/bin/bench_components.exe</code> 复现。</li>
+</ul>
+</div>
+</body>
+</html>
