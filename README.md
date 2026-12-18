@@ -161,3 +161,26 @@ R72 把单文件版 console 归位成模块 `utils.console`（`src/modules/utils
 `async_print`。冒烟用例 `bench/console_test.cpp`（17 断言全绿），`check` 与 `mpmc_test`
 无回归，ASan 干净。机制说明见 `docs/COST-R72.md`，原始输出在 `results/msvc/r72-*.txt`。
 
+## vcpkg 分发（本地 registry）
+
+本机 vcpkg 安装在 `D:/vcpkg`，本项目的端口位于独立本地 registry 仓库
+`D:/vcpkg-registry`（`ports/utils`，版本 `0.1.0`，通过 `vcpkg_from_git` 拉取 `D:/utils`
+的提交 `987d04d`，把 `src/utils.cmake` 与 `src/modules/*.hpp` 安装到
+`include/utils/`，并导出 `utilsConfig.cmake` 与 `usage`）。
+
+下游项目开箱即用只要三样：`vcpkg.json` 声明 `"dependencies": ["utils"]`，
+`vcpkg-configuration.json` 指向该 registry（`kind: git`，`repository:
+file:///D:/vcpkg-registry`，baseline 用 registry HEAD），`CMakeLists.txt` 里：
+
+```cmake
+find_package(utils CONFIG REQUIRED)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE utils_modules)
+```
+
+配置时指定 `-DCMAKE_TOOLCHAIN_FILE=D:/vcpkg/scripts/buildsystems/vcpkg.cmake` 即可；
+`main.cpp` 直接 `import utils.aver; ... import utils.timer;`。`utils_modules` 的
+`/utf-8`、`MPMC_REQUIRE_LOCK_FREE`、`-mcx16`、`msvcrt` 等选项会自动传播到宿主。
+更新源码后需同步提升 `ports/utils` 的版本与 `portfile.cmake` 里的 `REF`，并更新
+`versions/` 与下游 `vcpkg-configuration.json` 的 baseline。
+
