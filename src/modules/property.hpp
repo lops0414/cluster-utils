@@ -1673,12 +1673,24 @@ export namespace common {
 			return empty;
 		}
 
+		// @brief 二元信号量互斥守卫：用 acquire/release 串行化临界区。
+		struct SemaphoreGuard {
+			std::binary_semaphore& semaphore;
+
+			explicit SemaphoreGuard(std::binary_semaphore& target) noexcept : semaphore(target) {
+				semaphore.acquire();
+			}
+			~SemaphoreGuard() { semaphore.release(); }
+			SemaphoreGuard(const SemaphoreGuard&) = delete;
+			SemaphoreGuard& operator=(const SemaphoreGuard&) = delete;
+		};
+
 		// @brief 订阅表与派发注册中心：RCU 替换 + 延迟回收。
 		struct ChangedRegistry {
 
 			std::atomic<int> refs{ 1 };
 
-			std::mutex mutex;
+			std::binary_semaphore semaphore{ 1 };
 
 			std::atomic<ChangedTable*> table{ nullptr };
 
@@ -1768,7 +1780,7 @@ export namespace common {
 				if (who == nullptr) {
 					return;
 				}
-				std::lock_guard<std::mutex> guard(mutex);
+				SemaphoreGuard guard(semaphore);
 
 				if (!who->inTable) {
 					return;
@@ -1793,9 +1805,9 @@ export namespace common {
 			}
 		};
 
-		static std::mutex& RegistryCreateMutex() {
-			static std::mutex mutex;
-			return mutex;
+		static std::binary_semaphore& RegistryCreateSemaphore() {
+			static std::binary_semaphore semaphore{ 1 };
+			return semaphore;
 		}
 
 		ChangedRegistry* EnsureChangedRegistry() {
@@ -1803,7 +1815,7 @@ export namespace common {
 			if (registry != nullptr) {
 				return registry;
 			}
-			std::lock_guard<std::mutex> guard(RegistryCreateMutex());
+			SemaphoreGuard guard(RegistryCreateSemaphore());
 			registry = changed_.load(std::memory_order_acquire);
 			if (registry != nullptr) {
 				return registry;
@@ -1846,7 +1858,7 @@ export namespace common {
 			ChangedRegistry* const registry = EnsureChangedRegistry();
 
 			{
-				std::lock_guard<std::mutex> guard(registry->mutex);
+				SemaphoreGuard guard(registry->semaphore);
 				ChangedTable* current = registry->table.load(std::memory_order_acquire);
 				const std::size_t size = current != nullptr ? current->Size() : 0;
 
@@ -1975,7 +1987,7 @@ export namespace common {
 
 		void ReleaseChangedRegistry(ChangedRegistry& registry) {
 			registry.owner.store(nullptr, std::memory_order_release);
-			std::lock_guard<std::mutex> guard(registry.mutex);
+			SemaphoreGuard guard(registry.semaphore);
 			const ChangedTable* table = registry.table.load(std::memory_order_acquire);
 			if (table != nullptr) {
 
