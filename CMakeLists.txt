@@ -25,14 +25,20 @@ endif()
 #  模块库：四个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console）
 # ---------------------------------------------------------------------------
 add_library(utils_modules)
+# 接口单元沿用 .hpp 后缀（与源码内约定一致）。CMake 的默认扩展名表把 .hpp 当“头文件”，
+# 不会被调度编译；必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。
+set(UTILS_MODULE_SOURCES
+	modules/utils.aver.hpp
+	modules/utils.concurrency.hpp
+	modules/utils.property.hpp
+	modules/utils.console.hpp
+)
+set_source_files_properties(${UTILS_MODULE_SOURCES} PROPERTIES LANGUAGE CXX)
 target_sources(utils_modules
 	PUBLIC
 		FILE_SET CXX_MODULES
 			FILES
-				modules/utils.aver.cppm
-				modules/utils.concurrency.cppm
-				modules/utils.property.cppm
-				modules/utils.console.cppm
+				${UTILS_MODULE_SOURCES}
 )
 target_compile_features(utils_modules PUBLIC cxx_std_23)
 

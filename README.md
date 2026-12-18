@@ -8,10 +8,10 @@
 
 | 路径 | 是什么 |
 | --- | --- |
-| `modules/utils.aver.cppm` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
-| `modules/utils.concurrency.cppm` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
-| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
-| `modules/utils.console.cppm` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
+| `modules/utils.aver.hpp` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
+| `modules/utils.concurrency.hpp` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
+| `modules/utils.property.hpp` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
+| `modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
 | `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
 | `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
@@ -51,10 +51,14 @@ python tools/build.py --config RelWithDebInfo
 
 ```cmake
 set(CMAKE_CXX_MODULE_STD ON)                       # 让 `import std;` 有东西可导
+set_source_files_properties(${UTILS_MODULE_SOURCES} PROPERTIES LANGUAGE CXX)  # .hpp 显式当 CXX 源
 target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
-    FILES modules/utils.aver.cppm modules/utils.concurrency.cppm
-          modules/utils.property.cppm modules/utils.console.cppm)
+    FILES modules/utils.aver.hpp modules/utils.concurrency.hpp
+          modules/utils.property.hpp modules/utils.console.hpp)
 ```
+
+四个接口单元沿用 `.hpp` 后缀（与源码内约定一致）。CMake 的默认扩展名表把 `.hpp`
+当“头文件”，不会被调度编译，所以必须显式声明为 CXX 源，再放进 `CXX_MODULES` 文件集。
 
 ## 跑一遍
 
@@ -136,10 +140,10 @@ R71 把 `mpmc_test.cpp` 收进模块 `utils.concurrency`：`mpmc_queue` 升级�
 原位归还 pin），同模块还导出 **`mpmc_pool_resource`**（基于 `mpmc_queue` 的 PMR 内存池）
 与 **`thread_pool`**（单共享任务队列 + 推出/窃取双调度、`counting_semaphore` +
 `atomic::wait/notify`）。用例与 `main` 拆到 `bench/mpmc_test.cpp`（27 个用例全绿）；
-`utils.property.cppm` 删除内联队列，改为 `export import utils.concurrency;`。
+`utils.property.hpp` 删除内联队列，改为 `export import utils.concurrency;`。
 机制说明见 `docs/COST-R71.md`，原始输出在 `results/msvc/r71-*.txt`。
 
-R72 把单文件版 console 归位成模块 `utils.console`（`modules/utils.console.cppm`，加入
+R72 把单文件版 console 归位成模块 `utils.console`（`modules/utils.console.hpp`，加入
 `utils_modules` 文件集）：删掉内嵌的旧版单端 `mpmc_queue` 与 `mpmc_stats`，`hot_queue` /
 `replay_queue` 改用 `utils.concurrency` 的 `common::mpmc_queue`（`pop_chunk` / `pop_all`
 也走 `common::`）；七个配置项从"自带 getter/setter 的 Property"改成 `utils.property` 的

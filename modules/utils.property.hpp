@@ -101,7 +101,7 @@
 //    4. 算法零改动：仍是 Williams 第 7 章 + 7 处修复（F1~F7），push/pop 一行未动
 //
 //  R71：内联队列整段移出（机制见 docs/COST-R71.md）：
-//    1. mpmc_queue / mpmc_pool_resource / thread_pool 收进 modules/utils.concurrency.cppm
+//    1. mpmc_queue / mpmc_pool_resource / thread_pool 收进 modules/utils.concurrency.hpp
 //    2. 本文件改为 export import utils.concurrency;，blockcache 直接用它的双端队列
 //    3. 此处不再保留 _InterlockedCompareExchange128 声明与队列实现，接口零变化
 //
@@ -116,7 +116,7 @@
 //
 //  本文件只依赖 std 与同层模块（utils.aver / utils.concurrency）。
 //  模块层次（本仓）：utils.concurrency ← utils.property ← utils.console
-//  （R72 起 utils.console 也是本仓的 modules/utils.console.cppm，它 import 本模块的
+//  （R72 起 utils.console 也是本仓的 modules/utils.console.hpp，它 import 本模块的
 //   Property 与 utils.concurrency 的 mpmc_queue）；再往上才是 fusion:base ← fusion:core。
 //  禁止反向 import；派发原语（LifetimeState/ConnectionToken/PropertyDispatchItem/
 //  PropertyChangeQueue/PropertyHost/Connection/Subscription）就住在这里。
