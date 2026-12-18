@@ -1,4 +1,4 @@
-# utils — C++23 Module Utility Library
+# cluster-utils — C++23 Module Utility Library
 
 [中文](README.md) | **English**
 
@@ -44,10 +44,10 @@ Requirements: 64-bit target, CMake 4.5+, C++23 module support (tested with MSVC 
 
 ### Option 2: vcpkg local registry
 
-With the local registry configured (port `ports/utils` exports `utilsConfig.cmake`):
+With the local registry configured (port `ports/cluster-utils` exports `utilsConfig.cmake`):
 
 ```cmake
-find_package(utils CONFIG REQUIRED)
+find_package(cluster-utils CONFIG REQUIRED)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE utils_modules)
 ```

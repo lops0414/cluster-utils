@@ -69,6 +69,6 @@ R72 把单文件版 console 归位成模块 `utils.console`：删掉内嵌的旧
 
 ## vcpkg 本地端口维护
 
-本机 vcpkg 安装在 `D:/vcpkg`，端口位于独立本地 registry 仓库 `D:/vcpkg-registry`（`ports/utils`，版本 `0.1.0`，通过 `vcpkg_from_git` 拉取 `D:/utils` 的提交 `987d04d`，把 `src/utils.cmake` 与 `src/modules/*.hpp` 安装到 `include/utils/`，并导出 `utilsConfig.cmake` 与 `usage`）。
+本机 vcpkg 安装在 `D:/vcpkg`，端口位于独立本地 registry 仓库 `D:/vcpkg-registry`（`ports/cluster-utils`，版本 `0.1.0`，通过 `vcpkg_from_git` 拉取 `D:/utils` 的提交 `987d04d`，把 `src/utils.cmake` 与 `src/modules/*.hpp` 安装到 `include/utils/`，并导出 `utilsConfig.cmake` 与 `usage`）。
 
-更新源码后需同步提升 `ports/utils` 的版本与 `portfile.cmake` 里的 `REF`，并更新 `versions/` 与下游 `vcpkg-configuration.json` 的 baseline（`versions/u-/utils.json` 与 `baseline.json` 不要带 `paths` 字段，否则 schema 校验会拒绝）。
+更新源码后需同步提升 `ports/cluster-utils` 的版本与 `portfile.cmake` 里的 `REF`，并更新 `versions/` 与下游 `vcpkg-configuration.json` 的 baseline（`versions/c-/cluster-utils.json` 与 `baseline.json` 不要带 `paths` 字段，否则 schema 校验会拒绝）。

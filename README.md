@@ -1,4 +1,4 @@
-# utils —— C++23 模块工具库
+# cluster-utils —— C++23 模块工具库
 
 **中文** | [English](README.en.md)
 
@@ -44,10 +44,10 @@ import utils.timer;
 
 ### 方式二：vcpkg 本地 registry
 
-若已配置本地 registry（端口 `ports/utils` 导出 `utilsConfig.cmake`）：
+若已配置本地 registry（端口 `ports/cluster-utils` 导出 `utilsConfig.cmake`）：
 
 ```cmake
-find_package(utils CONFIG REQUIRED)
+find_package(cluster-utils CONFIG REQUIRED)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE utils_modules)
 ```
