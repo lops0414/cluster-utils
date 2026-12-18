@@ -1,0 +1,20 @@
+[verify] 生成 TU：build/queue-backends/queue_backend_tu.cpp（901 行，直接来自模块）
+[verify] g++-16：g++-16 (Ubuntu 16-20260322-1ubuntu1) 16.0.1 20260322 (experimental) [trunk r16
+[verify] g++-15：g++-15 (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+[verify] clang++-21：Ubuntu clang version 21.1.8 (6ubuntu1)
+
+编译器         用例         结果       运行时输出                                        指令检查
+g++-16      +mcx16     通过       backend=GCC __sync (lock cmpxchg16b) lock_free=yes cmpxchg16b×43
+g++-16      默认         退化已显形    backend=std::atomic<16B> lock_free=no        cmpxchg16b×0  libatomic=__atomic_compare_exchange_16,__atomic_load_16,__atomic_store_16
+g++-16      强制+mcx16   通过       编译通过                                         
+g++-16      强制(默认)     如期失败     static_assert 拦下                             
+g++-15      +mcx16     通过       backend=GCC __sync (lock cmpxchg16b) lock_free=yes cmpxchg16b×38
+g++-15      默认         链接期暴露    缺 libatomic 符号                               
+g++-15      强制+mcx16   通过       编译通过                                         
+g++-15      强制(默认)     如期失败     static_assert 拦下                             
+clang++-21  +mcx16     通过       backend=std::atomic<16B> lock_free=yes       cmpxchg16b×45
+clang++-21  默认         链接期暴露    缺 libatomic 符号                               
+clang++-21  强制+mcx16   通过       编译通过                                         
+clang++-21  强制(默认)     如期失败     static_assert 拦下                             
+
+[verify] 每条通道都在编译期确定为 lock-free，退化也都在编译/链接期显形。

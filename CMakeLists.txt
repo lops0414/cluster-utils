@@ -22,7 +22,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-#  模块库：两个接口单元（utils.aver 是 utils.property 的下层依赖）
+#  模块库：三个接口单元（utils.aver ← utils.concurrency ← utils.property）
 # ---------------------------------------------------------------------------
 add_library(utils_modules)
 target_sources(utils_modules
@@ -30,6 +30,7 @@ target_sources(utils_modules
 		FILE_SET CXX_MODULES
 			FILES
 				modules/utils.aver.cppm
+				modules/utils.concurrency.cppm
 				modules/utils.property.cppm
 )
 target_compile_features(utils_modules PUBLIC cxx_std_23)
@@ -62,3 +63,7 @@ target_link_libraries(check PRIVATE utils_modules)
 # 原语探针：只量分配/原子/回调的单价，用来决定"剩下的代价"还值不值得改。
 add_executable(bench_probe bench/bench_probe.cpp)
 target_link_libraries(bench_probe PRIVATE utils_modules)
+
+# utils.concurrency 的用例集（队列 10 + 内存池 7 + 线程池 10）+ main 启动点。
+add_executable(mpmc_test bench/mpmc_test.cpp)
+target_link_libraries(mpmc_test PRIVATE utils_modules)

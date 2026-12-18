@@ -1,0 +1,38 @@
+=== mpmc_test: mpmc_queue + mpmc_pool_resource + thread_pool ===
+cmpxchg16b intrinsic : yes
+16B CAS backend      : MSVC intrinsic (lock cmpxchg16b) (lock_free=yes)
+thread_pool default threads: 22
+
+[queue basic]         ok
+[queue perfect fwd]   ok
+[queue multithread]   ok
+[queue 边产边消 4P/4C] ok
+[queue pop 等在途写入] ok
+[queue pop_tail 基础] ok
+[queue pop_tail 复用] ok
+[queue pop_tail 不等待在途] ok
+[queue steal 4P/4混]  ok
+[queue pop_tail 4P/4T] ok
+[pool basic]          ok
+[pool pmr::vector]    ok
+[pool over-aligned]   ok
+[pool large block]    ok
+[pool is-a unsync]    ok
+[pool multithread]    ok
+[pool release]        ok
+
+--- thread_pool ---
+[PASS] test_base_queue_sanity                       (0 ms)
+[PASS] test_pool_basic_invocation                   (0 ms)
+[PASS] test_pool_thread_count_and_parallelism       (2 ms)
+  dispatch stats: submitted=2002 dequeued=1912 stolen=90
+[PASS] test_pool_dispatch_two_paths                 (3 ms)
+[PASS] test_pool_exception_stop_policy              (0 ms)
+[PASS] test_pool_exception_continue_policy          (0 ms)
+[PASS] test_pool_shutdown_cancel_pending            (0 ms)
+[PASS] test_pool_shutdown_drain_pending             (1039 ms)
+[PASS] test_pool_raii_and_node_reclaim              (6 ms)
+[PASS] test_pool_concurrent_submit_stress           (15 ms)
+
+mpmc_stats: live=0 created=400071
+ALL TESTS PASSED

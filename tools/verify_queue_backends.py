@@ -2,7 +2,7 @@
 """tools/verify_queue_backends.py —— 队列 16 字节 CAS 的三条通道验证。
 
 本机（Windows + MSVC）只能验证 MSVC 通道。这个脚本给有 g++ / clang++ 的机器用：
-它**从 modules/utils.property.cppm 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
+它**从 modules/utils.concurrency.cppm 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
 所以验证的永远是真身，不会出现"测试文件跟实现漂移"。
 
 每个编译器四个用例：
@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = ROOT / "modules" / "utils.property.cppm"
+MODULE = ROOT / "modules" / "utils.concurrency.cppm"
 OUT_DIR = ROOT / "build" / "queue-backends"
 
 # 每个家族按"最新到最旧"探测；Ubuntu 上装的是 g++-16 / clang++-21 这种带版本号的名字
@@ -102,14 +102,17 @@ int main() {
 
 
 def extract_queue_source() -> str:
-    """把 mpmc_queue 那一段（含 queue_detail）从模块里抠出来。"""
+    """把 mpmc_queue 那一段（含 queue_detail / mpmc_stats / 双端 / pop_chunk）从模块里抠出来。
+
+    模块里用 [queue-section:begin] / [queue-section:end] 显式标出边界，
+    队列后面的 PMR 内存池与线程池不属于 16B CAS 验证范围。
+    """
     text = MODULE.read_text(encoding="utf-8")
-    start = text.index("namespace queue_detail {")
-    end = text.index("//  控制块 / 令牌的裸内存池", start)
-    end = text.rindex("// =====", start, end)   # 截断在结构边界上
+    start = text.index("// [queue-section:begin]")
+    end = text.index("// [queue-section:end]", start)
     body = text[start:end]
-    if "class mpmc_queue" not in body:
-        raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue")
+    if "class mpmc_queue" not in body or "pop_tail" not in body:
+        raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue / pop_tail")
     return body
 
 

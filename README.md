@@ -9,14 +9,16 @@
 | 路径 | 是什么 |
 | --- | --- |
 | `modules/utils.aver.cppm` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
-| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R70，当前实现） |
+| `modules/utils.concurrency.cppm` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
+| `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
+| `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
 | `bench/check.cpp` | 12 项正确性回归（改性能前必须先全绿） |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
-| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` | 代价回收的机制说明（R64 / R66 / R67 / R68 / R69）与队列三平台后端（R70） |
+| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` / `COST-R71.md` | 代价回收的机制说明（R64~R69）、队列三平台后端（R70）与双端队列 + 模块拆分（R71） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
@@ -55,6 +57,7 @@ target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
 
 ```bash
 build/bin/check        # 12 项回归，全绿才好动性能
+build/bin/mpmc_test    # utils.concurrency 用例：队列 10 + 内存池 7 + 线程池 10
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）
@@ -123,4 +126,12 @@ R70 不动算法，只把无锁 MPMC 队列的 16 字节 CAS 对齐到三大工�
 已在 WSL 的 g++ 15.2 / 16.0-trunk 与 clang 21.1 上实测：带 `-mcx16` 时三条通道都内联出
 单条 `cmpxchg16b`（25 / 26 / 16 条），不带时退化在编译期或链接期显形。
 原始数据在 `results/msvc/`。
+
+R71 把 `mpmc_test.cpp` 收进模块 `utils.concurrency`：`mpmc_queue` 升级为**双端无锁**
+（`pop` 推出 + `pop_tail` 窃取、七态槽位机、`tag` 识别 ABA、`node_pin`/`slot_lease`
+原位归还 pin），同模块还导出 **`mpmc_pool_resource`**（基于 `mpmc_queue` 的 PMR 内存池）
+与 **`thread_pool`**（单共享任务队列 + 推出/窃取双调度、`counting_semaphore` +
+`atomic::wait/notify`）。用例与 `main` 拆到 `bench/mpmc_test.cpp`（27 个用例全绿）；
+`utils.property.cppm` 删除内联队列，改为 `export import utils.concurrency;`。
+机制说明见 `docs/COST-R71.md`，原始输出在 `results/msvc/r71-*.txt`。
 
