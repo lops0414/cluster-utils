@@ -91,6 +91,19 @@ void test_interval_and_cancel() {
 	CHECK(count.load(std::memory_order_relaxed) == snapshot);
 }
 
+template <class Fn>
+bool throws_logic_error(Fn&& fn) {
+	try {
+		fn();
+	}
+	catch (const std::logic_error&) {
+		return true;
+	}
+	catch (...) {
+	}
+	return false;
+}
+
 void test_unified_handle_switch() {
 	ThreadTimer timer([] {});
 	std::atomic<int> timeout_hits{ 0 };
@@ -102,9 +115,10 @@ void test_unified_handle_switch() {
 	CHECK(handle.valid());
 	CHECK(handle.is_timeout());
 	CHECK(!handle.is_interval());
-	CHECK(!timer.clearInterval(handle));
+	CHECK(throws_logic_error([&] { timer.clearInterval(handle); }));
 	CHECK(handle.valid());
-	CHECK(timer.clearTimeout(handle));
+	CHECK(handle.is_timeout());
+	timer.clearTimeout(handle);
 	CHECK(!handle.valid());
 
 	handle = timer.setInterval([&interval_hits] {
@@ -113,12 +127,13 @@ void test_unified_handle_switch() {
 	CHECK(handle.valid());
 	CHECK(handle.is_interval());
 	CHECK(!handle.is_timeout());
-	CHECK(!timer.clearTimeout(handle));
+	CHECK(throws_logic_error([&] { timer.clearTimeout(handle); }));
 	CHECK(handle.valid());
+	CHECK(handle.is_interval());
 	CHECK(wait_until([&interval_hits] {
 		return interval_hits.load(std::memory_order_relaxed) >= 2;
 		}));
-	CHECK(timer.clearInterval(handle));
+	timer.clearInterval(handle);
 	CHECK(!handle.valid());
 
 	handle = timer.setTimeout([&timeout_hits] {
@@ -128,13 +143,13 @@ void test_unified_handle_switch() {
 	CHECK(wait_until([&timeout_hits] {
 		return timeout_hits.load(std::memory_order_relaxed) >= 1;
 		}));
-	CHECK(timer.clearTimeout(handle));
+	timer.clearTimeout(handle);
 
 	handle = timer.setTimerInterval([&interval_hits] {
 		interval_hits.fetch_add(1, std::memory_order_relaxed);
 		}, std::chrono::milliseconds(10));
 	CHECK(handle.is_interval());
-	CHECK(timer.clearInterval(handle));
+	timer.clearInterval(handle);
 	CHECK(!handle.valid());
 
 	std::this_thread::sleep_for(std::chrono::milliseconds(60));

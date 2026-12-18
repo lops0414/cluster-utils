@@ -467,20 +467,24 @@ public:
 		return setInterval<DefaultDur>(std::forward<F>(f), time, std::forward<Args>(args)...);
 	}
 
-	// @brief 只取消超时句柄；句柄实际指向周期事件时返回 false 并保持原状。
-	bool clearTimeout(TimerHandle& handle) {
+	// @brief 只取消超时句柄；句柄指向周期事件时抛出 std::logic_error，空句柄直接返回。
+	void clearTimeout(TimerHandle& handle) {
+		if (!handle.valid()) {
+			return;
+		}
 		if (!handle.is_timeout()) {
-			return false;
+			throw std::logic_error("clearTimeout: handle refers to an interval timer");
 		}
 		cancel_timer(handle);
-		return true;
 	}
-	// @brief 只取消周期句柄；句柄实际指向超时事件时返回 false 并保持原状。
-	bool clearInterval(TimerHandle& handle) {
+	// @brief 只取消周期句柄；句柄指向超时事件时抛出 std::logic_error，空句柄直接返回。
+	void clearInterval(TimerHandle& handle) {
+		if (!handle.valid()) {
+			return;
+		}
 		if (!handle.is_interval()) {
-			return false;
+			throw std::logic_error("clearInterval: handle refers to a timeout timer");
 		}
 		cancel_timer(handle);
-		return true;
 	}
 };
