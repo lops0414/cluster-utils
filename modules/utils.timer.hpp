@@ -223,10 +223,10 @@ private:
 	bool active_ = false;
 };
 
-// @brief 工作线程调优的 RAII 守卫：析构时还原亲和性、优先级、功耗策略与分辨率。
-class thread_settle_guard {
+// @brief 定时器精度调优 RAII 守卫：构造时提升分辨率、线程优先级、亲和性与功耗策略，析构时逐项还原。
+class timer_tuning_guard {
 public:
-	thread_settle_guard() noexcept : resolution_(1.0f) {
+	timer_tuning_guard() noexcept : resolution_(1.0f) {
 		HANDLE thread = GetCurrentThread();
 
 		DWORD_PTR process_mask = 0;
@@ -265,7 +265,7 @@ public:
 		}
 	}
 
-	~thread_settle_guard() noexcept {
+	~timer_tuning_guard() noexcept {
 		if (throttling_changed_) {
 			(void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
 				&old_throttling_, sizeof(old_throttling_));
@@ -278,10 +278,10 @@ public:
 		}
 	}
 
-	thread_settle_guard(const thread_settle_guard&) = delete;
-	thread_settle_guard& operator=(const thread_settle_guard&) = delete;
-	thread_settle_guard(thread_settle_guard&&) = delete;
-	thread_settle_guard& operator=(thread_settle_guard&&) = delete;
+	timer_tuning_guard(const timer_tuning_guard&) = delete;
+	timer_tuning_guard& operator=(const timer_tuning_guard&) = delete;
+	timer_tuning_guard(timer_tuning_guard&&) = delete;
+	timer_tuning_guard& operator=(timer_tuning_guard&&) = delete;
 
 private:
 	timer_resolution_guard resolution_;
@@ -298,9 +298,9 @@ private:
 struct no_settle_guard {};
 
 // @brief 构造当前线程的系统调优守卫，随作用域结束自动还原。
-inline auto initial_settle() noexcept {
+inline auto apply_timer_tuning() noexcept {
 #if defined(_WIN32)
-	return thread_settle_guard{};
+	return timer_tuning_guard{};
 #else
 	return no_settle_guard{};
 #endif
@@ -376,7 +376,7 @@ private:
 
 	// @brief 工作线程主循环：守卫随线程存活，到期执行回调并按需重排。
 	static void worker_main(std::shared_ptr<Prop> p, std::stop_token st) {
-		[[maybe_unused]] auto settle = timer_detail::initial_settle();
+		[[maybe_unused]] auto tuning = timer_detail::apply_timer_tuning();
 		p->initial();
 
 		while (!st.stop_requested()) {
