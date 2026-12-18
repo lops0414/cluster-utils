@@ -115,7 +115,9 @@
 //    · PropertyChangeQueue 仍是 128 KB（把消息体内联进 2048 个槽位换来的零分配）
 //
 //  本文件只依赖 std 与同层模块（utils.aver / utils.concurrency）。
-//  模块层次：utils.property（叶） ← utils.console ← fusion:base ← fusion:core。
+//  模块层次（本仓）：utils.concurrency ← utils.property ← utils.console
+//  （R72 起 utils.console 也是本仓的 modules/utils.console.cppm，它 import 本模块的
+//   Property 与 utils.concurrency 的 mpmc_queue）；再往上才是 fusion:base ← fusion:core。
 //  禁止反向 import；派发原语（LifetimeState/ConnectionToken/PropertyDispatchItem/
 //  PropertyChangeQueue/PropertyHost/Connection/Subscription）就住在这里。
 // ============================================================================

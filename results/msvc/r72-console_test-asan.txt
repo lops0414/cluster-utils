@@ -1,0 +1,3 @@
+
+[console_test] cout overload via coroutine
+[console_test] ALL PASSED

@@ -22,7 +22,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-#  模块库：三个接口单元（utils.aver ← utils.concurrency ← utils.property）
+#  模块库：四个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console）
 # ---------------------------------------------------------------------------
 add_library(utils_modules)
 target_sources(utils_modules
@@ -32,6 +32,7 @@ target_sources(utils_modules
 				modules/utils.aver.cppm
 				modules/utils.concurrency.cppm
 				modules/utils.property.cppm
+				modules/utils.console.cppm
 )
 target_compile_features(utils_modules PUBLIC cxx_std_23)
 
@@ -67,3 +68,7 @@ target_link_libraries(bench_probe PRIVATE utils_modules)
 # utils.concurrency 的用例集（队列 10 + 内存池 7 + 线程池 10）+ main 启动点。
 add_executable(mpmc_test bench/mpmc_test.cpp)
 target_link_libraries(mpmc_test PRIVATE utils_modules)
+
+# utils.console 冒烟用例 + main 启动点（验证导出模板 / 协程被 import 方实例化）。
+add_executable(console_test bench/console_test.cpp)
+target_link_libraries(console_test PRIVATE utils_modules)

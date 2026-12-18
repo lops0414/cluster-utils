@@ -13,6 +13,7 @@
 | `r68-*.txt` | R68：断开打墓碑 + 阈值压缩、派发借快照（不再拷 `T`） |
 | `r69-*.txt` | R69：节点计数回到 `shared_ptr` 控制块，池满即还、线程退出即销毁 |
 | `r71-*.txt` | R71：`utils.concurrency` 模块（双端 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`），含 `r71-mpmc_test.txt` / `r71-mpmc_test-asan.txt` / `r71-check.txt` / `r71-check-asan.txt` / `r71-queue-backends.txt` |
+| `r72-*.txt` | R72：`utils.console` 独立成模块（内嵌队列改 `common::mpmc_queue`、配置改 `common::Property<T&>`），含 `r72-console_test.txt` / `r72-console_test-asan.txt` / `r72-check.txt` / `r72-mpmc_test.txt` |
 
 `r69` 是这一支的**收尾基线**：往后再谈"更快的跨线程读"，只能走 `PeekLease` 的租约，
 不能再靠"节点常驻"换（那会被 `check` 第 11 项直接否掉）。

@@ -11,14 +11,16 @@
 | `modules/utils.aver.cppm` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
 | `modules/utils.concurrency.cppm` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
 | `modules/utils.property.cppm` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
+| `modules/utils.console.cppm` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
 | `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
+| `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
 | `bench/check.cpp` | 12 项正确性回归（改性能前必须先全绿） |
 | `bench/bench_util.hpp` | 计时 / 表格 / 防优化 |
 | `docs/REPORT.html` | 压测报告：它做了什么、每处设计的真实代价 |
-| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` / `COST-R71.md` | 代价回收的机制说明（R64~R69）、队列三平台后端（R70）与双端队列 + 模块拆分（R71） |
+| `docs/COST-R64.md` / `COST-R66.md` / `COST-R67.md` / `COST-R68.md` / `COST-R69.md` / `COST-R70.md` / `COST-R71.md` / `COST-R72.md` | 代价回收的机制说明（R64~R69）、队列三平台后端（R70）、双端队列 + 模块拆分（R71）与 `utils.console` 归位（R72） |
 | `docs/FIXES.html` | 修复报告：10 处修复、9 项回退、接口未变 |
 | `results/before/` | g++ 13 容器里 R62 的原始输出 |
 | `results/after/` | g++ 13 容器里 R63 的原始输出 |
@@ -50,7 +52,8 @@ python tools/build.py --config RelWithDebInfo
 ```cmake
 set(CMAKE_CXX_MODULE_STD ON)                       # 让 `import std;` 有东西可导
 target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
-    FILES modules/utils.aver.cppm modules/utils.property.cppm)
+    FILES modules/utils.aver.cppm modules/utils.concurrency.cppm
+          modules/utils.property.cppm modules/utils.console.cppm)
 ```
 
 ## 跑一遍
@@ -58,6 +61,7 @@ target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
 ```bash
 build/bin/check        # 12 项回归，全绿才好动性能
 build/bin/mpmc_test    # utils.concurrency 用例：队列 10 + 内存池 7 + 线程池 10
+build/bin/console_test # utils.console 冒烟用例（17 断言）
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）
@@ -134,4 +138,13 @@ R71 把 `mpmc_test.cpp` 收进模块 `utils.concurrency`：`mpmc_queue` 升级�
 `atomic::wait/notify`）。用例与 `main` 拆到 `bench/mpmc_test.cpp`（27 个用例全绿）；
 `utils.property.cppm` 删除内联队列，改为 `export import utils.concurrency;`。
 机制说明见 `docs/COST-R71.md`，原始输出在 `results/msvc/r71-*.txt`。
+
+R72 把单文件版 console 归位成模块 `utils.console`（`modules/utils.console.cppm`，加入
+`utils_modules` 文件集）：删掉内嵌的旧版单端 `mpmc_queue` 与 `mpmc_stats`，`hot_queue` /
+`replay_queue` 改用 `utils.concurrency` 的 `common::mpmc_queue`（`pop_chunk` / `pop_all`
+也走 `common::`）；七个配置项从"自带 getter/setter 的 Property"改成 `utils.property` 的
+`common::Property<T&>` 视图（`utils.property` 的值形态没有 getter/setter 构造）。
+导出面为 `console` / `log` / `log_future` / `log_format` / `usage` / `unit` / `AsStream` /
+`async_print`。冒烟用例 `bench/console_test.cpp`（17 断言全绿），`check` 与 `mpmc_test`
+无回归，ASan 干净。机制说明见 `docs/COST-R72.md`，原始输出在 `results/msvc/r72-*.txt`。
 
