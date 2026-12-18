@@ -91,6 +91,56 @@ void test_interval_and_cancel() {
 	CHECK(count.load(std::memory_order_relaxed) == snapshot);
 }
 
+void test_unified_handle_switch() {
+	ThreadTimer timer([] {});
+	std::atomic<int> timeout_hits{ 0 };
+	std::atomic<int> interval_hits{ 0 };
+
+	auto handle = timer.setTimeout([&timeout_hits] {
+		timeout_hits.fetch_add(1, std::memory_order_relaxed);
+		}, std::chrono::milliseconds(40));
+	CHECK(handle.valid());
+	CHECK(handle.is_timeout());
+	CHECK(!handle.is_interval());
+	CHECK(!timer.clearInterval(handle));
+	CHECK(handle.valid());
+	CHECK(timer.clearTimeout(handle));
+	CHECK(!handle.valid());
+
+	handle = timer.setInterval([&interval_hits] {
+		interval_hits.fetch_add(1, std::memory_order_relaxed);
+		}, std::chrono::milliseconds(10));
+	CHECK(handle.valid());
+	CHECK(handle.is_interval());
+	CHECK(!handle.is_timeout());
+	CHECK(!timer.clearTimeout(handle));
+	CHECK(handle.valid());
+	CHECK(wait_until([&interval_hits] {
+		return interval_hits.load(std::memory_order_relaxed) >= 2;
+		}));
+	CHECK(timer.clearInterval(handle));
+	CHECK(!handle.valid());
+
+	handle = timer.setTimeout([&timeout_hits] {
+		timeout_hits.fetch_add(1, std::memory_order_relaxed);
+		}, std::chrono::milliseconds(10));
+	CHECK(handle.is_timeout());
+	CHECK(wait_until([&timeout_hits] {
+		return timeout_hits.load(std::memory_order_relaxed) >= 1;
+		}));
+	CHECK(timer.clearTimeout(handle));
+
+	handle = timer.setTimerInterval([&interval_hits] {
+		interval_hits.fetch_add(1, std::memory_order_relaxed);
+		}, std::chrono::milliseconds(10));
+	CHECK(handle.is_interval());
+	CHECK(timer.clearInterval(handle));
+	CHECK(!handle.valid());
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	CHECK(timeout_hits.load(std::memory_order_relaxed) == 1);
+}
+
 void test_destructor_stops_promptly() {
 	const auto begin = std::chrono::steady_clock::now();
 	{
@@ -128,6 +178,7 @@ int main() {
 	test_timeout_once();
 	test_cancel_pending_timeout();
 	test_interval_and_cancel();
+	test_unified_handle_switch();
 	test_destructor_stops_promptly();
 	test_queue_direct();
 

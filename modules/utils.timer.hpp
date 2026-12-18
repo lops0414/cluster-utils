@@ -174,149 +174,157 @@ private:
 	mutable Mutex mtx_;
 };
 
-// @brief 定时器句柄：持有事件所有权，可取消。
-export template<typename Tag>
-struct TimerHandle {
+// @brief timer 内部平台细节：工作线程调优与定时器精度守卫。
+namespace timer_detail {
+
+#if defined(_WIN32)
+using zw_set_timer_resolution_fn = NTSTATUS(__stdcall*)(ULONG, BOOLEAN, PULONG);
+
+// @brief 解析 ntdll 的 ZwSetTimerResolution 入口，失败返回空指针。
+static zw_set_timer_resolution_fn zw_set_timer_resolution() noexcept {
+	static const auto fn = reinterpret_cast<zw_set_timer_resolution_fn>(
+		GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "ZwSetTimerResolution"));
+	return fn;
+}
+
+// @brief 进程定时器分辨率的 RAII 守卫：构造请求精度，析构恢复。
+class timer_resolution_guard {
+public:
+	explicit timer_resolution_guard(float milliseconds = 1.0f) noexcept {
+		const auto set_resolution = zw_set_timer_resolution();
+		if (!set_resolution) {
+			return;
+		}
+		resolution_100ns_ = static_cast<ULONG>(milliseconds * 10000.0f);
+		ULONG current = 0;
+		if (set_resolution(resolution_100ns_, TRUE, &current) >= 0) {
+			active_ = true;
+		}
+	}
+
+	~timer_resolution_guard() noexcept {
+		if (!active_) {
+			return;
+		}
+		const auto set_resolution = zw_set_timer_resolution();
+		if (set_resolution) {
+			ULONG current = 0;
+			(void)set_resolution(resolution_100ns_, FALSE, &current);
+		}
+	}
+
+	timer_resolution_guard(const timer_resolution_guard&) = delete;
+	timer_resolution_guard& operator=(const timer_resolution_guard&) = delete;
+	timer_resolution_guard(timer_resolution_guard&&) = delete;
+	timer_resolution_guard& operator=(timer_resolution_guard&&) = delete;
+
+private:
+	ULONG resolution_100ns_ = 0;
+	bool active_ = false;
+};
+
+// @brief 工作线程调优的 RAII 守卫：析构时还原亲和性、优先级、功耗策略与分辨率。
+class thread_settle_guard {
+public:
+	thread_settle_guard() noexcept : resolution_(1.0f) {
+		HANDLE thread = GetCurrentThread();
+
+		DWORD_PTR process_mask = 0;
+		DWORD_PTR system_mask = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)
+			&& process_mask != 0) {
+			DWORD_PTR desired = process_mask & ~static_cast<DWORD_PTR>(1);
+			if (desired == 0) {
+				desired = process_mask;
+			}
+			const DWORD_PTR old = SetThreadAffinityMask(thread, desired);
+			if (old != 0) {
+				old_affinity_mask_ = old;
+				affinity_changed_ = true;
+			}
+		}
+
+		const int old_priority = GetThreadPriority(thread);
+		if (old_priority != THREAD_PRIORITY_ERROR_RETURN
+			&& SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL)) {
+			old_priority_ = old_priority;
+			priority_changed_ = true;
+		}
+
+		old_throttling_.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+		if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+			&old_throttling_, sizeof(old_throttling_))) {
+			PROCESS_POWER_THROTTLING_STATE state{};
+			state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+			state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+			state.StateMask = 0;
+			if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+				&state, sizeof(state))) {
+				throttling_changed_ = true;
+			}
+		}
+	}
+
+	~thread_settle_guard() noexcept {
+		if (throttling_changed_) {
+			(void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+				&old_throttling_, sizeof(old_throttling_));
+		}
+		if (priority_changed_) {
+			(void)SetThreadPriority(GetCurrentThread(), old_priority_);
+		}
+		if (affinity_changed_) {
+			(void)SetThreadAffinityMask(GetCurrentThread(), old_affinity_mask_);
+		}
+	}
+
+	thread_settle_guard(const thread_settle_guard&) = delete;
+	thread_settle_guard& operator=(const thread_settle_guard&) = delete;
+	thread_settle_guard(thread_settle_guard&&) = delete;
+	thread_settle_guard& operator=(thread_settle_guard&&) = delete;
+
+private:
+	timer_resolution_guard resolution_;
+	DWORD_PTR old_affinity_mask_ = 0;
+	bool affinity_changed_ = false;
+	int old_priority_ = THREAD_PRIORITY_NORMAL;
+	bool priority_changed_ = false;
+	PROCESS_POWER_THROTTLING_STATE old_throttling_{};
+	bool throttling_changed_ = false;
+};
+#endif
+
+// @brief 非 Windows 平台的空守卫占位。
+struct no_settle_guard {};
+
+// @brief 构造当前线程的系统调优守卫，随作用域结束自动还原。
+inline auto initial_settle() noexcept {
+#if defined(_WIN32)
+	return thread_settle_guard{};
+#else
+	return no_settle_guard{};
+#endif
+}
+
+} // namespace timer_detail
+
+// @brief 统一计时器句柄：可持有超时或周期事件，支持跨类型重新赋值。
+export struct TimerHandle {
 	std::shared_ptr<TimerEvent> event;
 	// @brief 句柄当前是否有效。
 	[[nodiscard]] bool valid() const noexcept { return event != nullptr; }
+	// @brief 是否指向一次性超时事件。
+	[[nodiscard]] bool is_timeout() const noexcept { return event != nullptr && !event->is_interval; }
+	// @brief 是否指向周期事件。
+	[[nodiscard]] bool is_interval() const noexcept { return event != nullptr && event->is_interval; }
 };
 
-export using TimeoutHandle = TimerHandle<TimeoutTag>;
-export using IntervalHandle = TimerHandle<IntervalTag>;
+export using TimeoutHandle = TimerHandle;
+export using IntervalHandle = TimerHandle;
 
 // @brief 线程级定时器：后台线程按到期时间执行超时与周期任务。
 export class ThreadTimer {
 private:
-#if defined(_WIN32)
-	using zw_set_timer_resolution_fn = NTSTATUS(__stdcall*)(ULONG, BOOLEAN, PULONG);
-
-	// @brief 解析 ntdll 的 ZwSetTimerResolution 入口，失败返回空指针。
-	static zw_set_timer_resolution_fn zw_set_timer_resolution() noexcept {
-		static const auto fn = reinterpret_cast<zw_set_timer_resolution_fn>(
-			GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "ZwSetTimerResolution"));
-		return fn;
-	}
-
-	// @brief 进程定时器分辨率的 RAII 守卫：构造请求精度，析构恢复。
-	class timer_resolution_guard {
-	public:
-		explicit timer_resolution_guard(float milliseconds = 1.0f) noexcept {
-			const auto set_resolution = zw_set_timer_resolution();
-			if (!set_resolution) {
-				return;
-			}
-			resolution_100ns_ = static_cast<ULONG>(milliseconds * 10000.0f);
-			ULONG current = 0;
-			if (set_resolution(resolution_100ns_, TRUE, &current) >= 0) {
-				active_ = true;
-			}
-		}
-
-		~timer_resolution_guard() noexcept {
-			if (!active_) {
-				return;
-			}
-			const auto set_resolution = zw_set_timer_resolution();
-			if (set_resolution) {
-				ULONG current = 0;
-				(void)set_resolution(resolution_100ns_, FALSE, &current);
-			}
-		}
-
-		timer_resolution_guard(const timer_resolution_guard&) = delete;
-		timer_resolution_guard& operator=(const timer_resolution_guard&) = delete;
-		timer_resolution_guard(timer_resolution_guard&&) = delete;
-		timer_resolution_guard& operator=(timer_resolution_guard&&) = delete;
-
-	private:
-		ULONG resolution_100ns_ = 0;
-		bool active_ = false;
-	};
-
-	// @brief 工作线程调优的 RAII 守卫：析构时还原亲和性、优先级、功耗策略与分辨率。
-	class thread_settle_guard {
-	public:
-		thread_settle_guard() noexcept : resolution_(1.0f) {
-			HANDLE thread = GetCurrentThread();
-
-			DWORD_PTR process_mask = 0;
-			DWORD_PTR system_mask = 0;
-			if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)
-				&& process_mask != 0) {
-				DWORD_PTR desired = process_mask & ~static_cast<DWORD_PTR>(1);
-				if (desired == 0) {
-					desired = process_mask;
-				}
-				const DWORD_PTR old = SetThreadAffinityMask(thread, desired);
-				if (old != 0) {
-					old_affinity_mask_ = old;
-					affinity_changed_ = true;
-				}
-			}
-
-			const int old_priority = GetThreadPriority(thread);
-			if (old_priority != THREAD_PRIORITY_ERROR_RETURN
-				&& SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL)) {
-				old_priority_ = old_priority;
-				priority_changed_ = true;
-			}
-
-			old_throttling_.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-			if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-				&old_throttling_, sizeof(old_throttling_))) {
-				PROCESS_POWER_THROTTLING_STATE state{};
-				state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-				state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-				state.StateMask = 0;
-				if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-					&state, sizeof(state))) {
-					throttling_changed_ = true;
-				}
-			}
-		}
-
-		~thread_settle_guard() noexcept {
-			if (throttling_changed_) {
-				(void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-					&old_throttling_, sizeof(old_throttling_));
-			}
-			if (priority_changed_) {
-				(void)SetThreadPriority(GetCurrentThread(), old_priority_);
-			}
-			if (affinity_changed_) {
-				(void)SetThreadAffinityMask(GetCurrentThread(), old_affinity_mask_);
-			}
-		}
-
-		thread_settle_guard(const thread_settle_guard&) = delete;
-		thread_settle_guard& operator=(const thread_settle_guard&) = delete;
-		thread_settle_guard(thread_settle_guard&&) = delete;
-		thread_settle_guard& operator=(thread_settle_guard&&) = delete;
-
-	private:
-		timer_resolution_guard resolution_;
-		DWORD_PTR old_affinity_mask_ = 0;
-		bool affinity_changed_ = false;
-		int old_priority_ = THREAD_PRIORITY_NORMAL;
-		bool priority_changed_ = false;
-		PROCESS_POWER_THROTTLING_STATE old_throttling_{};
-		bool throttling_changed_ = false;
-	};
-#endif
-
-	// @brief 非 Windows 平台的空守卫占位。
-	struct no_settle_guard {};
-
-	// @brief 构造当前线程的系统调优守卫，随作用域结束自动还原。
-	inline static auto initial_settle() noexcept {
-#if defined(_WIN32)
-		return thread_settle_guard{};
-#else
-		return no_settle_guard{};
-#endif
-	}
-
 	struct Prop {
 		ConcurrentTimerQueue<std::shared_mutex> timer_queue;
 		WakeEvent worker_event;
@@ -368,7 +376,7 @@ private:
 
 	// @brief 工作线程主循环：守卫随线程存活，到期执行回调并按需重排。
 	static void worker_main(std::shared_ptr<Prop> p, std::stop_token st) {
-		[[maybe_unused]] auto settle = ThreadTimer::initial_settle();
+		[[maybe_unused]] auto settle = timer_detail::initial_settle();
 		p->initial();
 
 		while (!st.stop_requested()) {
@@ -453,8 +461,26 @@ public:
 		return IntervalHandle{ create_timer<DefaultDur>(true, std::forward<F>(f), time, std::forward<Args>(args)...) };
 	}
 
-	// @brief 取消超时任务并释放句柄所有权。
-	void clearTimeout(TimeoutHandle& handle) { cancel_timer(handle); }
-	// @brief 取消周期任务并释放句柄所有权。
-	void clearInterval(IntervalHandle& handle) { cancel_timer(handle); }
+	// @brief setInterval 的同义方法。
+	template<class DefaultDur = std::chrono::milliseconds, class TimeType, class F, class... Args>
+	IntervalHandle setTimerInterval(F&& f, TimeType time, Args&&... args) {
+		return setInterval<DefaultDur>(std::forward<F>(f), time, std::forward<Args>(args)...);
+	}
+
+	// @brief 只取消超时句柄；句柄实际指向周期事件时返回 false 并保持原状。
+	bool clearTimeout(TimerHandle& handle) {
+		if (!handle.is_timeout()) {
+			return false;
+		}
+		cancel_timer(handle);
+		return true;
+	}
+	// @brief 只取消周期句柄；句柄实际指向超时事件时返回 false 并保持原状。
+	bool clearInterval(TimerHandle& handle) {
+		if (!handle.is_interval()) {
+			return false;
+		}
+		cancel_timer(handle);
+		return true;
+	}
 };
