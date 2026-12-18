@@ -52,7 +52,7 @@ python tools/build.py --config RelWithDebInfo
 
 ```cmake
 # 宿主 CMakeLists.txt（放在 add_executable / add_library 之前）
-include(path/to/my-work/src/utils.cmake)
+include(path/to/utils/src/utils.cmake)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE utils_modules)
 ```
