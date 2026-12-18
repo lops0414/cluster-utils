@@ -12,9 +12,11 @@
 | `modules/utils.concurrency.hpp` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
 | `modules/utils.property.hpp` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
 | `modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
+| `modules/utils.timer.hpp` | 模块接口单元 `utils.timer`（线程级定时器：超时/周期任务、句柄取消；Windows 线程调优改为 RAII 守卫自动还原） |
 | `utils.cmake` | 外部项目可直接 `include()` 的入口：建 `utils_modules` 目标并把构建选项（`MPMC_REQUIRE_LOCK_FREE` / `-mcx16` / `/utf-8` 等）传播给宿主 |
 | `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
 | `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
+| `bench/timer_test.cpp` | `utils.timer` 冒烟用例与 `main` 启动点 |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
@@ -59,9 +61,9 @@ target_link_libraries(app PRIVATE utils_modules)
 ```
 
 之后 `main.cpp` 里 `import utils.aver; import utils.concurrency; import utils.property;
-import utils.console;` 即可使用。`utils.cmake` 负责：
+import utils.console; import utils.timer;` 即可使用。`utils.cmake` 负责：
 
-- 设置 `CMAKE_CXX_MODULE_STD ON`，并把四个 `.hpp` 显式声明为 `LANGUAGE CXX`
+- 设置 `CMAKE_CXX_MODULE_STD ON`，并把五个 `.hpp` 显式声明为 `LANGUAGE CXX`
   后放进 `FILE_SET CXX_MODULES`（默认扩展名表把 `.hpp` 当“头文件”不会编译）；
 - 把 16 字节 CAS 的硬依赖作为 `PUBLIC` / `INTERFACE` 选项传播给宿主：
   `MPMC_REQUIRE_LOCK_FREE`（退化即编译错误）、GCC/Clang 在 x86-64 上的 `-mcx16`、
@@ -73,6 +75,7 @@ import utils.console;` 即可使用。`utils.cmake` 负责：
 build/bin/check        # 12 项回归，全绿才好动性能
 build/bin/mpmc_test    # utils.concurrency 用例：队列 10 + 内存池 7 + 线程池 10
 build/bin/console_test # utils.console 冒烟用例（17 断言）
+build/bin/timer_test   # utils.timer 冒烟用例
 build/bin/bench_cost   # 代价基线（体积 / 写 / 读 / 订阅 / churn / 构造 / 队列）
 build/bin/bench_core   # 全接口压测
 build/bin/bench_race   # 并发（会起线程，约 5 s）

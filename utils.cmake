@@ -12,6 +12,7 @@
 #      import utils.concurrency;
 #      import utils.property;
 #      import utils.console;
+#      import utils.timer;
 #
 #  16 字节 CAS（cmpxchg16b）是硬依赖：
 #    * 编译选项挂在 utils_modules 的 PUBLIC / INTERFACE 上，链接它的宿主目标
@@ -38,6 +39,7 @@ set(_utils_modules_sources
 	"${_utils_modules_dir}/modules/utils.concurrency.hpp"
 	"${_utils_modules_dir}/modules/utils.property.hpp"
 	"${_utils_modules_dir}/modules/utils.console.hpp"
+	"${_utils_modules_dir}/modules/utils.timer.hpp"
 )
 # 接口单元沿用 .hpp 后缀：CMake 默认扩展名表把它当“头文件”而不调度编译，
 # 必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。

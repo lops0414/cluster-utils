@@ -19,7 +19,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-#  模块库：四个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console）
+#  模块库：五个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer）
 #  统一由根目录 utils.cmake 引入：外部项目可直接 include() 同一份配置，
 #  它会设置 CMAKE_CXX_MODULE_STD、把 .hpp 显式声明为 CXX 源，并把
 #  -mcx16 / MPMC_REQUIRE_LOCK_FREE / msvcrt 这些强依赖选项传给宿主。
@@ -55,3 +55,7 @@ target_link_libraries(mpmc_test PRIVATE utils_modules)
 # utils.console 冒烟用例 + main 启动点（验证导出模板 / 协程被 import 方实例化）。
 add_executable(console_test bench/console_test.cpp)
 target_link_libraries(console_test PRIVATE utils_modules)
+
+# utils.timer 冒烟用例 + main 启动点。
+add_executable(timer_test bench/timer_test.cpp)
+target_link_libraries(timer_test PRIVATE utils_modules)
