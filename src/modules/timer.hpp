@@ -1,4 +1,4 @@
-// @brief utils.timer —— 线程级定时器：超时/周期任务、句柄取消与 Windows 高精度设置。
+// @brief timer —— 线程级定时器：超时/周期任务、句柄取消与 Windows 高精度设置。
 module;
 
 #if defined(_WIN32)
@@ -11,11 +11,11 @@ module;
 #endif
 #endif
 
-export module utils.timer;
+export module timer;
 
 export import std;
-import utils.aver;
-import utils.console;
+import aver;
+import console;
 
 // @brief 定时队列条件出队的结果状态。
 export enum class TryPopStatus {

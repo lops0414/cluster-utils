@@ -9,7 +9,7 @@
 //  但同一台机器上「优化前 / 优化后」是同一条测量路径，可以比。
 // ============================================================================
 import std;
-import utils.property;
+import property;
 
 #include "bench_util.hpp"
 

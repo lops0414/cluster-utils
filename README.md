@@ -8,13 +8,13 @@
 
 | 模块 | 文件 | 作用 |
 | --- | --- | --- |
-| `utils.aver` | `src/modules/utils.aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
-| `utils.concurrency` | `src/modules/utils.concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`，以及跨平台 16 字节原子封装 `atomic16` |
-| `utils.property` | `src/modules/utils.property.hpp` | 跨线程响应式属性 `Property<T>` / `Property<T&>`：值或引用视图、订阅派发、生命周期令牌、帧合并与不可变快照跨线程读 |
-| `utils.console` | `src/modules/utils.console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
-| `utils.timer` | `src/modules/utils.timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
+| `aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
+| `concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`，以及跨平台 16 字节原子封装 `atomic16` |
+| `property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>` / `Property<T&>`：值或引用视图、订阅派发、生命周期令牌、帧合并与不可变快照跨线程读 |
+| `console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
+| `timer` | `src/modules/timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
 
-模块依赖：`utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`。
+模块依赖：`aver ← concurrency ← property ← console ← timer`。
 
 ## 快速开始
 
@@ -31,11 +31,11 @@ target_link_libraries(app PRIVATE utils_modules)
 `main.cpp` 中直接导入：
 
 ```cpp
-import utils.aver;
-import utils.concurrency;
-import utils.property;
-import utils.console;
-import utils.timer;
+import aver;
+import concurrency;
+import property;
+import console;
+import timer;
 ```
 
 `src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把五个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主。

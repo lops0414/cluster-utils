@@ -8,13 +8,13 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 
 | Module | File | Purpose |
 | --- | --- | --- |
-| `utils.aver` | `src/modules/utils.aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
-| `utils.concurrency` | `src/modules/utils.concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool`, and cross-platform 16-byte atomic wrapper `atomic16` |
-| `utils.property` | `src/modules/utils.property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
-| `utils.console` | `src/modules/utils.console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
-| `utils.timer` | `src/modules/utils.timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
+| `aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
+| `concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool`, and cross-platform 16-byte atomic wrapper `atomic16` |
+| `property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
+| `console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
+| `timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
 
-Dependency chain: `utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`.
+Dependency chain: `aver ← concurrency ← property ← console ← timer`.
 
 ## Quick Start
 
@@ -31,11 +31,11 @@ target_link_libraries(app PRIVATE utils_modules)
 Then in `main.cpp`:
 
 ```cpp
-import utils.aver;
-import utils.concurrency;
-import utils.property;
-import utils.console;
-import utils.timer;
+import aver;
+import concurrency;
+import property;
+import console;
+import timer;
 ```
 
 `src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the five `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.

@@ -1,5 +1,5 @@
-// @brief utils.console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
-export module utils.console;
+// @brief console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
+export module console;
 
 // @brief 文件流是否过滤 ANSI 转义码（可用编译定义覆盖）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
@@ -7,9 +7,9 @@ export module utils.console;
 #endif
 
 export import std;
-import utils.aver;
-import utils.property;
-import utils.concurrency;
+import aver;
+import property;
+import concurrency;
 
 namespace utils {
 
@@ -1404,7 +1404,7 @@ void test_console_ostream_format() {
 	std::ostringstream loc_os;
 	utils::console(loc_os, "loc {}", 7).wait();
 	const std::string loc_text = loc_os.str();
-	aver::verify(loc_text.find("utils.console.hpp:") != std::string::npos, "source_location 输出文件名与行号");
+	aver::verify(loc_text.find("console.hpp:") != std::string::npos, "source_location 输出文件名与行号");
 	aver::verify(loc_text.find("loc 7") != std::string::npos, "source_location 下消息完整");
 	log.source_location = false;
 

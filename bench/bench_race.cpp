@@ -6,7 +6,7 @@
 //   2) 多写者同时写同一个 Property 时，写者令牌 CAS 的争用代价。
 // ============================================================================
 import std;
-import utils.property;
+import property;
 
 #include "bench_util.hpp"
 

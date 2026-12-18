@@ -9,7 +9,7 @@
 //  不做跨平台比较。
 // ============================================================================
 import std;
-import utils.property;
+import property;
 
 #include "bench_util.hpp"
 
@@ -28,7 +28,7 @@ namespace {
 
 namespace {
 
-	// 这一段是 modules/utils.property.cppm 里 SnapshotValueSlot 的**复刻**，
+	// 这一段是 modules/property.hpp 里 SnapshotValueSlot 的**复刻**，
 	// 用来分开看"池命中"与"shared_ptr 控制块"各占多少。本地类不能有静态成员，
 	// 所以放在命名空间作用域。
 	struct ProbeNode {

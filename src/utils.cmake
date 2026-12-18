@@ -8,11 +8,11 @@
 #      target_link_libraries(app PRIVATE utils_modules)
 #
 #  main.cpp 里即可：
-#      import utils.aver;
-#      import utils.concurrency;
-#      import utils.property;
-#      import utils.console;
-#      import utils.timer;
+#      import aver;
+#      import concurrency;
+#      import property;
+#      import console;
+#      import timer;
 #
 #  16 字节 CAS（cmpxchg16b）是硬依赖：
 #    * 编译选项挂在 utils_modules 的 PUBLIC / INTERFACE 上，链接它的宿主目标
@@ -35,11 +35,11 @@ set(CMAKE_CXX_MODULE_STD ON)
 
 set(_utils_modules_dir "${CMAKE_CURRENT_LIST_DIR}")
 set(_utils_modules_sources
-	"${_utils_modules_dir}/modules/utils.aver.hpp"
-	"${_utils_modules_dir}/modules/utils.concurrency.hpp"
-	"${_utils_modules_dir}/modules/utils.property.hpp"
-	"${_utils_modules_dir}/modules/utils.console.hpp"
-	"${_utils_modules_dir}/modules/utils.timer.hpp"
+	"${_utils_modules_dir}/modules/aver.hpp"
+	"${_utils_modules_dir}/modules/concurrency.hpp"
+	"${_utils_modules_dir}/modules/property.hpp"
+	"${_utils_modules_dir}/modules/console.hpp"
+	"${_utils_modules_dir}/modules/timer.hpp"
 )
 # 接口单元沿用 .hpp 后缀：CMake 默认扩展名表把它当“头文件”而不调度编译，
 # 必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。
