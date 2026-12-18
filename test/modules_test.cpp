@@ -1,9 +1,9 @@
 import std;
-import aver;
-import concurrency;
-import property;
-import console;
-import timer;
+import utils.aver;
+import utils.concurrency;
+import utils.property;
+import utils.console;
+import utils.timer;
 
 int main() {
 	Test::aver_test::run();

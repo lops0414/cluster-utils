@@ -1,5 +1,5 @@
-// @brief console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
-export module console;
+// @brief utils.console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
+export module utils.console;
 
 // @brief 文件流是否过滤 ANSI 转义码（可用编译定义覆盖）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
@@ -7,9 +7,9 @@ export module console;
 #endif
 
 export import std;
-import aver;
-import property;
-import concurrency;
+import utils.aver;
+import utils.property;
+import utils.concurrency;
 
 namespace utils {
 

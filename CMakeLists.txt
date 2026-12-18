@@ -19,7 +19,7 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-#  模块库：五个接口单元（aver ← concurrency ← property ← console ← timer）
+#  模块库：五个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer）
 #  统一由 src/utils.cmake 引入：外部项目可直接 include() 同一份配置，
 #  它会设置 CMAKE_CXX_MODULE_STD、把 .hpp 显式声明为 CXX 源，并把
 #  -mcx16 / MPMC_REQUIRE_LOCK_FREE / msvcrt 这些强依赖选项传给宿主。

@@ -8,11 +8,11 @@
 #      target_link_libraries(app PRIVATE utils_modules)
 #
 #  main.cpp 里即可：
-#      import aver;
-#      import concurrency;
-#      import property;
-#      import console;
-#      import timer;
+#      import utils.aver;
+#      import utils.concurrency;
+#      import utils.property;
+#      import utils.console;
+#      import utils.timer;
 #
 #  16 字节 CAS（cmpxchg16b）是硬依赖：
 #    * 编译选项挂在 utils_modules 的 PUBLIC / INTERFACE 上，链接它的宿主目标

@@ -1,5 +1,5 @@
-// @brief aver —— 编译期/运行期断言设施。
-export module aver;
+// @brief utils.aver —— 编译期/运行期断言设施。
+export module utils.aver;
 
 export import std;
 

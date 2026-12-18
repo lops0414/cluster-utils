@@ -3,7 +3,7 @@
 //  每个用例都保证「条件成立」，不会触发 aver::verify 终止。
 // ============================================================================
 import std;
-import property;
+import utils.property;
 
 #include "bench_util.hpp"
 

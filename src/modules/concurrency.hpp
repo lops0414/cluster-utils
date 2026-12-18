@@ -1,5 +1,5 @@
-// @brief concurrency —— 双端无锁 MPMC 队列、PMR 内存池与线程池。
-export module concurrency;
+// @brief utils.concurrency —— 双端无锁 MPMC 队列、PMR 内存池与线程池。
+export module utils.concurrency;
 
 #if defined(_MSC_VER)
 extern "C" unsigned char _InterlockedCompareExchange128(
@@ -11,7 +11,7 @@ extern "C" void _mm_pause(void);
 #endif
 
 export import std;
-import aver;
+import utils.aver;
 
 export namespace common {
 

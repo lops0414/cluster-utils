@@ -9,7 +9,7 @@
 //  不做跨平台比较。
 // ============================================================================
 import std;
-import property;
+import utils.property;
 
 #include "bench_util.hpp"
 

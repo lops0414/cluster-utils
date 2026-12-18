@@ -1,10 +1,10 @@
-// @brief property —— 跨线程响应式属性：值/引用视图、订阅派发与帧合并。
-export module property;
+// @brief utils.property —— 跨线程响应式属性：值/引用视图、订阅派发与帧合并。
+export module utils.property;
 
 export import std;
 
-import aver;
-export import concurrency;
+import utils.aver;
+export import utils.concurrency;
 
 export namespace common {
 
