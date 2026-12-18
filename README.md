@@ -8,13 +8,13 @@
 
 | 路径 | 是什么 |
 | --- | --- |
-| `modules/utils.aver.hpp` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
-| `modules/utils.concurrency.hpp` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
-| `modules/utils.property.hpp` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
-| `modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
-| `modules/utils.timer.hpp` | 模块接口单元 `utils.timer`（线程级定时器：超时/周期任务、句柄取消；Windows 线程调优改为 RAII 守卫自动还原） |
-| `utils.cmake` | 外部项目可直接 `include()` 的入口：建 `utils_modules` 目标并把构建选项（`MPMC_REQUIRE_LOCK_FREE` / `-mcx16` / `/utf-8` 等）传播给宿主 |
-| `test/modules_test.cpp` | 唯一测试入口：汇总五个模块内置测试集（`Test::<module>::run()`）的 `main` 启动点；测试集位于各 `modules/*.hpp` 末尾，断言统一用 `aver::verify` |
+| `utils/modules/utils.aver.hpp` | 模块接口单元 `utils.aver`（断言设施，失败路径冷化） |
+| `utils/modules/utils.concurrency.hpp` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
+| `utils/modules/utils.property.hpp` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
+| `utils/modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
+| `utils/modules/utils.timer.hpp` | 模块接口单元 `utils.timer`（线程级定时器：超时/周期任务、句柄取消；Windows 线程调优改为 RAII 守卫自动还原） |
+| `utils/utils.cmake` | 外部项目可直接 `include()` 的入口：建 `utils_modules` 目标并把构建选项（`MPMC_REQUIRE_LOCK_FREE` / `-mcx16` / `/utf-8` 等）传播给宿主 |
+| `test/modules_test.cpp` | 唯一测试入口：汇总五个模块内置测试集（`Test::<module>::run()`）的 `main` 启动点；测试集位于各 `utils/modules/*.hpp` 末尾，断言统一用 `aver::verify` |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
 | `bench/bench_race.cpp` | 并发读扩展性 / 读失败率 / 写争用 / 帧提交 |
 | `bench/bench_cost.cpp` | **只测「代价」**：R63 为正确性付出去的 9 项回退 |
@@ -47,18 +47,18 @@ python tools/build.py --config RelWithDebInfo
    于是 `rc.exe` / `kernel32.lib` 全找不到 —— 这里按 `LAB_SDK` 手动补 INCLUDE/LIB/PATH；
 3. VS 自带的 `ninja.exe` 不在 vcvars 的 PATH 上，用绝对路径传给 CMake。
 
-模块封装在根目录 `utils.cmake` 里，本仓 `CMakeLists.txt` 直接 `include()` 它；
+模块封装在 `utils/utils.cmake` 里，本仓 `CMakeLists.txt` 直接 `include()` 它；
 其它项目也可在同一份配置里直接引用：
 
 ```cmake
 # 宿主 CMakeLists.txt（放在 add_executable / add_library 之前）
-include(path/to/my-work/utils.cmake)
+include(path/to/my-work/utils/utils.cmake)
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE utils_modules)
 ```
 
 之后 `main.cpp` 里 `import utils.aver; import utils.concurrency; import utils.property;
-import utils.console; import utils.timer;` 即可使用。`utils.cmake` 负责：
+import utils.console; import utils.timer;` 即可使用。`utils/utils.cmake` 负责：
 
 - 设置 `CMAKE_CXX_MODULE_STD ON`，并把五个 `.hpp` 显式声明为 `LANGUAGE CXX`
   后放进 `FILE_SET CXX_MODULES`（默认扩展名表把 `.hpp` 当“头文件”不会编译）；
@@ -152,7 +152,7 @@ R71 把 `mpmc_test.cpp` 收进模块 `utils.concurrency`：`mpmc_queue` 升级�
 `utils.property.hpp` 删除内联队列，改为 `export import utils.concurrency;`。
 机制说明见 `docs/COST-R71.md`，原始输出在 `results/msvc/r71-*.txt`。
 
-R72 把单文件版 console 归位成模块 `utils.console`（`modules/utils.console.hpp`，加入
+R72 把单文件版 console 归位成模块 `utils.console`（`utils/modules/utils.console.hpp`，加入
 `utils_modules` 文件集）：删掉内嵌的旧版单端 `mpmc_queue` 与 `mpmc_stats`，`hot_queue` /
 `replay_queue` 改用 `utils.concurrency` 的 `common::mpmc_queue`（`pop_chunk` / `pop_all`
 也走 `common::`）；七个配置项从"自带 getter/setter 的 Property"改成 `utils.property` 的
