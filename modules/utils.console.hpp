@@ -1,49 +1,15 @@
-// ============================================================================
-//  utils.console —— 异步、带格式化的统一控制台输出（R72：独立成模块）
-//
-//  规则：
-//    * 源码中一切“打印消息”必须走 utils::console，它自带 std::format 格式化，
-//      并通过后台打印 / 落盘 / 回放三条线程异步完成，不拖慢计算。
-//    * 所有 set_xxx / get_xxx 配置项一律由 common::Property 统一管理
-//      （来自 utils.property；形态是 Property<T&> 视图，getter/setter 转发到
-//      本模块内的原子存储）：
-//          utils::log().prefix          = "[bot] ";
-//          utils::log().cout_color      = "";
-//          utils::log().source_location = true;
-//          utils::log().memory_budget   = utils::usage<utils::mb>(64);
-//    * 队列不再内嵌：改用 utils.concurrency 的 common::mpmc_queue（双端无锁版）。
-//      本模块不再导出 mpmc_queue / mpmc_stats —— 它们统一住在 utils.concurrency。
-//    * 本文件是模块接口单元，不出现散落的 std 头文件。
-//    * 导出面只包含外部真正使用的名字：
-//          console(...) / log() / log_future / log_format /
-//          usage / unit / AsStream / async_print
-//      注意：AsStream 的 std::formatter 特化按语言规则不能 export（MSVC C7760），
-//      它留在模块净区；import 方 std::format 实例化时仍能匹配到该特化。
-//      其余实现（last_puller、sync_state_ptr、LogRecord、log_awaiter、
-//      promise_awaiter、wrap/vformat_to 等）全部留在模块内部，不导出，
-//      import 方不可见。
-// ============================================================================
-// ---------------------------------------------------------------------------
-//  编译期可选项：非控制台流（文件 / 字符串流）是否过滤 ANSI 转义码。
-//  默认 1 = 过滤：写进文件的 \033[0K、\033[93m 这类序列是阅读噪音。
-//  想保留（例如输出到支持 ANSI 的终端转发文件）时，在构建系统里定义
-//      UTILS_CONSOLE_STRIP_ANSI_FOR_FILE=0
-// ---------------------------------------------------------------------------
-
+// @brief utils.console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
 export module utils.console;
 
-// 模块声明之后的预处理指令才被 Clang 接受（模块声明必须在 TU 最前）。
+// @brief 文件流是否过滤 ANSI 转义码（可用编译定义覆盖）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
 #define UTILS_CONSOLE_STRIP_ANSI_FOR_FILE 1
 #endif
 
 export import std;
-import utils.property;     // common::Property / Property<T&> 视图
-import utils.concurrency;  // common::mpmc_queue / pop_chunk / pop_all
+import utils.property;
+import utils.concurrency;
 
-// 16 字节双字 CAS 的 MSVC 通道（sync_state_ptr 的侵入式状态池仍在用）。
-// 只声明原型 + #pragma intrinsic，不引入头文件；该声明不导出给模块使用者。
-// 只有 MSVC x64 分支会调到它（GCC / Clang 走 std::atomic 通道）。
 #if defined(_MSC_VER) && defined(_M_X64)
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchange_high,
@@ -51,25 +17,23 @@ extern "C" unsigned char _InterlockedCompareExchange128(
 #pragma intrinsic(_InterlockedCompareExchange128)
 #endif
 
-// ===========================================================================
-//  模块内部实现：以下名字均不导出（import 方不可见）。
-//  对外 API 只有显式标注 export 的少数声明。
-// ===========================================================================
 namespace utils {
 
-	// 文件流是否过滤 ANSI 转义码（编译期常量，默认 true）。
 	inline constexpr bool strip_ansi_for_file_stream =
 		(UTILS_CONSOLE_STRIP_ANSI_FOR_FILE != 0);
 
+	// @brief 按 1024 进制缩放容量数值。
 	template <std::size_t N, typename T>
 	constexpr T scale(T v) {
 		if constexpr (N == 0) return v;
 		else return scale<N - 1>(v * static_cast<T>(1024));
 	}
 
+	// @brief 容量单位。
 	export enum class unit { b, kb, mb, gb };
 	export using enum unit;
 
+	// @brief 把数值按指定单位换算成字节数。
 	export template <unit U, typename T>
 		requires std::is_arithmetic_v<T>
 	constexpr std::uint64_t usage(T v) {
@@ -92,6 +56,7 @@ namespace utils {
 		return std::format("[{:%Y-%m-%d %H:%M:%S}] ", zt);
 	}
 
+	// @brief 后台工作线程组：全部线程退出前执行最后一次 pull。
 	class last_puller : public std::enable_shared_from_this<last_puller> {
 	public:
 		using StopFunc = std::function<bool()>;
@@ -136,7 +101,7 @@ namespace utils {
 						self->puller_();
 					}
 					catch (...) {
-						// 吞掉扫尾异常，防止 terminate 崩溃
+
 					}
 				}
 				self->exit_latch_.count_down();
@@ -167,28 +132,23 @@ namespace utils {
 		PullFunc puller_;
 	};
 
-	// =================================================================
-	// 侵入式无锁状态复用节点
-	// =================================================================
+	// @brief 协程日志的同步状态节点（可侵入复用）。
 	struct log_sync_state {
-		std::atomic<void*> coro_handle{ nullptr };       // 已发布：可安全 resume
-		std::atomic<void*> pending_handle{ nullptr };    // await_suspend 记录，待包装层发布
-		std::atomic<bool> suspended{ false };            // 协程确实已挂起
+		std::atomic<void*> coro_handle{ nullptr };
+		std::atomic<void*> pending_handle{ nullptr };
+		std::atomic<bool> suspended{ false };
 		std::atomic<bool> printed{ false }, caller_waiting{ false };
 		std::size_t coro_frame_size = 0;
 		std::atomic<int> ref_count{ 0 };
 		log_sync_state* next = nullptr;
 	};
 
-	// =================================================================
-	// 侵入式智能指针：对象池与生命周期管理完全隐藏在类内部
-	// =================================================================
+	// @brief 侵入式智能指针：对象池与引用计数隐藏在内部。
 	class sync_state_ptr {
 	private:
 		class sync_state_pool {
 		private:
-			// 带标签的头指针：8 字节指针 + 8 字节标签，16 字节 CAS。
-			// 只有标签会随每次 push/pop 递增，从而消除 Treiber 栈的 ABA。
+
 			struct alignas(16) tagged_head {
 				log_sync_state* ptr{ nullptr };
 				std::uint64_t tag{ 0 };
@@ -241,8 +201,7 @@ namespace utils {
 				}
 
 			private:
-				// 显式初值：部分工具链（Clang + libstdc++ 模块）下
-				// std::atomic<T> 的默认构造约束对私有嵌套聚合类型会误判。
+
 				std::atomic<tagged_head> value_{ tagged_head{} };
 			};
 #endif
@@ -362,14 +321,12 @@ namespace utils {
 		}
 	};
 
-	// =================================================================
-	// 物理实体定义：置于队列成员之前，保障完整类型特征
-	// =================================================================
 	struct LogLocation {
 		std::string file_name, function_name;
 		std::uint32_t line = 0, column = 0;
 	};
 
+	// @brief 队列中的日志记录。
 	struct LogRecord {
 		std::uint64_t seq = 0;
 		std::ostream* os = nullptr;
@@ -430,10 +387,7 @@ namespace utils {
 		}
 	};
 
-	// 队列本身不再内嵌：hot_queue / replay_queue 直接用 utils.concurrency 的
-	// common::mpmc_queue（双端无锁、三平台 16B CAS 后端）。本文件只保留
-	// 与控制台相关的类型。
-
+	// @brief 协程 awaitable：等待后台打印完成。
 	struct log_awaiter {
 		sync_state_ptr state;
 
@@ -441,8 +395,6 @@ namespace utils {
 			return state->printed.load(std::memory_order_acquire);
 		}
 
-		// 只登记“已挂起”，绝不在这里 resume：
-		// 句柄由协程外的包装层在协程确实挂起之后再发布，恢复方据此 resume。
 		bool await_suspend(std::coroutine_handle<> h) noexcept {
 			if (state->printed.load(std::memory_order_acquire)) return false;
 			state->pending_handle.store(h.address(), std::memory_order_release);
@@ -453,9 +405,6 @@ namespace utils {
 		void await_resume() const noexcept {}
 	};
 
-	// =================================================================
-	// 协程内部适配器
-	// =================================================================
 	template <typename Promise>
 	struct promise_awaiter {
 		Promise* promise = nullptr;
@@ -467,6 +416,7 @@ namespace utils {
 		Promise* await_resume() noexcept { return promise; }
 	};
 
+	// @brief 异步日志句柄，可等待后台打印完成。
 	export class log_future {
 	public:
 		struct promise_type {
@@ -500,6 +450,7 @@ namespace utils {
 
 		[[nodiscard]] const sync_state_ptr& state() const noexcept { return m_state; }
 
+		// @brief 阻塞等待本条日志打印完成。
 		void wait() const {
 			if (m_state) {
 				m_state->caller_waiting.store(true, std::memory_order_release);
@@ -513,12 +464,9 @@ namespace utils {
 		sync_state_ptr m_state;
 	};
 
-	// 内部访问桥（不导出）：导出的 console() 需要触达 async_print 的非公开成员。
 	struct async_print_access;
 
-	// =================================================================
-	// 异步核心执行器：打印线程 + 落盘线程 + 回放线程
-	// =================================================================
+	// @brief 异步打印器：热队列入队、批量打印、超预算溢写并回放。
 	export class async_print : public std::enable_shared_from_this<async_print> {
 	private:
 		inline static std::atomic<std::uint64_t> seq_counter{ 0 };
@@ -591,10 +539,6 @@ namespace utils {
 			return 0;
 		}
 
-		// common::mpmc_queue 每个元素独占一个节点（双端版，16 字节对齐）：
-		//   data(T*) 8 + count(atomic<node_counter>) 8 + next(16B/16 对齐)
-		//   + prev(16B/16 对齐) + state(1) → 补齐到 64 字节。
-		// 作为水位数估算的固定开销。
 		static constexpr std::size_t queue_node_overhead = sizeof(void*) * 2 + 16 + 16 + 16;
 
 		static std::size_t calculate_record_footprint(const LogRecord& r, std::size_t coro_frame_sz) {
@@ -614,9 +558,6 @@ namespace utils {
 			batch.reserve(1024);
 		}
 
-		// 去掉 ANSI 转义序列：
-		//   CSI : ESC '[' 参数... 终止字节(0x40-0x7E)
-		//   其它: ESC + 一个字符
 		static void strip_ansi_sequences(std::string& text) {
 			if (text.find('\033') == std::string::npos) {
 				return;
@@ -656,13 +597,7 @@ namespace utils {
 		using PrefixFunc = std::string(*)();
 		using PostPrintFunc = void(*)();
 
-		// =================================================================
-		// 统一配置面：全部由 common::Property 管理（utils.property）
-		// 形态为 Property<T&> 视图：读走 getter、写走 setter，直接操作这里的
-		// 原子存储，读写在多线程下安全。
-		// =================================================================
-
-		// 静态前缀，例如 "[bot] "。
+		// @brief 静态前缀。
 		common::Property<std::string&> prefix{
 			[this] {
 				const auto sp = static_prefix_.load(std::memory_order_acquire);
@@ -673,13 +608,13 @@ namespace utils {
 			}
 		};
 
-		// 动态前缀回调，优先于 prefix。
+		// @brief 动态前缀回调（优先于静态前缀）。
 		common::Property<PrefixFunc&> prefix_callback{
 			[this] { return prefix_func_.load(std::memory_order_acquire); },
 			[this](const PrefixFunc& v) { prefix_func_.store(v, std::memory_order_release); }
 		};
 
-		// std::cout 颜色（ANSI 转义），空串表示不着色。
+		// @brief std::cout 颜色转义序列。
 		common::Property<std::string&> cout_color{
 			[this] {
 				const auto sp = cout_color_.load(std::memory_order_acquire);
@@ -690,7 +625,7 @@ namespace utils {
 			}
 		};
 
-		// std::cerr 颜色（ANSI 转义）。
+		// @brief std::cerr 颜色转义序列。
 		common::Property<std::string&> cerr_color{
 			[this] {
 				const auto sp = cerr_color_.load(std::memory_order_acquire);
@@ -701,19 +636,19 @@ namespace utils {
 			}
 		};
 
-		// 是否在每条日志前打印 [文件:行:列 函数]。
+		// @brief 是否打印源码位置前缀。
 		common::Property<bool&> source_location{
 			[this] { return print_source_location_.load(std::memory_order_acquire); },
 			[this](const bool& v) { print_source_location_.store(v, std::memory_order_release); }
 		};
 
-		// 每条消息落屏后的回调（可用于进度条等）。
+		// @brief 每条日志打印后的回调。
 		common::Property<PostPrintFunc&> post_print{
 			[this] { return post_print_func_.load(std::memory_order_acquire); },
 			[this](const PostPrintFunc& v) { post_print_func_.store(v, std::memory_order_release); }
 		};
 
-		// 异步打印的内存预算（字节），写入即重算水位线。
+		// @brief 内存预算（字节），超限触发溢写。
 		common::Property<std::uint64_t&> memory_budget{
 			[this] { return memory_budget_.load(std::memory_order_acquire); },
 			[this](const std::uint64_t& v) { update_watermarks_from_budget(v); }
@@ -739,6 +674,7 @@ namespace utils {
 
 	public:
 
+		// @brief 全局单例，首次访问时启动后台线程。
 		static async_print& get() {
 			static instance_holder holder = []() {
 				auto p = std::shared_ptr<async_print>(new async_print(), &async_print::deleter);
@@ -978,24 +914,21 @@ namespace utils {
 			}
 
 			if (!disk_batch.empty()) {
-				// 1. 内存内预序列化：无锁高速组包
+
 				std::vector<char> ram_buf;
 				ram_buf.reserve(65536);
 				std::uint32_t count = static_cast<std::uint32_t>(disk_batch.size());
 				append_to_buf(ram_buf, &count, sizeof(count));
 				for (const auto& r : disk_batch) serialize_record_to_memory(ram_buf, r);
 
-				// 2. 标记活跃写计数，避开文件重置窗口
 				active_writers.fetch_add(1, std::memory_order_acq_rel);
 				while (reset_in_progress.load(std::memory_order_acquire)) {
 					std::this_thread::yield();
 				}
 
-				// 3. 原子预留绝对文件偏移
 				std::uint64_t payload_size = ram_buf.size();
 				std::uint64_t my_offset = file_write_pos.fetch_add(payload_size, std::memory_order_acq_rel);
 
-				// 4. 打开独立物理流并直接 seek 写入，不阻塞回放线程
 				std::fstream out(spill_filename, std::ios::in | std::ios::out | std::ios::binary);
 				if (!out) {
 					std::ofstream create_file(spill_filename, std::ios::binary | std::ios::out);
@@ -1010,7 +943,6 @@ namespace utils {
 					out.close();
 				}
 
-				// 5. 单调递增提交写位置
 				while (committed_write_pos.load(std::memory_order_acquire) != my_offset) {
 					std::this_thread::yield();
 				}
@@ -1041,7 +973,6 @@ namespace utils {
 				return false;
 			}
 
-			// 无锁独立读流，只读取已提交区间
 			std::ifstream in(spill_filename, std::ios::binary);
 			if (!in) return false;
 
@@ -1084,7 +1015,6 @@ namespace utils {
 			return true;
 		}
 
-		// 安全清理并重置单文件空间
 		void try_recycle_spill_file() {
 			if (file_read_pos.load(std::memory_order_acquire) >= committed_write_pos.load(std::memory_order_acquire)
 				&& file_write_pos.load(std::memory_order_acquire) == committed_write_pos.load(std::memory_order_acquire)
@@ -1145,7 +1075,7 @@ namespace utils {
 					}
 					buf.append(item.message);
 					if (use_color) buf.append(reset);
-					// 非控制台流（文件 / 字符串流）默认过滤 ANSI，避免日志文件里充满转义码。
+
 					if constexpr (strip_ansi_for_file_stream) {
 						const bool is_console_stream = (target_os == &std::cout) || (target_os == &std::cerr);
 						if (!is_console_stream) {
@@ -1239,14 +1169,12 @@ namespace utils {
 			reorder_and_output(remaining);
 		}
 
-		// 双端无锁队列（utils.concurrency）——不再内嵌旧版单端队列
 		common::mpmc_queue<LogRecord> hot_queue, replay_queue;
 		utils::lock_free_pid pid_controller;
 		std::atomic<int> work_available{ 0 }, spill_needed{ 0 }, replay_needed{ 0 };
 		std::shared_ptr<last_puller> crew_;
 		std::vector<LogRecord> batch;
 
-		// 文件读写物理双工控制协议原子量
 		std::atomic<std::uint64_t> file_write_pos{ 0 }, committed_write_pos{ 0 }, file_read_pos{ 0 };
 		std::atomic<int> active_writers{ 0 };
 		std::atomic<bool> reset_in_progress{ false };
@@ -1266,7 +1194,6 @@ namespace utils {
 		std::uint64_t next_print_seq{ 0 };
 	};
 
-	// 内部访问桥：不导出，仅供模块内的 console() 使用。
 	struct async_print_access {
 		static log_awaiter enqueue(async_print& self, std::ostream* os, std::source_location loc,
 			std::string msg, sync_state_ptr sync_state) {
@@ -1274,17 +1201,15 @@ namespace utils {
 		}
 	};
 
-	// 全局唯一控制台实例；配置通过 Property 访问。
+	// @brief 获取全局异步打印器。
 	export inline async_print& log() { return async_print::get(); }
 
-	// 把“只有 operator<< 的类型”包一层，供 std::format 使用。
+	// @brief 把仅有 operator<< 的类型适配为可被 std::format 格式化。
 	export template <class T>
 	struct AsStream {
 		const T& v;
 	};
 
-	// 有 std::formatter 的值原样交给 std::format；只有 operator<< 的值包成
-	// AsStream（其 formatter 特化见文件末尾），从而也能用 std::format 输出。
 	template <class T>
 	decltype(auto) wrap(const T& arg) {
 		if constexpr (requires { std::formatter<std::remove_cvref_t<T>, char>(); }) return arg;
@@ -1294,6 +1219,7 @@ namespace utils {
 	template <class... Args>
 	using mapped_string = std::basic_format_string<char, decltype(wrap(std::declval<Args>()))...>;
 
+	// @brief 格式串与源码位置打包，供 console 延迟格式化。
 	export struct log_format {
 		std::string_view fmt;
 		std::source_location loc;
@@ -1317,10 +1243,8 @@ namespace utils {
 			}(fmt, wrap(args)...);
 	}
 
-	// 在协程返回（即已挂起）之后发布句柄；发布后若打印已完成，则本线程安全 resume。
 	inline void publish_suspension(log_future& future);
 
-	// 空消息版本（只带 source_location）。
 	inline log_future log_coro_empty(std::ostream* os, std::source_location loc) {
 		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
 		(void)async_print_access::enqueue(
@@ -1329,7 +1253,6 @@ namespace utils {
 		co_await log_awaiter{ sync_state_ptr(promise->state) };
 	}
 
-	// 包装层：调用协程本体，拿到 future 后再发布挂起句柄。
 	template <typename... Args>
 	log_future log_coro(std::ostream* os, log_format fl, Args&&... args) {
 		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
@@ -1340,6 +1263,7 @@ namespace utils {
 		co_await log_awaiter{ sync_state_ptr(promise->state) };
 	}
 
+	// @brief 向指定流异步格式化打印。
 	export template <typename... Args>
 	log_future console(std::ostream& os, log_format fl, Args&&... args) {
 		log_future future = log_coro(&os, fl, std::forward<Args>(args)...);
@@ -1347,6 +1271,7 @@ namespace utils {
 		return future;
 	}
 
+	// @brief 向 std::cout 异步格式化打印。
 	export template <class... Args>
 	log_future console(log_format fl, Args&&... args) {
 		log_future future = log_coro(&std::cout, fl, std::forward<Args>(args)...);
@@ -1354,12 +1279,14 @@ namespace utils {
 		return future;
 	}
 
+	// @brief 向 std::cout 异步打印空消息。
 	export inline log_future console(std::source_location loc = std::source_location::current()) {
 		log_future future = log_coro_empty(&std::cout, loc);
 		publish_suspension(future);
 		return future;
 	}
 
+	// @brief 向指定流异步打印空消息。
 	export inline log_future console(std::ostream& os, std::source_location loc = std::source_location::current()) {
 		log_future future = log_coro_empty(&os, loc);
 		publish_suspension(future);

@@ -104,15 +104,24 @@ int main() {
 def extract_queue_source() -> str:
     """把 mpmc_queue 那一段（含 queue_detail / mpmc_stats / 双端 / pop_chunk）从模块里抠出来。
 
-    模块里用 [queue-section:begin] / [queue-section:end] 显式标出边界，
+    以 `export namespace common {` 与 `class mpmc_pool_resource` 为结构边界，
     队列后面的 PMR 内存池与线程池不属于 16B CAS 验证范围。
     """
     text = MODULE.read_text(encoding="utf-8")
-    start = text.index("// [queue-section:begin]")
-    end = text.index("// [queue-section:end]", start)
-    body = text[start:end]
+    ns = text.index("export namespace common {")
+    start = text.index("{", ns) + 1
+    pool_pos = text.index("class mpmc_pool_resource", start)
+    end = text.rfind("\n", start, pool_pos) + 1
+    while end > start:
+        prev_start = text.rfind("\n", start, end - 1) + 1
+        if not text[prev_start:end - 1].lstrip().startswith("// @brief"):
+            break
+        end = prev_start
+    body = text[start:end].rstrip()
     if "class mpmc_queue" not in body or "pop_tail" not in body:
         raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue / pop_tail")
+    if "thread_pool" in body or "mpmc_pool_resource" in body:
+        raise SystemExit("[verify] 抽取失败：边界带进了内存池/线程池")
     return body
 
 

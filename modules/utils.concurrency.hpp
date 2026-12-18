@@ -1,45 +1,6 @@
-// ============================================================================
-//  utils.concurrency —— 无锁 MPMC 双端队列 / PMR 内存池 / 线程池（R71）
-//
-//  内容（全部导出在 namespace common 下）：
-//    · mpmc_queue<T>          双端无锁队列：pop() 推出（FIFO） / pop_tail() 窃取（LIFO）
-//    · mpmc_stats             节点存活/创建计数 + 16B CAS 后端名（编译期常量）
-//    · pop_chunk / pop_all    批量出队辅助
-//    · mpmc_pool_resource     基于 mpmc_queue 的 PMR 内存池（unsynchronized_pool_resource）
-//    · thread_pool            单共享任务队列，推出/窃取双调度路径，C++20 同步设施
-//    · thread_pool_detail::task  轻量 move-only 类型擦除任务（64B SBO）
-//
-//  来源：mpmc_test.cpp（单文件真源：队列 10 + 内存池 7 + 线程池 10 用例）。
-//  作为模块接口单元，库代码住在这里，用例与 main 拆到 bench/mpmc_test.cpp。
-//
-//  mpmc_queue 相对 R70 的算法升级（R71 接入）：
-//    · 双端：新增 pop_tail()，从 tail 端窃取最新元素并把前驱节点原地改造成
-//      新 tail 哨兵，不产生尾端墓碑；pop() 仍是 head 端 FIFO 推出。
-//    · 槽位状态机扩展为 empty / writing / filled / linking / taken_head /
-//      taken_tail / retiring 七态；push 用「独占 linking 段」链接后继并推进 tail。
-//    · counted_node_ptr 增加 32 位 tag（每次槽替换 +1），识别 tail 槽
-//      P -> T -> P 的指针 ABA；node_counter 扩为 internal 56 + external 8。
-//    · 引用计数只经 RAII 守卫（node_pin / slot_lease）增减，退出时原位归还
-//      external_count，不残留 pin token。
-//    · pop() 对「在途写入（writing / filled 但 tail 未推进）」自旋等待，
-//      只在真空（head == tail 且槽为 empty）时返回 nullptr；pop_tail() 不等待。
-//    · 新增测试缝 mpmc_set_push_hook / mpmc_set_slot_hooks（生产路径默认 nullptr，
-//      仅一个 relaxed load），用于确定性复现等待窗口与伪空。
-//
-//  16 字节 CAS 的三条通道（R70 冻结，原样迁入；算法零改动）：
-//    · MSVC x64：_InterlockedCompareExchange128 + #pragma intrinsic，
-//      每次 load / CAS 都是单条 lock cmpxchg16b（MSVC 的 std::atomic<16B> 走自旋锁）
-//    · GCC：__sync 系列（__int128 承载），__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 把关；
-//      std::atomic / __atomic 对 16 字节一律落到 libatomic 的带锁实现
-//    · Clang：std::atomic<counted_node_ptr>，-mcx16 / -march=x86-64-v2 以上内联
-//    · is_lock_free() 是编译期常量；MPMC_REQUIRE_LOCK_FREE 把退化变成编译错误
+// @brief utils.concurrency —— 双端无锁 MPMC 队列、PMR 内存池与线程池。
 export module utils.concurrency;
 
-// 16 字节 CAS 与 pause 指令的内建声明：不走 <intrin.h>，自己声明 + #pragma intrinsic，
-// 免得往全局模块片段里塞系统头（会改变模块里 thread_local 析构注册的发射方式）。
-// 只有 MSVC 分支会调到它们；GCC / Clang 走各自的 __sync / std::atomic / 内建。
-// 必须放在 export module 之后：Clang 要求模块声明出现在 TU 最前（注释除外），
-// 且 MSVC 的全局模块片段里也不该出现 extern "C" intrinsic 声明（C5202/C5201）。
 #if defined(_MSC_VER)
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
@@ -53,10 +14,7 @@ export import std;
 
 export namespace common {
 
-	// [queue-section:begin]
-	// =====================================================================
-	//  无锁 MPMC 双端队列
-	// =====================================================================
+	// @brief 队列内部计数、自旋让步与测试缝 hook。
 	namespace queue_detail {
 
 		inline std::atomic<long> g_live_nodes{ 0 };
@@ -64,23 +22,17 @@ export namespace common {
 
 		using push_hook = void (*)();
 
-		// 仅在 push 读 tail 之后插入（复现 ABA / 等待窗口用）；正常运行为 nullptr
 		inline std::atomic<push_hook> g_push_hook{ nullptr };
 
-		// 测试缝：分别在「生产者已认领槽位(writing)、尚未落盘」与「已 filled、
-		// tail 尚未推进」两个窗口内被调用，用于确定性复现 pop() 的等待窗口。
-		// 生产路径默认为 nullptr，只有一个 relaxed load。
 		inline std::atomic<push_hook> g_writing_hook{ nullptr };
 		inline std::atomic<push_hook> g_filled_hook{ nullptr };
 
-		// 仅用于 TSan 实验 / 诊断：保留所有节点，排除"分配器地址复用"造成的噪声
 #if defined(MPMC_KEEP_NODES)
 		inline constexpr bool keep_nodes = true;
 #else
 		inline constexpr bool keep_nodes = false;
 #endif
 
-		// 自旋等待时的 CPU 让步指令
 		inline void cpu_relax() noexcept {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 			_mm_pause();
@@ -92,18 +44,15 @@ export namespace common {
 		}
 	}
 
-	// 节点生命周期诊断（全局计数，验证用）
+	// @brief MPMC 队列的编译期后端信息与节点生命周期统计。
 	struct mpmc_stats {
-		// 本平台是否走 MSVC 的 lock cmpxchg16b 内建指令通道
+
 #if defined(_MSC_VER) && defined(_M_X64)
 		static constexpr bool uses_cmpxchg16b_intrinsic = true;
 #else
 		static constexpr bool uses_cmpxchg16b_intrinsic = false;
 #endif
 
-		// 16 字节 CAS 实际走的是哪条通道（R70）。编译期常量，供启动日志打印：
-		// 三大工具链各有各的最优路径，把"现在走的是哪条"摆在日志里，
-		// 换平台时退化会当场看得见。
 		[[nodiscard]] static constexpr const char* atomic_backend() noexcept {
 #if defined(_MSC_VER) && defined(_M_X64)
 			return "MSVC intrinsic (lock cmpxchg16b)";
@@ -123,27 +72,28 @@ export namespace common {
 		}
 	};
 
-	// 在 push 读完 tail 之后插入一个回调（复现工具用）
+	// @brief 测试缝：在 push 读取 tail 后插入回调。
 	inline void mpmc_set_push_hook(queue_detail::push_hook fn) noexcept {
 		queue_detail::g_push_hook.store(fn, std::memory_order_relaxed);
 	}
 
-	// 仅测试用：hook 为空表示该窗口不注入
+	// @brief 测试缝：在槽位 writing / filled 窗口插入回调。
 	inline void mpmc_set_slot_hooks(queue_detail::push_hook after_writing,
 		queue_detail::push_hook after_filled) noexcept {
 		queue_detail::g_writing_hook.store(after_writing, std::memory_order_relaxed);
 		queue_detail::g_filled_hook.store(after_filled, std::memory_order_relaxed);
 	}
 
+	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
 	template <typename T>
 	class mpmc_queue {
 	private:
 		struct node;
 
+		// @brief 带 32 位槽位 tag 的 16 字节 CAS 节点指针，用于识别 ABA。
 		struct alignas(16) counted_node_ptr {
 			int external_count{ 0 };
-			// 槽位代号：每次槽被替换时 +1，用于识别 pin 是否已被别人扫走（tail 槽会
-			// 因 pop_tail 把前驱改造成新哨兵而出现 P -> T -> P 的指针 ABA）。
+
 			std::uint32_t tag{ 0 };
 			node* ptr{ nullptr };
 		};
@@ -207,7 +157,7 @@ export namespace common {
 			alignas(16) mutable counted_node_ptr value_{};
 		};
 #elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
-		// GCC：__atomic/std::atomic 对 16 字节一律走 libatomic，仅 __sync 能内联 cmpxchg16b
+
 		class counted_node_ptr_atomic {
 		public:
 			static constexpr bool is_always_lock_free = true;
@@ -280,31 +230,31 @@ export namespace common {
 #endif
 
 		struct node_counter {
-			// 原算法是 30+2 bit：external_counters 只有 2 bit（最多 3 个槽位引用）。
-			// 双端队列里多个生产者会并发为各自的新节点登记 prev 引用，瞬时外部引用
-			// 数可能超过 3；改为 56+8 bit。
+
 			std::uint64_t internal_count : 56 { 0 };
 			std::uint64_t external_counters : 8 { 0 };
 		};
 
+		// @brief 槽位七态状态机。
 		enum class slot_state : std::uint8_t {
-			empty,      // 空槽，可被 push 认领
-			writing,    // 生产者已认领槽位，数据尚未落盘
-			filled,     // 数据已提交（可能 tail 尚未推进 / 等待链接后继）
-			linking,    // 已提交并独占「链接后继 + 推进 tail」阶段
-			taken_head, // 被 head 端 pop() 认领（等待/帮助推进 head）
-			taken_tail, // 被 tail 端 pop_tail() 认领（正在改造成新 tail 哨兵）
-			retiring,   // tail 哨兵被 pop_tail() 独占，准备退役
+			empty,
+			writing,
+			filled,
+			linking,
+			taken_head,
+			taken_tail,
+			retiring,
 		};
 
 		class node_pin;
 		class slot_lease;
 
+		// @brief 队列节点：数据指针、前后槽位与状态。
 		struct node {
 			std::atomic<T*> data{ nullptr };
 			std::atomic<node_counter> count{ node_counter{ 0, 2 } };
 			counted_node_ptr_atomic next;
-			counted_node_ptr_atomic prev;   // 链上前驱（带一份计数引用）
+			counted_node_ptr_atomic prev;
 			std::atomic<slot_state> state{ slot_state::empty };
 
 			node() noexcept {
@@ -317,7 +267,7 @@ export namespace common {
 				queue_detail::g_live_nodes.fetch_sub(1, std::memory_order_relaxed);
 			}
 		private:
-			friend class node_pin;      // 引用计数只能经由 RAII 守卫增减
+			friend class node_pin;
 			friend class slot_lease;
 			void release_ref() noexcept {
 				node_counter old_counter = count.load(std::memory_order_relaxed);
@@ -371,7 +321,6 @@ export namespace common {
 			}
 		}
 
-		// 给节点的 external_counters 增减一份「槽位基线引用」
 		static void add_external_counter_ref(node* n) noexcept {
 			node_counter old_counter = n->count.load(std::memory_order_relaxed);
 			node_counter new_counter;
@@ -397,9 +346,7 @@ export namespace common {
 			}
 		}
 
-		// -----------------------------------------------------------------
-		// node_pin —— 槽位 pin 守卫（沿用原算法语义 + tag 识别 ABA）
-		// -----------------------------------------------------------------
+		// @brief 节点引用 pin：保护 head/tail 槽免于回收并支持重绑定。
 		class node_pin {
 		public:
 			explicit node_pin(counted_node_ptr_atomic& slot) noexcept : slot_(&slot) {
@@ -419,9 +366,6 @@ export namespace common {
 			node* operator->() const noexcept { return pinned_; }
 			[[nodiscard]] counted_node_ptr& value() noexcept { return value_; }
 
-			// 用无 pin 的 desired 值替换槽。成功时本 pin 的 token 随 CAS 被扫走，
-			// 被替换出的值（含本 pin 与并发 pin）写入 out_old，由调用方结算
-			// free_external_counter；失败（槽已被别的 CAS 换代）则归还本 pin 并返回 false。
 			bool cas_replace(counted_node_ptr_atomic& slot, node* new_ptr,
 				counted_node_ptr& out_old) noexcept {
 				counted_node_ptr expected = value_;
@@ -435,25 +379,22 @@ export namespace common {
 						return true;
 					}
 					if (expected.ptr != pinned_ || expected.tag != pinned_tag_) {
-						// 槽已被替换：本 pin 已被折算进 internal_count，直接归还
+
 						if (node* const p = std::exchange(pinned_, nullptr)) {
 							p->release_ref();
 						}
 						return false;
 					}
-					// 同一代仅 ec 变化（并发 pin/unpin）：expected 已刷新且仍含本 pin，重试
+
 				}
 			}
 
-			// 槽位是否已经换代（被别的 CAS 替换）：调用方据此决定是否重绑，
-			// 避免每次重试都重新 pin/unpin（共享槽上的 2 次 CAS）。
 			[[nodiscard]] bool stale() const noexcept {
 				if (pinned_ == nullptr) return true;
 				counted_node_ptr v = slot_->load(std::memory_order_acquire);
 				return v.ptr != pinned_ || v.tag != pinned_tag_;
 			}
 
-			// 先归还本 pin（换代则自动折算为 release_ref），再 pin 住槽位当前代。
 			void rebind() noexcept {
 				abandon();
 				value_ = slot_->load(std::memory_order_acquire);
@@ -462,11 +403,6 @@ export namespace common {
 				pinned_tag_ = value_.tag;
 			}
 
-			// 放弃 pin：若槽仍是同一代（ptr + tag 未变），原位把 ec 减回去，token 不残留；
-			// 若槽已被替换（tag 换代），说明本 pin 已被对方的 free_external_counter
-			// 折算进 internal_count，只需 release_ref 抵消。
-			// 旧实现无条件 release_ref，会把 token 留在槽里（ec 单调上涨、internal_count
-			// 临时下溢），空队列反复 poll 时计数会无界漂移，直到下一次槽替换才被折算平。
 			void abandon() noexcept {
 				if (node* const p = std::exchange(pinned_, nullptr)) {
 					for (;;) {
@@ -492,9 +428,7 @@ export namespace common {
 			std::uint32_t pinned_tag_{ 0 };
 		};
 
-		// -----------------------------------------------------------------
-		// slot_lease —— prev 槽的精确 pin：退出时原位归还 ec，不残留 token
-		// -----------------------------------------------------------------
+		// @brief 前驱槽租约：临时占用节点并在销毁时归还引用。
 		class slot_lease {
 		public:
 			explicit slot_lease(counted_node_ptr_atomic& slot) noexcept : slot_(&slot) {
@@ -528,7 +462,7 @@ export namespace common {
 					for (;;) {
 						counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 						if (v.ptr != t || v.tag != tag_) {
-							// 槽已被替换/清空：我们的 pin token 已被对方折算进 internal_count
+
 							t->release_ref();
 							break;
 						}
@@ -545,7 +479,6 @@ export namespace common {
 				target_ = nullptr;
 			}
 
-			// 把槽从 expected_ptr 清成 null，并释放槽里那份基线引用（并发 pin 会被折算）。
 			static void clear(counted_node_ptr_atomic& slot, node* expected_ptr) noexcept {
 				for (;;) {
 					counted_node_ptr v = slot.load(std::memory_order_acquire);
@@ -581,7 +514,6 @@ export namespace common {
 			std::uint32_t tag_{ 0 };
 		};
 
-		// 给尚未发布的节点 q 设置 prev -> p（带引用计数登记）
 		static void prepare_new_prev(node* q, node* p) noexcept {
 			add_external_counter_ref(p);
 			q->prev.store(make_slot(p, 1, 1), std::memory_order_release);
@@ -595,7 +527,6 @@ export namespace common {
 			else std::this_thread::yield();
 		}
 
-		// 仅当 tail 仍指向 current 时把它推进到 next（fresh pin，带 tag 校验）
 		void advance_tail_from(node* current, node* next) noexcept {
 			for (;;) {
 				node_pin pin(tail);
@@ -608,15 +539,10 @@ export namespace common {
 					free_external_counter(old_tail);
 					return;
 				}
-				// 槽已被替换（pin 已在 cas_replace 内归还）：重新观察 tail
+
 			}
 		}
 
-		// 独占 ptr 的 linking 阶段：确保 ptr->next 存在（必要时链接预先分配好的 candidate），
-		// 并把 tail 从 ptr 推进到后继；完成后把 ptr 恢复为 filled。
-		// candidate 由调用方在进入 linking 独占段之前分配好：
-		//   - 链接成功：所有权移交队列，返回 nullptr；
-		//   - ptr->next 已存在（无需链接）：撤销 prev 登记，原样返回 candidate 供复用。
 		node* finish_linking(node* ptr, node* candidate) noexcept {
 			prepare_new_prev(candidate, ptr);
 			counted_node_ptr slot_val = ptr->next.load(std::memory_order_acquire);
@@ -649,6 +575,7 @@ export namespace common {
 		std::atomic<std::int64_t> m_size{ 0 };
 
 	public:
+		// @brief 16 字节 CAS 是否编译期无锁。
 		[[nodiscard]] static constexpr bool is_lock_free() noexcept {
 			return counted_node_ptr_atomic::is_always_lock_free;
 		}
@@ -669,13 +596,14 @@ export namespace common {
 			}
 		}
 
+		// @brief 从 tail 端压入一个元素。
 		template <typename U>
 			requires std::constructible_from<T, U&&>
 		void push(U&& value) {
 			std::unique_ptr<T> new_data = std::make_unique<T>(std::forward<U>(value));
-			std::unique_ptr<node> spare;        // 后继节点：独占段外预分配，跨重试复用
+			std::unique_ptr<node> spare;
 			unsigned spins = 0;
-			node_pin tail_pin(tail);            // pin 跨重试复用，仅槽位换代时才重绑
+			node_pin tail_pin(tail);
 			for (;;) {
 				if (auto hook = queue_detail::g_push_hook.load(std::memory_order_relaxed)) {
 					hook();
@@ -694,9 +622,7 @@ export namespace common {
 					if (auto hook = queue_detail::g_filled_hook.load(std::memory_order_relaxed)) {
 						hook();
 					}
-					// 抢到「链接后继 + 推进 tail」的独占权；若填好的槽已被 pop/pop_tail
-					// 取走（state 已离开 filled），元素所有权已经交给消费者，直接结束。
-					// 后继节点在进入 linking 独占段之前分配，缩短独占窗口。
+
 					if (!spare) spare.reset(new node);
 					slot_state link_expected = slot_state::filled;
 					if (!ptr->state.compare_exchange_strong(
@@ -706,21 +632,19 @@ export namespace common {
 						return;
 					}
 					if (finish_linking(ptr, spare.get()) == nullptr) {
-						spare.release();            // 链接成功：所有权移交队列
+						spare.release();
 					}
 					new_data.release();
 					return;
 				}
 
 				if (expected == slot_state::writing) {
-					// 写入窗口：tail 不可能离开 ptr（推进 tail 必先经过 filled/linking），
-					// 只需便宜地轮询 state，不做 16B 槽位读（GCC 下是 lock cmpxchg16b）。
+
 					spin_backoff(spins);
 					continue;
 				}
 				if (expected == slot_state::linking) {
-					// 独占者正在链接后继；多数时间只轮询 state。独占者可能已推进 tail
-					// 但尚未把 ptr 恢复 filled（或被抢占），因此每隔一段确认一次槽位换代。
+
 					if ((spins & 0x3Fu) == 0 && tail_pin.stale()) {
 						tail_pin.rebind();
 					}
@@ -728,13 +652,12 @@ export namespace common {
 					continue;
 				}
 				if (expected == slot_state::filled) {
-					// 帮忙链接前先确认 tail 没换代：别对已推进的旧 tail 白做链接/阻塞 pop。
+
 					if (tail_pin.stale()) {
 						tail_pin.rebind();
 						continue;
 					}
-					// 协助完成该槽位的链接阶段（槽里的元素数据归更早的生产者所有），
-					// 完成后回到循环，把自己的数据写进新的 tail 槽。
+
 					if (!spare) spare.reset(new node);
 					slot_state link_expected = slot_state::filled;
 					if (ptr->state.compare_exchange_strong(
@@ -748,8 +671,7 @@ export namespace common {
 					spin_backoff(spins);
 					continue;
 				}
-				// taken_head / taken_tail / retiring 及过渡态：tail 已换代或正被
-				// pop_tail() 改造，先确认槽位是否换代，避免停留在旧节点上空转。
+
 				if (tail_pin.stale()) {
 					tail_pin.rebind();
 					continue;
@@ -759,9 +681,7 @@ export namespace common {
 			}
 		}
 
-		// 语义：返回 nullptr 当且仅当此刻队列确实为空（只剩 tail 哨兵且未被认领）。
-		// 队首处于"生产者正在写入 / 已写入但 tail 尚未推进 / 被 pop_tail 认领改造中"时，
-		// 自旋等待（先 pause，每 1024 次退化为 yield）而非返回 nullptr。
+		// @brief 从 head 端推出元素（FIFO）；队列真空时返回 nullptr。
 		[[nodiscard]] std::unique_ptr<T> pop() {
 			unsigned spins = 0;
 			for (;;) {
@@ -777,24 +697,17 @@ export namespace common {
 						std::memory_order_acq_rel, std::memory_order_acquire)) {
 						continue;
 					}
-					// 已独占 ptr（其它 pop() 看到 taken_head 只会等待）：
-					// head 尚未离开 ptr，因此 ptr->next 指向的 next 仍由该槽引用保活。
+
 					counted_node_ptr next = ptr->next.load(std::memory_order_acquire);
 					if (next.ptr == nullptr) {
-						// ptr 无后继：它是唯一节点/尾哨兵。上面的 (at_tail, st) 观察可能
-						// 跨过了 pop_tail 把 ptr 改造成新 tail 哨兵、随后 push 复用该
-						// 哨兵并 filled 的 ABA 窗口，导致 CAS 在 ptr 已是 tail 时抢到了
-						// taken_head。此时元素确实属于本队列且已被本线程独占：取走它并把
-						// 哨兵复位为 empty（head==tail==ptr 仍是一致空队列），避免 head
-						// 因无后继永久卡在 taken_head。必须先取数据、后置 empty。
+
 						T* const res = ptr->data.exchange(nullptr, std::memory_order_relaxed);
 						ptr->state.store(slot_state::empty, std::memory_order_release);
 						m_size.fetch_sub(1, std::memory_order_relaxed);
 						return std::unique_ptr<T>(res);
 					}
 					T* const res = ptr->data.exchange(nullptr, std::memory_order_relaxed);
-					// 先断 next->prev（去掉 ptr 的第二条入引用），再推进 head：
-					// 推进后 head 就是 next 的引用，此后不再触碰 next/ptr。
+
 					slot_lease::clear(next.ptr->prev, ptr);
 					counted_node_ptr old_head{};
 					if (pin.cas_replace(head, next.ptr, old_head)) {
@@ -804,19 +717,14 @@ export namespace common {
 					return std::unique_ptr<T>(res);
 				}
 				if (at_tail && st == slot_state::empty) {
-					return nullptr;                     // 真空：哨兵未被认领
+					return nullptr;
 				}
-				// writing / linking / taken_tail / retiring / 过渡态：自旋等待
+
 				spin_backoff(spins);
 			}
 		}
 
-		// pop_tail —— 从最新端（tail）非阻塞 steal 一个元素。
-		//   tail 指向空哨兵，最新已提交元素是 tail 的前驱节点。
-		//   偷到后把该前驱节点直接改造成新的 tail 哨兵、旧哨兵退役回收：
-		//   不产生尾端墓碑，LIFO 场景下节点可原地复用（live 节点数不随操作次数增长）。
-		//   在途（tail 处于 writing/filled/linking，或前驱非 filled）及竞争失败时
-		//   立即返回 nullptr；返回 nullptr 不代表队列为空，调用方应稍后重试。
+		// @brief 从 tail 端窃取最新元素（LIFO）；在途写入或空时返回 nullptr。
 		[[nodiscard]] std::unique_ptr<T> pop_tail() {
 			node_pin tail_pin(tail);
 			node* const t = tail_pin.get();
@@ -824,43 +732,42 @@ export namespace common {
 			if (!t->state.compare_exchange_strong(
 				expected_t, slot_state::retiring,
 				std::memory_order_acq_rel, std::memory_order_acquire)) {
-				return nullptr;                 // 在途写入 / 另一个 pop_tail 正在改造
+				return nullptr;
 			}
-			// t 已被独占：push 看到 retiring 会退让，不会改写 t 或推进 tail
+
 			slot_lease prev_lease(t->prev);
 			node* const p = prev_lease.get();
 			if (p == nullptr) {
 				t->state.store(slot_state::empty, std::memory_order_release);
-				return nullptr;             // 真空
+				return nullptr;
 			}
 			slot_state expected_p = slot_state::filled;
 			if (!p->state.compare_exchange_strong(
 				expected_p, slot_state::taken_tail,
 				std::memory_order_acq_rel, std::memory_order_acquire)) {
 				t->state.store(slot_state::empty, std::memory_order_release);
-				return nullptr;             // 前驱在途 / 正被 head 端取走 / 已被别的 steal 认领
+				return nullptr;
 			}
-			// 1) 给 p 追加一份来自新 tail 槽的引用（p 变成新哨兵）
+
 			add_external_counter_ref(p);
-			// 2) tail: t -> p（CAS 替换，tag 换代）
+
 			counted_node_ptr old_tail{};
 			if (!tail_pin.cas_replace(tail, p, old_tail)) {
-				// 理论不可达：t 独占 retiring 期间 tail 槽不应被替换
+
 				remove_external_counter_ref(p);
 				slot_state exp_p = slot_state::taken_tail;
 				p->state.compare_exchange_strong(exp_p, slot_state::filled);
 				t->state.store(slot_state::empty, std::memory_order_release);
 				return nullptr;
 			}
-			// 此处暂不结算 old_tail（保留 t 的 tail 槽基线，防止 t 在清 t->prev 前被回收）
-			// 3) 断开 p -> t，释放 t 的一条入引用
+
 			slot_lease::clear(p->next, t);
-			// 4) 断开 t -> p 的 prev，释放 p 的旧入引用
+
 			prev_lease.release();
 			slot_lease::clear(t->prev, p);
-			// 5) 结算旧 tail 槽对 t 的引用（t 可能在此被释放）
+
 			free_external_counter(old_tail);
-			// 6) 完成哨兵化：清数据，状态最后置 empty
+
 			T* const res = p->data.exchange(nullptr, std::memory_order_relaxed);
 			p->state.store(slot_state::empty, std::memory_order_release);
 			m_size.fetch_sub(1, std::memory_order_relaxed);
@@ -876,6 +783,7 @@ export namespace common {
 		}
 	};
 
+	// @brief 批量 pop 最多 chunk_size 个元素到 chunk。
 	template <typename T>
 	void pop_chunk(mpmc_queue<T>& queue, std::vector<T>& chunk,
 		std::size_t chunk_size = 256) {
@@ -886,24 +794,19 @@ export namespace common {
 		}
 	}
 
+	// @brief 排空队列到 batch。
 	template <typename T>
 	void pop_all(mpmc_queue<T>& queue, std::vector<T>& batch) {
 		while (auto item = queue.pop()) batch.push_back(std::move(*item));
 	}
 
-	// 「要么无锁，要么构建失败」开关。
-	// 默认不开：非 x86-64 或未开 -mcx16 的构建仍然可以跑通（只是慢，走 libatomic）。
-	// 定义 MPMC_REQUIRE_LOCK_FREE 之后，编译期就替你把「退化」挡在门外。
 #if defined(MPMC_REQUIRE_LOCK_FREE)
 	static_assert(mpmc_queue<int>::is_lock_free(),
 		"16 字节 CAS 退化成了带锁实现：MSVC 需要 x64，GCC 需要 -mcx16，"
 		"Clang 需要 -mcx16 或 -march=x86-64-v2 及以上");
 #endif
-	// [queue-section:end]
 
-	// =====================================================================
-	//  基于 mpmc_queue 的 PMR 内存池
-	// =====================================================================
+	// @brief 基于 mpmc_queue 的 PMR 内存池（28 档 size class，32 块一批）。
 	class mpmc_pool_resource final : public std::pmr::unsynchronized_pool_resource {
 	public:
 		static constexpr std::size_t max_supported_alignment = alignof(std::max_align_t);
@@ -1023,16 +926,15 @@ export namespace common {
 		std::pmr::memory_resource* upstream_;
 	};
 
+	// @brief 获取进程级默认 mpmc 内存池资源。
 	inline std::pmr::memory_resource* get_mpmc_default_resource() {
 		static mpmc_pool_resource res;
 		return &res;
 	}
 
-	// =====================================================================
-	//  thread_pool_detail::task —— 轻量 move-only 类型擦除任务（SBO）
-	// =====================================================================
 	namespace thread_pool_detail {
 
+		// @brief 64 字节 SBO 的 move-only 类型擦除任务。
 		class task {
 		public:
 			task() noexcept = default;
@@ -1141,41 +1043,31 @@ export namespace common {
 
 	}
 
-	// =====================================================================
-	//  thread_pool —— 单共享任务队列（mpmc_queue）+ 推出 / 窃取 双路径
-	//    * 调度两条路径：
-	//        1) 推出路径 pop()：从 head 端 FIFO 取最老任务；
-	//        2) 窃取路径 pop_tail()：从 tail 端 LIFO 取最新任务（热任务、低延迟）。
-	//      worker 在活跃循环中走推出路径；从信号量等待唤醒后优先走窃取路径。
-	//    * 同步基础设施：std::counting_semaphore + std::atomic::wait/notify（无 mutex / condition_variable）。
-	//    * 任务支持普通函数（函数名直传 / 函数指针）、函数对象/lambda（含 move-only）、
-	//      类成员函数（经典 &Class::method + 对象指针 / std::ref，也支持 lambda 捕获对象调用）。
-	//    * 异常：worker 内 try/catch 捕获任务异常（异常已由 future 传播），
-	//      默认 stop_pool 策略立即请求整池停止、唤醒所有等待线程并丢弃未开始任务，
-	//      使线程快速退出；也可配置 continue_ 保持线程池继续服务。
-	//    * RAII：析构自动 shutdown(cancel_pending) 并 join 全部线程（幂等）。
-	// =====================================================================
+	// @brief 基于共享 mpmc_queue 的线程池：推出/窃取双调度路径。
 	class thread_pool {
 	public:
 		using task_type = thread_pool_detail::task;
 
+		// @brief 任务抛异常时的处理策略。
 		enum class exception_policy {
-			stop_pool,      // 任务抛异常：future 收到异常，同时立刻请求整池停止（默认）
-			continue_,      // 任务抛异常：future 收到异常，线程池继续运行
+			stop_pool,
+			continue_,
 		};
 
+		// @brief 关闭时对未执行任务的处理策略。
 		enum class shutdown_policy {
-			cancel_pending, // 丢弃队列中尚未开始的任务，尽快退出（默认 / 析构语义）
-			drain_pending,  // 等待已入队任务全部执行完再退出
+			cancel_pending,
+			drain_pending,
 		};
 
+		// @brief 线程池运行统计快照。
 		struct stats_snapshot {
 			std::uint64_t submitted{ 0 };
 			std::uint64_t completed{ 0 };
-			std::uint64_t dequeued{ 0 };    // 推出路径 pop() 取到的任务数
-			std::uint64_t stolen{ 0 };      // 窃取路径 pop_tail() 取到的任务数
+			std::uint64_t dequeued{ 0 };
+			std::uint64_t stolen{ 0 };
 			std::uint64_t exceptions{ 0 };
-			std::uint64_t cancelled{ 0 };   // 被丢弃（未执行）的任务数
+			std::uint64_t cancelled{ 0 };
 			std::size_t queue_size{ 0 };
 			std::size_t thread_count{ 0 };
 		};
@@ -1185,6 +1077,7 @@ export namespace common {
 			return hc == 0 ? std::size_t{ 1 } : static_cast<std::size_t>(hc);
 		}
 
+		// @brief 构造线程池；threads=0 时取硬件并发数。
 		explicit thread_pool(std::size_t threads = 0,
 			exception_policy policy = exception_policy::stop_pool)
 			: exception_policy_(policy) {
@@ -1209,14 +1102,7 @@ export namespace common {
 		thread_pool(thread_pool&&) = delete;
 		thread_pool& operator=(thread_pool&&) = delete;
 
-		// 提交任意可调用对象，全部受支持：
-		//   pool.submit(free_add, 2, 3);                           // 函数名直传（无需 &）
-		//   int (*fp)(int, int) = free_add; pool.submit(fp, 2, 3); // 函数指针
-		//   pool.submit(std::plus<int>{}, 2, 3);                   // 函数对象
-		//   pool.submit(&Accumulator::add, &acc, 5);               // 成员函数（经典取地址写法）
-		//   pool.submit([&acc](int x) { return acc.add(x); }, 5);  // 成员函数（lambda 捕获写法）
-		// 内部经 std::invoke 统一调用。
-		// 参数按值捕获（与 std::thread/std::async 一致）；需要传引用时用 std::ref。
+		// @brief 提交任务并返回 future。
 		template <typename F, typename... Args>
 			requires std::invocable<F, Args...>
 		[[nodiscard]] auto submit(F&& f, Args&&... args)
@@ -1240,7 +1126,7 @@ export namespace common {
 						}
 					}
 					catch (...) {
-						// 先把异常写入 future，再重新抛给 worker 的 try/catch 统一处理策略
+
 						p.set_exception(std::current_exception());
 						throw;
 					}
@@ -1257,8 +1143,7 @@ export namespace common {
 			return future;
 		}
 
-		// 幂等且串行化：禁止新提交 -> （可选）等待已入队任务 -> 置停止标志/唤醒/丢弃
-		// 未开始任务 -> join。注意不能在 worker 线程内部调用（会自我 join 死锁）。
+		// @brief 停止接收新任务并关闭工作线程。
 		void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
 			while (shutdown_lock_.exchange(true, std::memory_order_acquire)) {
 				shutdown_lock_.wait(true, std::memory_order_acquire);
@@ -1269,13 +1154,12 @@ export namespace common {
 			}
 			request_stop();
 			join_all();
-			drain_cancel();             // 兜底清理：保证不遗留未析构任务
+			drain_cancel();
 			shutdown_lock_.store(false, std::memory_order_release);
 			shutdown_lock_.notify_all();
 		}
 
-		// 等待当前已提交任务全部结束（完成或异常）；不阻塞等待新任务。
-		// 使用 completed_ 的 atomic::wait/notify（无轮询 / sleep_for）；stop 请求会唤醒并提前返回。
+		// @brief 等待所有已提交任务完成。
 		void wait_for_idle() const noexcept {
 			const std::uint64_t target = submitted_.load(std::memory_order_acquire);
 			std::uint64_t done = completed_.load(std::memory_order_acquire);
@@ -1285,14 +1169,12 @@ export namespace common {
 			}
 		}
 
-		// 阻塞到收到停止请求（std::atomic::wait，无轮询）；已停止则立即返回。
 		void wait_for_stop_requested() const noexcept {
 			while (!stop_.load(std::memory_order_acquire)) {
 				stop_.wait(false, std::memory_order_acquire);
 			}
 		}
 
-		// 阻塞到至少 count 个任务被取消/丢弃（std::atomic::wait，无轮询）。
 		void wait_for_cancelled(std::uint64_t count) const noexcept {
 			std::uint64_t c = cancelled_.load(std::memory_order_acquire);
 			while (c < count) {
@@ -1301,7 +1183,6 @@ export namespace common {
 			}
 		}
 
-		// 阻塞到全部 worker 进入信号量等待（std::atomic::wait；确定性同步 / 观测用）。
 		void wait_until_workers_sleeping() const noexcept {
 			const std::uint64_t want = static_cast<std::uint64_t>(workers_.size());
 			std::uint64_t s = sleeping_workers_.load(std::memory_order_acquire);
@@ -1320,6 +1201,7 @@ export namespace common {
 		[[nodiscard]] exception_policy get_exception_policy() const noexcept {
 			return exception_policy_;
 		}
+		// @brief 读取当前运行统计。
 		[[nodiscard]] stats_snapshot snapshot() const noexcept {
 			stats_snapshot s;
 			s.submitted = submitted_.load(std::memory_order_relaxed);
@@ -1334,7 +1216,7 @@ export namespace common {
 		}
 
 	private:
-		// 两条调度路径：活跃循环优先推出（FIFO）；等待唤醒后优先窃取（LIFO 最新任务）。
+
 		task_type fetch(bool woke_from_wait) noexcept {
 			if (woke_from_wait) {
 				if (auto t = queue_.pop_tail()) {
@@ -1364,8 +1246,7 @@ export namespace common {
 				completed_.fetch_add(1, std::memory_order_release);
 				completed_.notify_all();
 				if (exception_policy_ == exception_policy::stop_pool) {
-					// 异常快速退出：唤醒所有等待线程、丢弃未开始任务，运行中任务返回后
-					// 线程在循环顶部看到 stop 立即结束（C++ 无法安全强行抢占线程指令流）。
+
 					request_stop();
 				}
 				return;
@@ -1374,7 +1255,7 @@ export namespace common {
 			completed_.notify_all();
 		}
 
-		void worker_loop(std::size_t /*index*/) noexcept {
+		void worker_loop(std::size_t  ) noexcept {
 			bool woke = false;
 			for (;;) {
 				if (stop_.load(std::memory_order_acquire)) break;
@@ -1398,9 +1279,9 @@ export namespace common {
 			const bool was_stopped = stop_.exchange(true, std::memory_order_acq_rel);
 			if (!was_stopped) {
 				stop_.notify_all();
-				completed_.notify_all();        // 唤醒停在 wait_for_idle() 的等待者
+				completed_.notify_all();
 				sleeping_workers_.notify_all();
-				// 唤醒全部可能阻塞在信号量上的 worker（多发的令牌无害：醒来先查 stop 退出）
+
 				wake_.release(static_cast<std::ptrdiff_t>(workers_.size()));
 				drain_cancel();
 			}
@@ -1410,7 +1291,7 @@ export namespace common {
 			for (int round = 0; round < 2; ++round) {
 				bool any = false;
 				while (auto t = queue_.pop()) {
-					t.reset();          // 先析构任务（future 立刻得到 broken_promise），再计数
+					t.reset();
 					cancelled_.fetch_add(1, std::memory_order_release);
 					cancelled_.notify_all();
 					any = true;
