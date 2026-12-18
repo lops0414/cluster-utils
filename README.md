@@ -69,7 +69,8 @@ Windows 下也可用 `python tools/build.py [--config Release|RelWithDebInfo|Deb
 可执行目标：
 
 - `modules_test`：唯一测试入口，运行五个模块内置测试集（`Test::aver_test / concurrency / property / console / timer::run`），断言统一使用 `aver::verify`；各模块测试集位于对应 `src/modules/*.hpp` 末尾。
-- `bench_core` / `bench_race` / `bench_cost` / `bench_probe`：性能基准与代价基线。
+- `bench_core` / `bench_race` / `bench_cost` / `bench_probe`：property 性能基准与代价基线。
+- `bench_components`：property / concurrency / console / timer 组件性能基准（不含 `aver::verify`）。
 
 ## 目录
 
@@ -85,5 +86,7 @@ Windows 下也可用 `python tools/build.py [--config Release|RelWithDebInfo|Deb
 
 ## 文档
 
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md)：组件性能报告（排除 `aver::verify`）
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md)：组件性能报告（排除 `aver::verify`）
 - [docs/HISTORY.md](docs/HISTORY.md)：项目演进记录（R62 → R72）、性能调优过程与代价数据归档
 - `docs/REPORT.html`、`docs/FIXES.html`、`docs/COST-R*.md`：性能报告与各阶段机制说明

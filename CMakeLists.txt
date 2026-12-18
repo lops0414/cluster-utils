@@ -45,5 +45,9 @@ target_link_libraries(bench_probe PRIVATE utils_modules)
 # ---------------------------------------------------------------------------
 #  测试（唯一入口：五个模块内置测试集 Test::<module>::run()）
 # ---------------------------------------------------------------------------
+# 组件性能基准：property / concurrency / console / timer（不含 aver）。
+add_executable(bench_components bench/bench_components.cpp)
+target_link_libraries(bench_components PRIVATE utils_modules)
+
 add_executable(modules_test test/modules_test.cpp)
 target_link_libraries(modules_test PRIVATE utils_modules)

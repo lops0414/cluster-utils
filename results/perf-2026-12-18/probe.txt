@@ -1,0 +1,71 @@
+
+[P5] 池未命中次数 = 2（0 表示节点池确实在复用）
+
+=== P8：控制块内存来源三方对比（同一节点，只发布不换对象） ===
+case                                                         ns/op     Mops/s  note
+A 默认 allocator（走 ::operator new）                  40.522       24.7  
+B pmr synchronized_pool_resource                            49.215       20.3  
+C pmr unsynchronized（线程本地资源）                23.564       42.4  
+D 对照：只 operator new(48) + delete                    24.889       40.2  
+
+=== P9：wstring 派发时的 T 拷贝（写一次，43 字符） ===
+case                                                         ns/op     Mops/s  note
+0 订阅者（只写，无派发）                         63.086       15.9  
+1 订阅者（写 + 派发）                               91.741       10.9  
+8 订阅者（写 + 派发 8 次）                        104.090        9.6  
+对照：拷一份 43 字符 wstring                        25.054       39.9  
+对照：PeekLease 读一次（零拷贝）                 15.271       65.5  
+
+=== P10：租约认领/归还的三种实现（同一节点、同一路径） ===
+case                                                         ns/op     Mops/s  note
+A 8B 指针 + 8B CAS 认领 + fetch_sub 归还（现状）    10.824       92.4  
+B 16B CAS 认领 + 16B CAS 归还                           15.936       62.7  
+C atomic<shared_ptr> 取一份 + 出作用域释放         15.628       64.0  
+D 对照：单条 8B lock cmpxchg                            6.918      144.5  
+E 对照：单条 16B lock cmpxchg16b                        8.352      119.7  
+
+=== P5：发布一份 wstring 快照（三种做法） ===
+case                                                         ns/op     Mops/s  note
+A 老做法：make_shared<const wstring> + 发布           66.668       15.0  
+B 池化节点 + 复用缓冲 + 发布                      46.597       21.5  
+C 只取节点 + 赋值（不发布）                       3.268      306.0  
+D 只有 shared_ptr(ptr,deleter) + 发布                   40.739       24.5  
+
+=== P0：堆分配 ===
+case                                                         ns/op     Mops/s  note
+operator new/delete 48B（近似一次 malloc/free）       23.375       42.8  
+make_shared<int> + 立刻释放                             33.366       30.0  
+make_shared<const wstring>(43 字符)                       59.673       16.8  
+赋值进已有容量的 wstring（无分配）              4.495      222.5  
+裸拷贝 43 字符 wstring（一次分配）               24.843       40.3  
+
+=== P1：原子与锁 ===
+case                                                         ns/op     Mops/s  note
+atomic<shared_ptr> store（对象复用，不分配）      16.836       59.4  
+atomic<shared_ptr> load + 归还                            15.556       64.3  
+对照：裸 atomic<指针> load                             1.571      636.4  
+对照：fetch_add + fetch_sub 一对                        7.909      126.4  
+std::mutex 空闲 lock/unlock                               11.592       86.3  
+共享 std::mutex lock/unlock（同上）                   11.787       84.8  
+
+=== P2：回调与订阅条目 ===
+case                                                         ns/op     Mops/s  note
+std::function 拷贝（小捕获）                          2.179      459.0  
+std::function 间接调用一次                             1.600      625.1  
+对照：裸函数指针调用一次                         0.109     9174.3  
+make_shared<TokenLike>（≈ ConnectionToken）             42.055       23.8  
+对照：TokenLike 放栈上（不分配）                 10.723       93.3  
+
+=== P3：订阅生命周期拆解（用真的 Property 量增量） ===
+case                                                         ns/op     Mops/s  note
+A 构造 + 析构（基线）                                6.525      153.3  后面都是它之上的增量
+B 基线 + 注册 1                                        223.155        4.5  
+C 基线 + 注册 1 + 断开 1                             142.690        7.0  
+D 基线 + 注册 8                                       1475.970        0.7  
+E 基线 + 注册 8 + 断开 8                             906.590        1.1  
+
+=== P4：派发一次的成本（int，立即派发） ===
+case                                                         ns/op     Mops/s  note
+1 订阅者：写一次（含派发）                      12.531       79.8  
+4 订阅者：写一次（含派发）                      18.152       55.1  
+8 订阅者：写一次（含派发）                      29.922       33.4  

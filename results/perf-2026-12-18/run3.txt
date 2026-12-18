@@ -1,0 +1,64 @@
+=== cluster-utils 组件性能基准（排除 aver::verify）===
+
+=== property：布局 ===
+sizeof(Property<int>)          = 56 B
+sizeof(Property<std::wstring>) = 96 B
+
+=== property：核心操作 ===
+case                                                         ns/op     Mops/s  note
+Get() int（宿主线程，零拷贝）                      0.327     3059.9  
+PeekLease wstring（跨线程，零拷贝）                15.507       64.5  
+wstring 同值写（只比较，不发布）                10.964       91.2  
+wstring 异值写（发布新快照）                      96.570       10.4  
+wstring 异值写 + 1 订阅者派发                      156.393        6.4  
+OnChanged 注册 + 断开（1 组）                       422.096        2.4  
+churn=512 后派发 1 次                                   21.463       46.6  
+
+=== concurrency：后端 ===
+atomic16 backend = MSVC intrinsic (lock cmpxchg16b), is_lock_free = 1
+
+=== concurrency：4 生产者 / 4 消费者（400 ms 窗口）===
+push = 0.41 M ops/s, pop = 0.41 M ops/s（统计到 164379 push / 164379 pop）
+
+=== concurrency：单线程原语 ===
+case                                                         ns/op     Mops/s  note
+atomic16 CAS 成功（16 B）                               12.199       82.0  
+mpmc_queue<int> push + pop（单线程一对）            372.830        2.7  
+mpmc_queue push + pop_chunk(256)（ns/批，256 元素） 115084.825        0.0  
+mpmc_pool_resource alloc + dealloc 64 B                    407.615        2.5  
+thread_pool submit + wait_for_idle（空任务/个）     1401.555        0.7  硬件线程数
+
+=== console：异步日志 ===
+case                                                         ns/op     Mops/s  note
+单条 enqueue + wait（含后台打印，ns/条）       2964.300        0.3  
+批量 enqueue，最后统一 wait（ns/条）            1024.525        1.0  
+
+=== timer：注册 / 取消 ===
+case                                                         ns/op     Mops/s  note
+setTimeout(10 s) + clearTimeout（一对）                207.340        4.8  
+setInterval(10 s) + clearInterval（一对）              293.340        3.4  
+
+=== timer：触发延迟与周期稳定性 ===
+passed time: 30ms    expected: 30ms
+setTimeout(30 ms) 实际触发相对目标 : +762.5 us
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 6ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 6ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 6ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+passed time: 5ms    expected: 5ms
+setInterval(5 ms)，20 次触发间隔 : min 5208 us / mean 5945 us / max 7010 us

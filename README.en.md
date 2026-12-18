@@ -69,7 +69,8 @@ On Windows, `python tools/build.py [--config Release|RelWithDebInfo|Debug] [--ru
 Targets:
 
 - `modules_test`: the only test entry; runs the built-in suites of all five modules (`Test::aver_test / concurrency / property / console / timer::run`). Assertions use `aver::verify`; each suite lives at the end of its `src/modules/*.hpp`.
-- `bench_core` / `bench_race` / `bench_cost` / `bench_probe`: performance benchmarks and cost baselines.
+- `bench_core` / `bench_race` / `bench_cost` / `bench_probe`: property benchmarks and cost baselines.
+- `bench_components`: component benchmark for property / concurrency / console / timer (excluding `aver::verify`).
 
 ## Layout
 
@@ -85,5 +86,7 @@ Targets:
 
 ## Documentation
 
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): component performance report excluding `aver::verify` (Chinese)
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): component performance report excluding `aver::verify` (Chinese)
 - [docs/HISTORY.md](docs/HISTORY.md): evolution record (R62 → R72), optimization history, and archived cost data (Chinese)
 - `docs/REPORT.html`, `docs/FIXES.html`, `docs/COST-R*.md`: benchmark reports and per-stage mechanism notes
