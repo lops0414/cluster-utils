@@ -10,13 +10,6 @@ export import std;
 import utils.property;
 import utils.concurrency;
 
-#if defined(_MSC_VER) && defined(_M_X64)
-extern "C" unsigned char _InterlockedCompareExchange128(
-	volatile long long* destination, long long exchange_high,
-	long long exchange_low, long long* comparand_result);
-#pragma intrinsic(_InterlockedCompareExchange128)
-#endif
-
 namespace utils {
 
 	inline constexpr bool strip_ansi_for_file_stream =
@@ -157,61 +150,12 @@ namespace utils {
 			static_assert(alignof(tagged_head) == 16);
 			static_assert(std::is_trivially_copyable_v<tagged_head>);
 
-#if defined(_MSC_VER) && defined(_M_X64)
-			class head_atomic {
-			public:
-				[[nodiscard]] tagged_head load() const noexcept {
-					long long comparand[2]{ 0, 0 };
-					(void)::_InterlockedCompareExchange128(
-						reinterpret_cast<volatile long long*>(
-							const_cast<tagged_head*>(&value_)),
-						0, 0, comparand);
-					tagged_head snapshot{};
-					std::memcpy(&snapshot, comparand, sizeof(snapshot));
-					return snapshot;
-				}
-
-				bool compare_exchange_strong(tagged_head& expected, tagged_head desired) noexcept {
-					long long comparand[2]{};
-					long long exchange[2]{};
-					std::memcpy(comparand, &expected, sizeof(comparand));
-					std::memcpy(exchange, &desired, sizeof(exchange));
-					const unsigned char exchanged = ::_InterlockedCompareExchange128(
-						reinterpret_cast<volatile long long*>(&value_),
-						exchange[1], exchange[0], comparand);
-					if (exchanged != 0) return true;
-					std::memcpy(&expected, comparand, sizeof(comparand));
-					return false;
-				}
-
-			private:
-				alignas(16) mutable tagged_head value_{};
-			};
-#else
-			class head_atomic {
-			public:
-				[[nodiscard]] tagged_head load() const noexcept {
-					return value_.load(std::memory_order_acquire);
-				}
-
-				bool compare_exchange_strong(tagged_head& expected, tagged_head desired) noexcept {
-					return value_.compare_exchange_strong(
-						expected, desired,
-						std::memory_order_acq_rel, std::memory_order_acquire);
-				}
-
-			private:
-
-				std::atomic<tagged_head> value_{ tagged_head{} };
-			};
-#endif
-
-			head_atomic head_{};
+			common::atomic16<tagged_head> head_{};
 
 		public:
 			sync_state_pool() = default;
 			~sync_state_pool() {
-				tagged_head current = head_.load();
+				tagged_head current = head_.load(std::memory_order_acquire);
 				while (current.ptr) {
 					log_sync_state* next = current.ptr->next;
 					delete current.ptr;
@@ -223,7 +167,7 @@ namespace utils {
 			sync_state_pool& operator=(const sync_state_pool&) = delete;
 
 			log_sync_state* acquire() {
-				tagged_head old = head_.load();
+				tagged_head old = head_.load(std::memory_order_acquire);
 				for (;;) {
 					if (old.ptr == nullptr) {
 						auto* p = new log_sync_state();
@@ -231,7 +175,7 @@ namespace utils {
 						return p;
 					}
 					tagged_head desired{ old.ptr->next, old.tag + 1 };
-					if (head_.compare_exchange_strong(old, desired)) {
+					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
 						log_sync_state* p = old.ptr;
 						p->printed.store(false, std::memory_order_relaxed);
 						p->caller_waiting.store(false, std::memory_order_relaxed);
@@ -246,11 +190,11 @@ namespace utils {
 			}
 
 			void release(log_sync_state* p) {
-				tagged_head old = head_.load();
+				tagged_head old = head_.load(std::memory_order_acquire);
 				for (;;) {
 					p->next = old.ptr;
 					tagged_head desired{ p, old.tag + 1 };
-					if (head_.compare_exchange_strong(old, desired)) return;
+					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) return;
 				}
 			}
 		};

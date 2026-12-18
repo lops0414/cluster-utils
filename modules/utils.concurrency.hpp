@@ -84,6 +84,116 @@ export namespace common {
 		queue_detail::g_filled_hook.store(after_filled, std::memory_order_relaxed);
 	}
 
+
+	// @brief 16 字节原子的统一跨平台封装：MSVC intrinsic / GCC __sync / std::atomic 三通道。
+	template <typename T>
+	class atomic16 {
+		static_assert(sizeof(T) == 16, "atomic16 只接受 16 字节类型");
+		static_assert(alignof(T) == 16, "atomic16 要求 16 字节对齐");
+		static_assert(std::is_trivially_copyable_v<T>, "atomic16 要求 trivially copyable");
+
+	public:
+#if defined(_MSC_VER) && defined(_M_X64)
+		static constexpr bool is_always_lock_free = true;
+
+		[[nodiscard]] T load(std::memory_order = std::memory_order_seq_cst) const noexcept {
+			long long comparand[2]{ 0, 0 };
+			(void)::_InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(const_cast<T*>(&value_)),
+				0, 0, comparand);
+			T snapshot{};
+			std::memcpy(&snapshot, comparand, sizeof(snapshot));
+			return snapshot;
+		}
+		void store(T desired,
+			std::memory_order = std::memory_order_seq_cst) noexcept {
+			T expected = load(std::memory_order_relaxed);
+			while (!compare_exchange_weak(expected, desired)) {
+			}
+		}
+		bool compare_exchange_strong(T& expected, T desired,
+			std::memory_order = std::memory_order_seq_cst,
+			std::memory_order = std::memory_order_seq_cst) noexcept {
+			long long comparand[2]{};
+			long long exchange[2]{};
+			std::memcpy(comparand, &expected, sizeof(comparand));
+			std::memcpy(exchange, &desired, sizeof(exchange));
+			const unsigned char exchanged = ::_InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(&value_),
+				exchange[1], exchange[0], comparand);
+			if (exchanged != 0) return true;
+			std::memcpy(&expected, comparand, sizeof(comparand));
+			return false;
+		}
+		bool compare_exchange_weak(T& expected, T desired,
+			std::memory_order success = std::memory_order_seq_cst,
+			std::memory_order failure = std::memory_order_seq_cst) noexcept {
+			return compare_exchange_strong(expected, desired, success, failure);
+		}
+	private:
+		alignas(16) mutable T value_{};
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+		static constexpr bool is_always_lock_free = true;
+
+		[[nodiscard]] T load(std::memory_order = std::memory_order_seq_cst) const noexcept {
+			__int128 raw = __sync_val_compare_and_swap(&value_, __int128{ 0 }, __int128{ 0 });
+			T out{};
+			std::memcpy(static_cast<void*>(&out), &raw, sizeof(out));
+			return out;
+		}
+		void store(T desired,
+			std::memory_order = std::memory_order_seq_cst) noexcept {
+			T expected = load();
+			while (!compare_exchange_weak(expected, desired)) {
+			}
+		}
+		bool compare_exchange_strong(T& expected, T desired,
+			std::memory_order = std::memory_order_seq_cst,
+			std::memory_order = std::memory_order_seq_cst) noexcept {
+			__int128 exp_raw, des_raw;
+			std::memcpy(&exp_raw, &expected, sizeof(exp_raw));
+			std::memcpy(&des_raw, &desired, sizeof(des_raw));
+			if (__sync_bool_compare_and_swap(&value_, exp_raw, des_raw)) {
+				return true;
+			}
+			exp_raw = __sync_val_compare_and_swap(&value_, exp_raw, exp_raw);
+			std::memcpy(static_cast<void*>(&expected), &exp_raw, sizeof(expected));
+			return false;
+		}
+		bool compare_exchange_weak(T& expected, T desired,
+			std::memory_order success = std::memory_order_seq_cst,
+			std::memory_order failure = std::memory_order_seq_cst) noexcept {
+			return compare_exchange_strong(expected, desired, success, failure);
+		}
+	private:
+		alignas(16) mutable __int128 value_{};
+#else
+		static constexpr bool is_always_lock_free =
+			std::atomic<T>::is_always_lock_free;
+
+		[[nodiscard]] T load(
+			std::memory_order order = std::memory_order_seq_cst) const noexcept {
+			return value_.load(order);
+		}
+		void store(T desired,
+			std::memory_order order = std::memory_order_seq_cst) noexcept {
+			value_.store(desired, order);
+		}
+		bool compare_exchange_strong(T& expected, T desired,
+			std::memory_order success = std::memory_order_seq_cst,
+			std::memory_order failure = std::memory_order_seq_cst) noexcept {
+			return value_.compare_exchange_strong(expected, desired, success, failure);
+		}
+		bool compare_exchange_weak(T& expected, T desired,
+			std::memory_order success = std::memory_order_seq_cst,
+			std::memory_order failure = std::memory_order_seq_cst) noexcept {
+			return value_.compare_exchange_weak(expected, desired, success, failure);
+		}
+	private:
+		std::atomic<T> value_{ T{} };
+#endif
+	};
+
 	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
 	template <typename T>
 	class mpmc_queue {
@@ -101,133 +211,7 @@ export namespace common {
 		static_assert(alignof(counted_node_ptr) == 16);
 		static_assert(std::is_trivially_copyable_v<counted_node_ptr>);
 
-#if defined(_MSC_VER) && defined(_M_X64)
-		static_assert(!std::atomic<counted_node_ptr>::is_always_lock_free,
-			"MSVC std::atomic<16B> 预期非 lock-free");
-
-		class counted_node_ptr_atomic {
-		public:
-			static constexpr bool is_always_lock_free = true;
-
-			[[nodiscard]] counted_node_ptr load(
-				std::memory_order order = std::memory_order_seq_cst) const noexcept {
-				(void)order;
-				long long comparand[2]{ 0, 0 };
-				(void)::_InterlockedCompareExchange128(
-					reinterpret_cast<volatile long long*>(
-						const_cast<counted_node_ptr*>(&value_)),
-					0, 0, comparand);
-				counted_node_ptr snapshot{};
-				std::memcpy(&snapshot, comparand, sizeof(snapshot));
-				return snapshot;
-			}
-			void store(counted_node_ptr desired,
-				std::memory_order order = std::memory_order_seq_cst) noexcept {
-				(void)order;
-				counted_node_ptr expected = load(std::memory_order_relaxed);
-				while (!compare_exchange_weak(expected, desired)) {
-				}
-			}
-			bool compare_exchange_strong(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order success = std::memory_order_seq_cst,
-				std::memory_order failure = std::memory_order_seq_cst) noexcept {
-				(void)success;
-				(void)failure;
-				long long comparand[2]{};
-				long long exchange[2]{};
-				std::memcpy(comparand, &expected, sizeof(comparand));
-				std::memcpy(exchange, &desired, sizeof(exchange));
-				const unsigned char exchanged = ::_InterlockedCompareExchange128(
-					reinterpret_cast<volatile long long*>(&value_),
-					exchange[1], exchange[0], comparand);
-				if (exchanged != 0) {
-					return true;
-				}
-				std::memcpy(&expected, comparand, sizeof(comparand));
-				return false;
-			}
-			bool compare_exchange_weak(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order success = std::memory_order_seq_cst,
-				std::memory_order failure = std::memory_order_seq_cst) noexcept {
-				return compare_exchange_strong(expected, desired, success, failure);
-			}
-		private:
-			alignas(16) mutable counted_node_ptr value_{};
-		};
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
-
-		class counted_node_ptr_atomic {
-		public:
-			static constexpr bool is_always_lock_free = true;
-
-			[[nodiscard]] counted_node_ptr load(
-				std::memory_order = std::memory_order_seq_cst) const noexcept {
-				__int128 raw = __sync_val_compare_and_swap(&value_, __int128{ 0 }, __int128{ 0 });
-				counted_node_ptr out{};
-				std::memcpy(static_cast<void*>(&out), &raw, sizeof(out));
-				return out;
-			}
-			void store(counted_node_ptr desired,
-				std::memory_order = std::memory_order_seq_cst) noexcept {
-				counted_node_ptr expected = load();
-				while (!compare_exchange_weak(expected, desired)) {
-				}
-			}
-			bool compare_exchange_strong(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order = std::memory_order_seq_cst,
-				std::memory_order = std::memory_order_seq_cst) noexcept {
-				__int128 exp_raw, des_raw;
-				std::memcpy(&exp_raw, &expected, sizeof(exp_raw));
-				std::memcpy(&des_raw, &desired, sizeof(des_raw));
-				if (__sync_bool_compare_and_swap(&value_, exp_raw, des_raw)) {
-					return true;
-				}
-				exp_raw = __sync_val_compare_and_swap(&value_, exp_raw, exp_raw);
-				std::memcpy(static_cast<void*>(&expected), &exp_raw, sizeof(expected));
-				return false;
-			}
-			bool compare_exchange_weak(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order success = std::memory_order_seq_cst,
-				std::memory_order failure = std::memory_order_seq_cst) noexcept {
-				return compare_exchange_strong(expected, desired, success, failure);
-			}
-		private:
-			alignas(16) mutable __int128 value_{};
-		};
-#else
-		class counted_node_ptr_atomic {
-		public:
-			static constexpr bool is_always_lock_free =
-				std::atomic<counted_node_ptr>::is_always_lock_free;
-
-			[[nodiscard]] counted_node_ptr load(
-				std::memory_order order = std::memory_order_seq_cst) const noexcept {
-				return value_.load(order);
-			}
-			void store(counted_node_ptr desired,
-				std::memory_order order = std::memory_order_seq_cst) noexcept {
-				value_.store(desired, order);
-			}
-			bool compare_exchange_strong(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order success = std::memory_order_seq_cst,
-				std::memory_order failure = std::memory_order_seq_cst) noexcept {
-				return value_.compare_exchange_strong(expected, desired, success, failure);
-			}
-			bool compare_exchange_weak(
-				counted_node_ptr& expected, counted_node_ptr desired,
-				std::memory_order success = std::memory_order_seq_cst,
-				std::memory_order failure = std::memory_order_seq_cst) noexcept {
-				return value_.compare_exchange_weak(expected, desired, success, failure);
-			}
-		private:
-			std::atomic<counted_node_ptr> value_{};
-		};
-#endif
+		using counted_node_ptr_atomic = atomic16<counted_node_ptr>;
 
 		struct node_counter {
 
