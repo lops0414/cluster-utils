@@ -1,0 +1,73 @@
+# ============================================================================
+#  utils.cmake —— 供外部项目直接 include() 的模块整合包
+#
+#  用法（宿主 CMakeLists.txt，放在 add_executable / add_library 之前）：
+#
+#      include(path/to/my-work/utils.cmake)
+#      add_executable(app main.cpp)
+#      target_link_libraries(app PRIVATE utils_modules)
+#
+#  main.cpp 里即可：
+#      import utils.aver;
+#      import utils.concurrency;
+#      import utils.property;
+#      import utils.console;
+#
+#  16 字节 CAS（cmpxchg16b）是硬依赖：
+#    * 编译选项挂在 utils_modules 的 PUBLIC / INTERFACE 上，链接它的宿主目标
+#      自动继承（“感染”宿主），不需要宿主再手写任何 flag；
+#    * PUBLIC 定义 MPMC_REQUIRE_LOCK_FREE：宿主 TU 里也看得到该宏，并且 16B CAS
+#      一旦退化成带锁实现（例如 GCC 漏了 -mcx16）就在编译期直接报错；
+#    * MSVC x64 走 _InterlockedCompareExchange128 intrinsic，x64 基线自带 cmpxchg16b；
+#    * GCC / Clang 在 x86-64 上由这里统一追加 -mcx16。
+# ============================================================================
+if(TARGET utils_modules)
+	return()
+endif()
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+	message(FATAL_ERROR "utils_modules 需要 64 位目标：16 字节 CAS 强依赖 cmpxchg16b。")
+endif()
+
+# 让 `import std;` 可用：必须在宿主创建目标之前设置，目标属性由此变量初始化。
+set(CMAKE_CXX_MODULE_STD ON)
+
+set(_utils_modules_dir "${CMAKE_CURRENT_LIST_DIR}")
+set(_utils_modules_sources
+	"${_utils_modules_dir}/modules/utils.aver.hpp"
+	"${_utils_modules_dir}/modules/utils.concurrency.hpp"
+	"${_utils_modules_dir}/modules/utils.property.hpp"
+	"${_utils_modules_dir}/modules/utils.console.hpp"
+)
+# 接口单元沿用 .hpp 后缀：CMake 默认扩展名表把它当“头文件”而不调度编译，
+# 必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。
+set_source_files_properties(${_utils_modules_sources} PROPERTIES LANGUAGE CXX)
+
+add_library(utils_modules STATIC)
+target_sources(utils_modules
+	PUBLIC
+		FILE_SET CXX_MODULES
+			BASE_DIRS
+				"${_utils_modules_dir}/modules"
+			FILES
+				${_utils_modules_sources}
+)
+target_compile_features(utils_modules PUBLIC cxx_std_23)
+
+# 强制锁自由：定义 PUBLIC 传播给宿主，退化即编译失败。
+target_compile_definitions(utils_modules PUBLIC MPMC_REQUIRE_LOCK_FREE)
+
+if(MSVC)
+	# 源码含中文注释，按 UTF-8 解析；PUBLIC 一并让宿主 TU 受益。
+	target_compile_options(utils_modules PUBLIC /utf-8)
+	# 模块里的 thread_local 析构注册引用 __tlregdtor，只在 msvcrt.lib / libcmt.lib 里。
+	target_link_options(utils_modules INTERFACE /DEFAULTLIB:msvcrt)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+		# 16 字节 CAS：不内联就会落到 libatomic 的带锁实现。
+		target_compile_options(utils_modules PUBLIC -mcx16)
+	endif()
+endif()
+
+unset(_utils_modules_dir)
+unset(_utils_modules_sources)

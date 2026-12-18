@@ -33,10 +33,13 @@
 //      std::atomic / __atomic 对 16 字节一律落到 libatomic 的带锁实现
 //    · Clang：std::atomic<counted_node_ptr>，-mcx16 / -march=x86-64-v2 以上内联
 //    · is_lock_free() 是编译期常量；MPMC_REQUIRE_LOCK_FREE 把退化变成编译错误
-// ============================================================================
+export module utils.concurrency;
+
 // 16 字节 CAS 与 pause 指令的内建声明：不走 <intrin.h>，自己声明 + #pragma intrinsic，
 // 免得往全局模块片段里塞系统头（会改变模块里 thread_local 析构注册的发射方式）。
 // 只有 MSVC 分支会调到它们；GCC / Clang 走各自的 __sync / std::atomic / 内建。
+// 必须放在 export module 之后：Clang 要求模块声明出现在 TU 最前（注释除外），
+// 且 MSVC 的全局模块片段里也不该出现 extern "C" intrinsic 声明（C5202/C5201）。
 #if defined(_MSC_VER)
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
@@ -45,8 +48,6 @@ extern "C" unsigned char _InterlockedCompareExchange128(
 extern "C" void _mm_pause(void);
 #pragma intrinsic(_mm_pause)
 #endif
-
-export module utils.concurrency;
 
 export import std;
 

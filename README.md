@@ -12,6 +12,7 @@
 | `modules/utils.concurrency.hpp` | 模块接口单元 `utils.concurrency`（R71：双端无锁 `mpmc_queue` + `mpmc_pool_resource` + `thread_pool`） |
 | `modules/utils.property.hpp` | 模块接口单元 `utils.property`（R70，当前实现；R71 起队列改为引用 `utils.concurrency`） |
 | `modules/utils.console.hpp` | 模块接口单元 `utils.console`（R72：异步控制台；配置用 `utils.property`，队列用 `utils.concurrency` 的 `mpmc_queue`） |
+| `utils.cmake` | 外部项目可直接 `include()` 的入口：建 `utils_modules` 目标并把构建选项（`MPMC_REQUIRE_LOCK_FREE` / `-mcx16` / `/utf-8` 等）传播给宿主 |
 | `bench/mpmc_test.cpp` | `utils.concurrency` 的用例集（队列 10 + 内存池 7 + 线程池 10）与 `main` 启动点 |
 | `bench/console_test.cpp` | `utils.console` 冒烟用例（17 断言）与 `main` 启动点 |
 | `bench/bench_core.cpp` | 构造 / 读 / 写 / 订阅 / 批量 / 死槽 |
@@ -47,18 +48,24 @@ python tools/build.py --config RelWithDebInfo
    于是 `rc.exe` / `kernel32.lib` 全找不到 —— 这里按 `LAB_SDK` 手动补 INCLUDE/LIB/PATH；
 3. VS 自带的 `ninja.exe` 不在 vcvars 的 PATH 上，用绝对路径传给 CMake。
 
-`CMakeLists.txt` 的关键只有三行：
+模块封装在根目录 `utils.cmake` 里，本仓 `CMakeLists.txt` 直接 `include()` 它；
+其它项目也可在同一份配置里直接引用：
 
 ```cmake
-set(CMAKE_CXX_MODULE_STD ON)                       # 让 `import std;` 有东西可导
-set_source_files_properties(${UTILS_MODULE_SOURCES} PROPERTIES LANGUAGE CXX)  # .hpp 显式当 CXX 源
-target_sources(utils_modules PUBLIC FILE_SET CXX_MODULES  # 模块接口单元
-    FILES modules/utils.aver.hpp modules/utils.concurrency.hpp
-          modules/utils.property.hpp modules/utils.console.hpp)
+# 宿主 CMakeLists.txt（放在 add_executable / add_library 之前）
+include(path/to/my-work/utils.cmake)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE utils_modules)
 ```
 
-四个接口单元沿用 `.hpp` 后缀（与源码内约定一致）。CMake 的默认扩展名表把 `.hpp`
-当“头文件”，不会被调度编译，所以必须显式声明为 CXX 源，再放进 `CXX_MODULES` 文件集。
+之后 `main.cpp` 里 `import utils.aver; import utils.concurrency; import utils.property;
+import utils.console;` 即可使用。`utils.cmake` 负责：
+
+- 设置 `CMAKE_CXX_MODULE_STD ON`，并把四个 `.hpp` 显式声明为 `LANGUAGE CXX`
+  后放进 `FILE_SET CXX_MODULES`（默认扩展名表把 `.hpp` 当“头文件”不会编译）；
+- 把 16 字节 CAS 的硬依赖作为 `PUBLIC` / `INTERFACE` 选项传播给宿主：
+  `MPMC_REQUIRE_LOCK_FREE`（退化即编译错误）、GCC/Clang 在 x86-64 上的 `-mcx16`、
+  MSVC 的 `/utf-8`，以及 `INTERFACE /DEFAULTLIB:msvcrt`。
 
 ## 跑一遍
 

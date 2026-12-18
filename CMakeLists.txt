@@ -5,9 +5,6 @@ project(property_lab LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-# 让 `import std;` 可用：CMake 负责把标准库模块（MSVC: std.ixx）先编出来。
-set(CMAKE_CXX_MODULE_STD ON)
-
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # 生成 MAP：ASan 报的地址要能落到函数名上，否则只能靠猜。
@@ -23,31 +20,11 @@ endif()
 
 # ---------------------------------------------------------------------------
 #  模块库：四个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console）
+#  统一由根目录 utils.cmake 引入：外部项目可直接 include() 同一份配置，
+#  它会设置 CMAKE_CXX_MODULE_STD、把 .hpp 显式声明为 CXX 源，并把
+#  -mcx16 / MPMC_REQUIRE_LOCK_FREE / msvcrt 这些强依赖选项传给宿主。
 # ---------------------------------------------------------------------------
-add_library(utils_modules)
-# 接口单元沿用 .hpp 后缀（与源码内约定一致）。CMake 的默认扩展名表把 .hpp 当“头文件”，
-# 不会被调度编译；必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。
-set(UTILS_MODULE_SOURCES
-	modules/utils.aver.hpp
-	modules/utils.concurrency.hpp
-	modules/utils.property.hpp
-	modules/utils.console.hpp
-)
-set_source_files_properties(${UTILS_MODULE_SOURCES} PROPERTIES LANGUAGE CXX)
-target_sources(utils_modules
-	PUBLIC
-		FILE_SET CXX_MODULES
-			FILES
-				${UTILS_MODULE_SOURCES}
-)
-target_compile_features(utils_modules PUBLIC cxx_std_23)
-
-if(MSVC)
-	# 模块里的 thread_local 对象（Cold 池、块池的每线程缓存）需要注册线程退出时
-	# 析构，那份注册代码引用 __tlregdtor，而它只在 msvcrt.lib / libcmt.lib 里。
-	# 默认库列表没有把它拉进来时，消费者 TU 一实例化那些内联函数就报 unresolved。
-	target_link_options(utils_modules INTERFACE /DEFAULTLIB:msvcrt)
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/utils.cmake")
 
 # ---------------------------------------------------------------------------
 #  压测程序

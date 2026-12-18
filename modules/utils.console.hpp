@@ -29,11 +29,13 @@
 //  想保留（例如输出到支持 ANSI 的终端转发文件）时，在构建系统里定义
 //      UTILS_CONSOLE_STRIP_ANSI_FOR_FILE=0
 // ---------------------------------------------------------------------------
+
+export module utils.console;
+
+// 模块声明之后的预处理指令才被 Clang 接受（模块声明必须在 TU 最前）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
 #define UTILS_CONSOLE_STRIP_ANSI_FOR_FILE 1
 #endif
-
-export module utils.console;
 
 export import std;
 import utils.property;     // common::Property / Property<T&> 视图
@@ -239,7 +241,9 @@ namespace utils {
 				}
 
 			private:
-				std::atomic<tagged_head> value_{};
+				// 显式初值：部分工具链（Clang + libstdc++ 模块）下
+				// std::atomic<T> 的默认构造约束对私有嵌套聚合类型会误判。
+				std::atomic<tagged_head> value_{ tagged_head{} };
 			};
 #endif
 
