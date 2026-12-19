@@ -2,12 +2,20 @@
 export module utils.concurrency;
 
 #if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
+extern "C" void _mm_pause(void);
+#pragma intrinsic(_mm_pause)
+#endif
+#if defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC)
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
 	long long* comparandResult);
 #pragma intrinsic(_InterlockedCompareExchange128)
-extern "C" void _mm_pause(void);
-#pragma intrinsic(_mm_pause)
+#endif
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+extern "C" void __yield(void);
+#pragma intrinsic(__yield)
+#endif
 #endif
 
 import std;
@@ -37,12 +45,141 @@ export namespace common {
 		inline void cpu_relax() noexcept {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 			_mm_pause();
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM64EC))
+			__yield();
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 			__builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+			asm volatile("yield" ::: "memory");
 #else
 			std::this_thread::yield();
 #endif
 		}
+	}
+
+	// @brief 16 字节原子的后端选择与平台原语：通道差异只在这里用一小段 #if 收口，
+	//   atomic16 本体用 if constexpr 分派。
+	namespace atomic16_detail {
+
+		enum class backend_kind {
+			msvc_intrinsic,   // MSVC x64 / ARM64：_InterlockedCompareExchange128
+			gnu_sync,         // GCC x86-64：__sync_* on __int128（内联 cmpxchg16b）
+			aarch64_atomic,   // AArch64 GCC/Clang：__atomic_* on __int128（casp 或 ldaxp+stlxp）
+			std_atomic_ref,   // 兜底：std::atomic_ref<raw128>
+		};
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC))
+		inline constexpr backend_kind active_backend = backend_kind::msvc_intrinsic;
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__SIZEOF_INT128__)
+		inline constexpr backend_kind active_backend = backend_kind::aarch64_atomic;
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__SIZEOF_INT128__) \
+	&& defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+		inline constexpr backend_kind active_backend = backend_kind::gnu_sync;
+#else
+		inline constexpr backend_kind active_backend = backend_kind::std_atomic_ref;
+#endif
+
+#if defined(__SIZEOF_INT128__)
+		using raw128 = __int128;
+#else
+		struct alignas(16) raw128 {
+			long long lo;
+			long long hi;
+		};
+#endif
+		static_assert(sizeof(raw128) == 16, "raw128 必须为 16 字节");
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC))
+		// MSVC 通道：x64 为 lock cmpxchg16b，ARM64 为 ldaxp/stlxp 指令序列；
+		// CAS 读回同一值，要求存储位于可写内存（value_ 为 mutable）。
+		inline raw128 msvc_load_raw(raw128& v) noexcept {
+			long long comparand[2]{ 0, 0 };
+			(void)::_InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(&v), 0, 0, comparand);
+			raw128 out{};
+			std::memcpy(&out, comparand, sizeof(out));
+			return out;
+		}
+		inline bool msvc_cas_raw(raw128& v, raw128& expected, raw128 desired) noexcept {
+			long long comparand[2]{};
+			long long exchange[2]{};
+			std::memcpy(comparand, &expected, sizeof(comparand));
+			std::memcpy(exchange, &desired, sizeof(exchange));
+			const bool exchanged = ::_InterlockedCompareExchange128(
+				reinterpret_cast<volatile long long*>(&v),
+				exchange[1], exchange[0], comparand) != 0;
+			if (!exchanged) std::memcpy(&expected, comparand, sizeof(expected));
+			return exchanged;
+		}
+#else
+		// 占位：非 MSVC 通道的 if constexpr 分支不会被实例化，仅保证名字可查。
+		inline raw128 msvc_load_raw(raw128&) noexcept { return raw128{}; }
+		inline bool msvc_cas_raw(raw128&, raw128&, raw128) noexcept { return false; }
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER) \
+	&& defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__i386__))
+		// GCC x86-64 通道：__atomic / std::atomic 对 16 字节会落到 libatomic，
+		// 只有 __sync 会内联 cmpxchg16b；第一个参数必须带 volatile，value_ 是 mutable，
+		// 因此这里不需要 const_cast。
+		inline raw128 sync_load_raw(raw128& v) noexcept {
+			return __sync_val_compare_and_swap(
+				reinterpret_cast<volatile raw128*>(&v), raw128{ 0 }, raw128{ 0 });
+		}
+		inline bool sync_cas_raw(raw128& v, raw128& expected, raw128 desired) noexcept {
+			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
+			if (__sync_bool_compare_and_swap(ptr, expected, desired)) return true;
+			expected = __sync_val_compare_and_swap(ptr, expected, expected);
+			return false;
+		}
+#else
+		inline raw128 sync_load_raw(raw128&) noexcept { return raw128{}; }
+		inline bool sync_cas_raw(raw128&, raw128&, raw128) noexcept { return false; }
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__SIZEOF_INT128__)
+		// AArch64 通道：__atomic_* 在 LSE 下生成 casp，基线 ARMv8 生成 ldaxp/stlxp 循环；
+		// 内存序直接取 std::memory_order 的枚举值（与 GCC/Clang 的 __ATOMIC_* 编号一致）。
+		inline raw128 builtin_load_raw(raw128& v, int order) noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+			// GCC AArch64：__atomic_load_n(16B) 会落到 libatomic 的 __atomic_load_16，
+			// 与 CAS 走的 helper/casp 通道不一致。这里用 CAS 读回同一值（同 MSVC / GCC x64）。
+			(void)order;
+			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
+			return __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
+#else
+			return __atomic_load_n(&v, order);
+#endif
+		}
+		inline void builtin_store_raw(raw128& v, raw128 desired, int order) noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+			// GCC AArch64：__atomic_store_n(16B) 同样落到 libatomic；走 CAS 循环保持
+			// load/store/CAS 三条操作共用同一条无锁 CAS 通道。
+			(void)order;
+			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
+			raw128 expected = __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
+			while (!__sync_bool_compare_and_swap(ptr, expected, desired)) {
+				expected = __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
+			}
+#else
+			__atomic_store_n(&v, desired, order);
+#endif
+		}
+		inline bool builtin_cas_raw(raw128& v, raw128& expected, raw128 desired,
+			bool weak, int success, int failure) noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+			// GCC AArch64：weak 的 16 字节 CAS 会落到 libatomic 的
+			// __atomic_compare_exchange_16；strong 结果满足 weak 的语义（允许但
+			// 不要求伪失败），并且 LSE 下能内联成 casp。
+			weak = false;
+#endif
+			return __atomic_compare_exchange_n(&v, &expected, desired, weak, success, failure);
+		}
+#else
+		inline raw128 builtin_load_raw(raw128&, int) noexcept { return raw128{}; }
+		inline void builtin_store_raw(raw128&, raw128, int) noexcept {}
+		inline bool builtin_cas_raw(raw128&, raw128&, raw128, bool, int, int) noexcept { return false; }
+#endif
 	}
 
 	// @brief MPMC 队列的编译期后端信息与节点生命周期统计。
@@ -55,13 +192,20 @@ export namespace common {
 #endif
 
 		[[nodiscard]] static constexpr const char* atomic_backend() noexcept {
-#if defined(_MSC_VER) && defined(_M_X64)
-			return "MSVC intrinsic (lock cmpxchg16b)";
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
-			return "GCC __sync (lock cmpxchg16b)";
+			using atomic16_detail::backend_kind;
+			if constexpr (atomic16_detail::active_backend == backend_kind::msvc_intrinsic) {
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+				return "MSVC intrinsic (ARM64 ldaxp/stlxp)";
 #else
-			return "std::atomic<16B>";
+				return "MSVC intrinsic (lock cmpxchg16b)";
 #endif
+			} else if constexpr (atomic16_detail::active_backend == backend_kind::gnu_sync) {
+				return "GCC __sync (lock cmpxchg16b)";
+			} else if constexpr (atomic16_detail::active_backend == backend_kind::aarch64_atomic) {
+				return "AArch64 __atomic (casp / ldaxp+stlxp)";
+			} else {
+				return "std::atomic_ref<16B>";
+			}
 		}
 
 		[[nodiscard]] static long live_nodes() noexcept {
@@ -86,114 +230,110 @@ export namespace common {
 	}
 
 
-	// @brief 16 字节原子的统一跨平台封装：MSVC intrinsic / GCC __sync / std::atomic 三通道。
-	//   注意：MSVC/GCC 通道的 load() 用 CAS 读回同一值实现，存储必须位于可写内存（不能是只读段）。
+	// @brief 16 字节原子的统一跨平台封装：MSVC intrinsic / GCC __sync / AArch64 __atomic / std::atomic_ref
+	//   四条通道在编译期选定，方法体内只用 if constexpr 分派，不再按宏切整段类定义；
+	//   底层由 atomic16_detail 的 raw128（__int128 或 {long long lo, hi}）承载，T 与 raw128
+	//   之间用 std::bit_cast 互转。注意：CAS 读回式 load() 要求存储位于可写内存（不能是只读段）。
 	template <typename T>
 	class atomic16 {
 		static_assert(sizeof(T) == 16, "atomic16 只接受 16 字节类型");
 		static_assert(alignof(T) == 16, "atomic16 要求 16 字节对齐");
 		static_assert(std::is_trivially_copyable_v<T>, "atomic16 要求 trivially copyable");
 
+		using kind = atomic16_detail::backend_kind;
+		using raw = atomic16_detail::raw128;
+
+		struct traits {
+			static constexpr raw make_storage(T value) noexcept {
+				return std::bit_cast<raw>(value);
+			}
+			static constexpr T from_storage(raw value) noexcept {
+				return std::bit_cast<T>(value);
+			}
+		};
+
+		// mutable：const 成员 load() 也能把 &value_ 交给 CAS/__atomic，无需 const_cast。
+		alignas(16) mutable raw value_{};
+
 	public:
-#if defined(_MSC_VER) && defined(_M_X64)
-		static constexpr bool is_always_lock_free = true;
-
-		[[nodiscard]] T load(std::memory_order = std::memory_order_seq_cst) const noexcept {
-			long long comparand[2]{ 0, 0 };
-			(void)::_InterlockedCompareExchange128(
-				reinterpret_cast<volatile long long*>(const_cast<T*>(&value_)),
-				0, 0, comparand);
-			T snapshot{};
-			std::memcpy(&snapshot, comparand, sizeof(snapshot));
-			return snapshot;
-		}
-		void store(T desired,
-			std::memory_order = std::memory_order_seq_cst) noexcept {
-			T expected = load(std::memory_order_relaxed);
-			while (!compare_exchange_weak(expected, desired)) {
-			}
-		}
-		bool compare_exchange_strong(T& expected, T desired,
-			std::memory_order = std::memory_order_seq_cst,
-			std::memory_order = std::memory_order_seq_cst) noexcept {
-			long long comparand[2]{};
-			long long exchange[2]{};
-			std::memcpy(comparand, &expected, sizeof(comparand));
-			std::memcpy(exchange, &desired, sizeof(exchange));
-			const unsigned char exchanged = ::_InterlockedCompareExchange128(
-				reinterpret_cast<volatile long long*>(&value_),
-				exchange[1], exchange[0], comparand);
-			if (exchanged != 0) return true;
-			std::memcpy(&expected, comparand, sizeof(comparand));
-			return false;
-		}
-		bool compare_exchange_weak(T& expected, T desired,
-			std::memory_order success = std::memory_order_seq_cst,
-			std::memory_order failure = std::memory_order_seq_cst) noexcept {
-			return compare_exchange_strong(expected, desired, success, failure);
-		}
-	private:
-		alignas(16) mutable T value_{};
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
-		static constexpr bool is_always_lock_free = true;
-
-		[[nodiscard]] T load(std::memory_order = std::memory_order_seq_cst) const noexcept {
-			__int128 raw = __sync_val_compare_and_swap(&value_, __int128{ 0 }, __int128{ 0 });
-			T out{};
-			std::memcpy(static_cast<void*>(&out), &raw, sizeof(out));
-			return out;
-		}
-		void store(T desired,
-			std::memory_order = std::memory_order_seq_cst) noexcept {
-			T expected = load();
-			while (!compare_exchange_weak(expected, desired)) {
-			}
-		}
-		bool compare_exchange_strong(T& expected, T desired,
-			std::memory_order = std::memory_order_seq_cst,
-			std::memory_order = std::memory_order_seq_cst) noexcept {
-			__int128 exp_raw, des_raw;
-			std::memcpy(&exp_raw, &expected, sizeof(exp_raw));
-			std::memcpy(&des_raw, &desired, sizeof(des_raw));
-			if (__sync_bool_compare_and_swap(&value_, exp_raw, des_raw)) {
-				return true;
-			}
-			exp_raw = __sync_val_compare_and_swap(&value_, exp_raw, exp_raw);
-			std::memcpy(static_cast<void*>(&expected), &exp_raw, sizeof(expected));
-			return false;
-		}
-		bool compare_exchange_weak(T& expected, T desired,
-			std::memory_order success = std::memory_order_seq_cst,
-			std::memory_order failure = std::memory_order_seq_cst) noexcept {
-			return compare_exchange_strong(expected, desired, success, failure);
-		}
-	private:
-		alignas(16) mutable __int128 value_{};
-#else
+		static constexpr kind backend = atomic16_detail::active_backend;
 		static constexpr bool is_always_lock_free =
-			std::atomic<T>::is_always_lock_free;
+			backend != kind::std_atomic_ref || std::atomic_ref<raw>::is_always_lock_free;
 
-		[[nodiscard]] T load(
-			std::memory_order order = std::memory_order_seq_cst) const noexcept {
-			return value_.load(order);
+		// 零原子开销的初始化：直接写入底层存储，不经过 load()+CAS 自旋。
+		constexpr atomic16() noexcept = default;
+		constexpr atomic16(T desired) noexcept
+			: value_(traits::make_storage(desired)) {}
+
+		[[nodiscard]] T load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+			raw snapshot{};
+			if constexpr (backend == kind::msvc_intrinsic) {
+				snapshot = atomic16_detail::msvc_load_raw(value_);
+			} else if constexpr (backend == kind::gnu_sync) {
+				snapshot = atomic16_detail::sync_load_raw(value_);
+			} else if constexpr (backend == kind::aarch64_atomic) {
+				snapshot = atomic16_detail::builtin_load_raw(value_, static_cast<int>(order));
+			} else {
+				snapshot = std::atomic_ref<raw>(value_).load(order);
+			}
+			return traits::from_storage(snapshot);
 		}
-		void store(T desired,
-			std::memory_order order = std::memory_order_seq_cst) noexcept {
-			value_.store(desired, order);
+
+		void store(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
+			if constexpr (backend == kind::aarch64_atomic) {
+				atomic16_detail::builtin_store_raw(
+					value_, traits::make_storage(desired), static_cast<int>(order));
+			} else if constexpr (backend == kind::std_atomic_ref) {
+				std::atomic_ref<raw>(value_).store(traits::make_storage(desired), order);
+			} else {
+				T expected = load(std::memory_order_relaxed);
+				while (!compare_exchange_weak(expected, desired)) {
+				}
+			}
 		}
+
 		bool compare_exchange_strong(T& expected, T desired,
 			std::memory_order success = std::memory_order_seq_cst,
 			std::memory_order failure = std::memory_order_seq_cst) noexcept {
-			return value_.compare_exchange_strong(expected, desired, success, failure);
+			raw expected_raw = traits::make_storage(expected);
+			const raw desired_raw = traits::make_storage(desired);
+			bool exchanged = false;
+			if constexpr (backend == kind::msvc_intrinsic) {
+				exchanged = atomic16_detail::msvc_cas_raw(value_, expected_raw, desired_raw);
+			} else if constexpr (backend == kind::gnu_sync) {
+				exchanged = atomic16_detail::sync_cas_raw(value_, expected_raw, desired_raw);
+			} else if constexpr (backend == kind::aarch64_atomic) {
+				exchanged = atomic16_detail::builtin_cas_raw(value_, expected_raw, desired_raw,
+					false, static_cast<int>(success), static_cast<int>(failure));
+			} else {
+				exchanged = std::atomic_ref<raw>(value_).compare_exchange_strong(
+					expected_raw, desired_raw, success, failure);
+			}
+			if (!exchanged) expected = traits::from_storage(expected_raw);
+			return exchanged;
 		}
+
 		bool compare_exchange_weak(T& expected, T desired,
 			std::memory_order success = std::memory_order_seq_cst,
 			std::memory_order failure = std::memory_order_seq_cst) noexcept {
-			return value_.compare_exchange_weak(expected, desired, success, failure);
+			if constexpr (backend == kind::aarch64_atomic) {
+				raw expected_raw = traits::make_storage(expected);
+				const raw desired_raw = traits::make_storage(desired);
+				const bool exchanged = atomic16_detail::builtin_cas_raw(value_, expected_raw, desired_raw,
+					true, static_cast<int>(success), static_cast<int>(failure));
+				if (!exchanged) expected = traits::from_storage(expected_raw);
+				return exchanged;
+			} else if constexpr (backend == kind::std_atomic_ref) {
+				raw expected_raw = traits::make_storage(expected);
+				const raw desired_raw = traits::make_storage(desired);
+				const bool exchanged = std::atomic_ref<raw>(value_).compare_exchange_weak(
+					expected_raw, desired_raw, success, failure);
+				if (!exchanged) expected = traits::from_storage(expected_raw);
+				return exchanged;
+			} else {
+				return compare_exchange_strong(expected, desired, success, failure);
+			}
 		}
-	private:
-		std::atomic<T> value_{ T{} };
-#endif
 	};
 
 	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
@@ -1798,7 +1938,15 @@ using namespace detail;
 void test_atomic16_basic() {
 	common::atomic16<pair16> atom{};
 	aver::verify(sizeof(pair16) == 16 && alignof(pair16) == 16, "pair16 尺寸与对齐");
+	static_assert(sizeof(common::atomic16<pair16>) == 16, "atomic16 尺寸保持 16 字节");
+	static_assert(alignof(common::atomic16<pair16>) == 16, "atomic16 保持 16 字节对齐");
 	aver::verify(atom.load() == pair16{ 0, 0 }, "atomic16 默认零值");
+
+	pair16 initial{ 0x0102030405060708ULL, 0x1112131415161718ULL };
+	common::atomic16<pair16> preinitialized{ initial };
+	aver::verify(preinitialized.load() == initial, "atomic16 值构造直接初始化");
+	const common::atomic16<pair16> cold{ initial };
+	aver::verify(cold.load() == initial, "atomic16 const load");
 
 	pair16 desired{ 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL };
 	atom.store(desired);

@@ -43,6 +43,7 @@ VERSION_ORDER = {
 PROLOGUE = """\
 // 自动生成（tools/verify_queue_backends.py），请勿手改。
 #include <atomic>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,7 @@ PROLOGUE = """\
 #include <cstring>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 

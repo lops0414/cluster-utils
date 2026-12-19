@@ -15,13 +15,16 @@
 #      import utils.timer;
 #      import utils.lazy;
 #
-#  16 字节 CAS（cmpxchg16b）是硬依赖：
+#  16 字节 CAS 是硬依赖：
 #    * 编译选项挂在 utils_modules 的 PUBLIC / INTERFACE 上，链接它的宿主目标
 #      自动继承（“感染”宿主），不需要宿主再手写任何 flag；
 #    * PUBLIC 定义 MPMC_REQUIRE_LOCK_FREE：宿主 TU 里也看得到该宏，并且 16B CAS
 #      一旦退化成带锁实现（例如 GCC 漏了 -mcx16）就在编译期直接报错；
-#    * MSVC x64 走 _InterlockedCompareExchange128 intrinsic，x64 基线自带 cmpxchg16b；
-#    * GCC / Clang 在 x86-64 上由这里统一追加 -mcx16。
+#    * MSVC x64 / ARM64 走 _InterlockedCompareExchange128 intrinsic（x64: cmpxchg16b；
+#      ARM64: ldaxp/stlxp 序列）；
+#    * GCC / Clang 在 x86-64 上由这里统一追加 -mcx16；
+#    * AArch64 GCC 的 16 字节 __atomic 落到 libatomic（GCC 14+ 起为 ldaxp/stlxp / caspal
+#      无锁实现），非 Apple 平台这里统一链接 atomic；Clang 直接内联，多链一份也无副作用。
 # ============================================================================
 if(TARGET utils_modules)
 	return()
@@ -70,6 +73,10 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 	if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
 		# 16 字节 CAS：不内联就会落到 libatomic 的带锁实现。
 		target_compile_options(utils_modules PUBLIC -mcx16)
+	elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm64e)$" AND NOT APPLE)
+		# AArch64 GCC：16 字节 __atomic 调用 libatomic（GCC 14+ 为无锁实现）；
+		# Clang 内联 ldaxp/stlxp，多链一份无副作用。
+		target_link_libraries(utils_modules PUBLIC atomic)
 	endif()
 endif()
 

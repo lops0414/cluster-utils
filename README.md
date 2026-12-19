@@ -9,7 +9,7 @@
 | 模块 | 文件 | 作用 |
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`）、跨平台 16 字节原子封装 `atomic16` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`）、跨平台 16 字节原子封装 `atomic16`（MSVC x64/ARM64 intrinsic、GCC `__sync`、AArch64 `__atomic`、`std::atomic_ref` 兜底） |
 | `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 内嵌单原子状态字 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象（`submit_work(std::move_only_function<void()>)`）、扁平 stop 传播与完成计数 |
 | `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>` / `Property<T&>`：值或引用视图、订阅派发、生命周期令牌、帧合并与不可变快照跨线程读 |
 | `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
@@ -40,9 +40,9 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主。
+`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主。
 
-环境要求：64 位目标、CMake 4.5+、C++23 模块支持（MSVC 19.52+ 已实测，GCC/Clang 在 WSL 验证过）。
+环境要求：64 位目标（x86-64 / ARM64）、CMake 4.5+、C++23 模块支持（MSVC 19.52+ 已实测，GCC/Clang 在 WSL 验证过）。
 
 ### 方式二：vcpkg 本地 registry
 

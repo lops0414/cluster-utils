@@ -9,7 +9,7 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | Module | File | Purpose |
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`), and cross-platform 16-byte atomic wrapper `atomic16` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`), and cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback) |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
@@ -40,9 +40,9 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.
+`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.
 
-Requirements: 64-bit target, CMake 4.5+, C++23 module support (tested with MSVC 19.52+; GCC/Clang verified on WSL).
+Requirements: 64-bit target (x86-64 / ARM64), CMake 4.5+, C++23 module support (tested with MSVC 19.52+; GCC/Clang verified on WSL).
 
 ### Option 2: vcpkg local registry
 
