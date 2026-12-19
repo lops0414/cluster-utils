@@ -107,8 +107,9 @@ def main() -> int:
     ]
     if args.asan:
         # 只用来定位"哪里越界/重复释放"：ASan 下所有数字都不是性能数据。
+        # 保留 MSVC 默认的 /EHsc：否则异常路径不展开局部对象析构，测试会假死。
         configure += [
-            "-DCMAKE_CXX_FLAGS=/fsanitize=address",
+            "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /fsanitize=address",
             "-DCMAKE_EXE_LINKER_FLAGS=/fsanitize=address",
         ]
     build = ["cmake", "--build", str(build_dir), "--parallel"]

@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-A zero-dependency family of C++23 infrastructure modules: async console, cross-thread reactive properties, lock-free concurrent containers, thread-level timers, and an assertion facility. The five module interface units are all named `utils.*` and are packaged via CMake so host projects can `import` them directly.
+A zero-dependency family of C++23 infrastructure modules: async console, cross-thread reactive properties, lock-free concurrent containers, thread-level timers, coroutine-based lazy parallel evaluation, and an assertion facility. The six module interface units are all named `utils.*` and are packaged via CMake so host projects can `import` them directly.
 
 ## Modules
 
@@ -10,7 +10,7 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
 | `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool`, and cross-platform 16-byte atomic wrapper `atomic16` |
-| `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction, flat stop propagation and completion counters |
+| `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
 | `utils.timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
@@ -34,12 +34,13 @@ Then in `main.cpp`:
 ```cpp
 import utils.aver;
 import utils.concurrency;
+import utils.lazy;
 import utils.property;
 import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the five `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.
+`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.
 
 Requirements: 64-bit target, CMake 4.5+, C++23 module support (tested with MSVC 19.52+; GCC/Clang verified on WSL).
 
@@ -65,11 +66,11 @@ cmake --build build
 build/bin/modules_test
 ```
 
-On Windows, `python tools/build.py [--config Release|RelWithDebInfo|Debug] [--run <target>]` wraps `vcvars64.bat`, Windows SDK paths, and the absolute ninja path.
+On Windows, `python tools/build.py [--config Release|RelWithDebInfo|Debug] [--asan] [--run <target>]` wraps `vcvars64.bat`, Windows SDK paths, and the absolute ninja path while preserving MSVC default flags such as `/EHsc`; `--asan` builds the AddressSanitizer variant, and `--run modules_test` runs the tests right after building.
 
 Targets:
 
-- `modules_test`: the only test entry; runs the built-in suites of all five modules (`Test::aver_test / concurrency / property / console / timer::run`). Assertions use `aver::verify`; each suite lives at the end of its `src/modules/*.hpp`.
+- `modules_test`: the only test entry; runs the built-in suites of all six modules (`Test::aver_test::run`, `concurrency::run`, `property::run`, `console::run`, `timer::run`, `lazy::run`). Assertions use `aver::verify`; each suite lives at the end of its `src/modules/*.hpp`.
 - `bench_core` / `bench_race` / `bench_cost` / `bench_probe`: property benchmarks and cost baselines.
 - `bench_components`: component benchmark for property / concurrency / console / timer (excluding `aver::verify`).
 
@@ -77,7 +78,7 @@ Targets:
 
 | Path | Description |
 | --- | --- |
-| `src/modules/*.hpp` | Five module interface units with built-in test suites |
+| `src/modules/*.hpp` | Six module interface units with built-in test suites |
 | `src/utils.cmake` | Host-includable module build entry |
 | `test/modules_test.cpp` | Unified test entry |
 | `bench/` | Benchmark and probe programs |
@@ -87,7 +88,6 @@ Targets:
 
 ## Documentation
 
-- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): component performance report excluding `aver::verify` (Chinese)
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): component performance report excluding `aver::verify` (Chinese)
 - [docs/HISTORY.md](docs/HISTORY.md): evolution record (R62 → R72), optimization history, and archived cost data (Chinese)
 - `docs/REPORT.html`, `docs/FIXES.html`, `docs/COST-R*.md`: benchmark reports and per-stage mechanism notes

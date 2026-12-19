@@ -10,12 +10,12 @@ export namespace common {
 	class lazy_task;
 
 	// @brief executor 抽象特征：自定义 executor 提供同名成员函数，或特化 executor_traits。
-	//   约定成员：worker_count() / submit_work(const std::function<void()>&) / is_worker_of() /
+	//   约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
 	//   try_run_one() / stop_requested()。thread_pool 已内置特化。
 	template <typename E>
 	struct executor_traits {
 		static std::size_t worker_count(E& e) noexcept { return e.worker_count(); }
-		static bool submit(E& e, std::function<void()> work) noexcept { return e.submit_work(work); }
+		static bool submit(E& e, std::move_only_function<void()> work) noexcept { return e.submit_work(std::move(work)); }
 		static bool is_worker_of(const E& e) noexcept { return e.is_worker_of(); }
 		static bool try_run_one(E& e) noexcept { return e.try_run_one(); }
 		static bool stop_requested(const E& e) noexcept { return e.stop_requested(); }
@@ -27,7 +27,7 @@ export namespace common {
 			return pool.snapshot().thread_count;
 		}
 
-		static bool submit(thread_pool& pool, std::function<void()> work) noexcept {
+		static bool submit(thread_pool& pool, std::move_only_function<void()> work) noexcept {
 			try {
 				if (pool.stop_requested()) {
 					return false;
@@ -54,7 +54,7 @@ export namespace common {
 	};
 
 	template <typename E>
-	concept executor = requires(E& e, std::function<void()> work) {
+	concept executor = requires(E& e, std::move_only_function<void()> work) {
 		{ executor_traits<std::remove_cvref_t<E>>::submit(e, std::move(work)) } -> std::same_as<bool>;
 		{ executor_traits<std::remove_cvref_t<E>>::worker_count(e) } -> std::convertible_to<std::size_t>;
 		{ executor_traits<std::remove_cvref_t<E>>::is_worker_of(std::as_const(e)) } -> std::same_as<bool>;
@@ -244,7 +244,7 @@ export namespace common {
 			for (std::size_t i = 0; i < submit_count; ++i) {
 				ctx->active_tasks.fetch_add(1, std::memory_order_acq_rel);
 				auto holder = std::make_shared<dispatch_active_holder<work_type>>(ctx.get());
-				std::function<void()> job = [ctx, holder]() noexcept {
+				std::move_only_function<void()> job = [ctx, holder]() noexcept {
 					struct finisher {
 						std::shared_ptr<dispatch_active_holder<work_type>> h;
 						~finisher() { h->finish(); }
@@ -399,7 +399,7 @@ export namespace common {
 		//   叶 source → 本 control token 的 stop_callback 也由 control 持有，
 		//   保证组合器临时对象析构后运行期 stop 传播不断链。
 		struct stop_control {
-			using stop_link = std::unique_ptr<std::stop_callback<std::function<void()>>>;
+			using stop_link = std::unique_ptr<std::stop_callback<std::move_only_function<void()>>>;
 
 			std::shared_ptr<std::stop_source> token_source;
 			std::vector<std::shared_ptr<std::stop_source>> leaves;
@@ -435,13 +435,13 @@ export namespace common {
 				const std::stop_token token = leaf->get_token();
 				if (token.stop_possible()) {
 					std::weak_ptr<std::stop_source> weak = token_source;
-					auto callback = std::function<void()>([weak]() {
+					auto callback = std::move_only_function<void()>([weak]() {
 						if (auto locked = weak.lock()) {
 							locked->request_stop();
 						}
 					});
 					try {
-						links.push_back(std::make_unique<std::stop_callback<std::function<void()>>>(
+						links.push_back(std::make_unique<std::stop_callback<std::move_only_function<void()>>>(
 							token, std::move(callback)));
 					}
 					catch (...) {
@@ -2142,10 +2142,10 @@ export namespace common {
 		template <typename U, typename Task>
 		coro_task<U> run_linked_task_coro(Task next, std::stop_token outer_token) {
 			auto inner_ctrl = task_stop_control(next);
-			std::unique_ptr<std::stop_callback<std::function<void()>>> link;
+			std::unique_ptr<std::stop_callback<std::move_only_function<void()>>> link;
 			if (inner_ctrl && outer_token.stop_possible()) {
-				link = std::make_unique<std::stop_callback<std::function<void()>>>(
-					outer_token, std::function<void()>([inner_ctrl]() noexcept {
+				link = std::make_unique<std::stop_callback<std::move_only_function<void()>>>(
+					outer_token, std::move_only_function<void()>([inner_ctrl]() noexcept {
 						try {
 							(void)inner_ctrl->request();
 						}
@@ -2198,7 +2198,7 @@ export namespace common {
 			};
 			auto box = std::make_shared<delivery_box>();
 			auto event = std::make_shared<async_event>();
-			std::function<void()> job = [box, event, payload, failure]() noexcept {
+			std::move_only_function<void()> job = [box, event, payload, failure]() noexcept {
 				box->error = *failure;
 				if (!box->error) {
 					if constexpr (!std::is_void_v<T>) {
@@ -2238,7 +2238,7 @@ export namespace common {
 			auto event = std::make_shared<async_event>();
 			bool submitted = false;
 			{
-				std::function<void()> job = [upstream = std::move(upstream), box, event]() mutable noexcept {
+				std::move_only_function<void()> job = [upstream = std::move(upstream), box, event]() mutable noexcept {
 					try {
 						if constexpr (std::is_void_v<T>) {
 							upstream.get();
@@ -2528,13 +2528,12 @@ export namespace common {
 		}
 
 		// @brief 提交工作；executor 拒绝时在当前线程内联执行（避免丢失完成信号）。
-		//   用共享可调用保证被提交路径消费后仍可回退执行。
+		//   用共享可调用保证被提交路径消费后仍可回退执行；move-only 可调用避免复制语义。
 		template <typename E>
-		void submit_work_or_run(E& exec, std::function<void()> job) noexcept {
+		void submit_work_or_run(E& exec, std::move_only_function<void()> job) noexcept {
 			using traits = executor_traits<std::remove_cvref_t<E>>;
-			auto callable = std::make_shared<std::function<void()>>(std::move(job));
-
-			std::function<void()> wrapper = [callable]() noexcept {
+			auto callable = std::make_shared<std::move_only_function<void()>>(std::move(job));
+			auto run = [callable]() noexcept {
 				try {
 					if (*callable) {
 						(*callable)();
@@ -2543,16 +2542,10 @@ export namespace common {
 				catch (...) {
 				}
 			};
-			if (traits::submit(exec, std::move(wrapper))) {
+			if (traits::submit(exec, std::move_only_function<void()>(run))) {
 				return;
 			}
-			try {
-				if (*callable) {
-					(*callable)();
-				}
-			}
-			catch (...) {
-			}
+			run();
 		}
 
 		// @brief 一次性异步驱动 lazy_task 根协程：仅抢占 idle -> running 后 resume 一次，
@@ -2576,7 +2569,7 @@ export namespace common {
 			if (!state) {
 				return;
 			}
-			std::function<void()> job = [state]() noexcept { resume_task_root_once(state); };
+			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
 			submit_work_or_run(exec, std::move(job));
 		}
 
@@ -2596,7 +2589,7 @@ export namespace common {
 		void launch_detached_coro(E& exec, coro_task<T> coro) {
 			auto state = make_detached_coro_state<T>(std::move(coro));
 
-			std::function<void()> job = [state]() noexcept { resume_task_root_once(state); };
+			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
 			submit_work_or_run(exec, std::move(job));
 		}
 
@@ -3011,7 +3004,7 @@ export namespace common {
 	bool start_on(lazy_task<T> task, E& exec) noexcept {
 		using traits = executor_traits<std::remove_cvref_t<E>>;
 		try {
-			std::function<void()> work = [task = std::move(task)]() mutable noexcept {
+			std::move_only_function<void()> work = [task = std::move(task)]() mutable noexcept {
 				try {
 					if constexpr (std::is_void_v<T>) {
 						task.get();
@@ -4036,7 +4029,7 @@ struct inline_test_executor {
 
 	std::size_t worker_count() const noexcept { return 1; }
 
-	bool submit_work(const std::function<void()>& work) noexcept {
+	bool submit_work(std::move_only_function<void()> work) noexcept {
 		if (stopped.load(std::memory_order_acquire)) {
 			return false;
 		}
