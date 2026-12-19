@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>cluster-utils thread_pool 生命周期加固报告（2026-12-19）</title>
+<style>
+:root {
+  --bg:#ffffff; --ink:#191817; --muted:#6d6a64; --line:#e4e1da;
+  --panel:#fbfaf7; --accent:#a4342a; --accent2:#1f5f8b; --head:#f3f1ec;
+  --ok:#1f6b45; --warn:#8a5a12;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 13px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.page { max-width: 860px; margin: 0 auto; padding: 34px 40px 40px; }
+h1 {
+  font-size: 22px; line-height: 1.3; margin: 0 0 14px; letter-spacing: -.2px;
+  padding-bottom: 10px; border-bottom: 2px solid var(--accent);
+}
+h2 {
+  font-size: 15.5px; margin: 22px 0 8px; padding-left: 9px;
+  border-left: 3px solid var(--accent); line-height: 1.35; break-after: avoid;
+}
+h3 { font-size: 13.5px; margin: 14px 0 5px; color: #2a2622; break-after: avoid; }
+p { margin: 7px 0; }
+ul, ol { margin: 6px 0 12px; padding-left: 20px; }
+li { margin: 3px 0; }
+code {
+  font-family: "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+  font-size: 11.5px; background: #f4f2ed; border-radius: 4px; padding: 1px 5px;
+  color: #2a2622; word-break: break-word;
+}
+pre {
+  margin: 7px 0 12px; padding: 9px 11px; background: #f7f5f0; border: 1px solid var(--line);
+  border-radius: 5px; font: 11px/1.55 "Cascadia Code", Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word;
+}
+table {
+  width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0 14px;
+  background: var(--bg);
+}
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th {
+  text-align: left; font-weight: 600; color: var(--muted); font-size: 11px;
+  letter-spacing: .03em; background: var(--head); padding: 6px 8px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+td { padding: 5px 8px; border-bottom: 1px solid #efece6; vertical-align: top; }
+td:first-child { white-space: nowrap; }
+tbody tr:nth-child(even) td { background: #fcfbf9; }
+.meta { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+.cards { display: flex; gap: 10px; margin: 10px 0 16px; }
+.card {
+  flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 9px 11px; break-inside: avoid;
+}
+.card .num { font-size: 20px; font-weight: 700; line-height: 1.2; color: var(--accent); }
+.card .num.blue { color: var(--accent2); }
+.card .num.ok { color: var(--ok); }
+.card .lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.summary {
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent2);
+  border-radius: 5px; padding: 10px 13px; margin: 10px 0 14px; break-inside: avoid;
+}
+.pass { color: var(--ok); font-weight: 600; }
+.fail { color: var(--accent); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
+.small { font-size: 11.5px; color: var(--muted); }
+@page { size: A4; margin: 14mm 12mm; }
+@media print {
+  .page { max-width: none; padding: 0; }
+  h2, h3 { break-after: avoid; }
+  table { break-inside: auto; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+<h1>cluster-utils thread_pool 生命周期加固报告</h1>
+<p class="meta">
+  日期：2026-12-19（GMT+8）　|　提交：<code>8ade800</code> <code>fix(concurrency): allow shared_ptr&lt;thread_pool&gt; to die on its own worker</code>（前置 <code>bb4a1fe</code>）<br>
+  环境：Windows 11 / Git Bash / MSVC 14.52.37025 / CMake 4.5 + Ninja / Release（<code>/O2 /DNDEBUG</code>）与 AddressSanitizer 双配置<br>
+  范围：<code>src/modules/concurrency.hpp</code>、<code>src/modules/lazy.hpp</code>、<code>docs/STRESS-TEST-2026-12-19.html/.pdf</code>
+</p>
+
+<div class="summary">
+  <strong>结论：</strong>压测中 <code>modules_test.exe</code> 偶发 <code>rc=127</code> 的根因已确认：任务闭包捕获 <code>shared_ptr&lt;thread_pool&gt;</code> 并持有最后一份引用，任务结束时在池自身 worker 线程触发 <code>~thread_pool()</code>，同步 <code>join</code> 自己抛出 <code>resource_deadlock_would_occur</code>，在 <code>noexcept</code> 析构中触发 <code>std::terminate</code>/abort。本次将 <code>thread_pool</code> 重构为「薄句柄 + 引用计数 <code>core</code>」：worker 只捕获 <code>shared_ptr&lt;core&gt;</code>，句柄在自身 worker 上析构时仅发出停止信号，由最后退出的 worker 在 <code>~core()</code> 中分离自身并回收其余线程。任务闭包可直接持有 <code>shared_ptr&lt;thread_pool&gt;</code>，不再需要用户充当生命周期保姆。
+</div>
+
+<div class="cards">
+  <div class="card"><div class="num">8ade800</div><div class="lbl">库层加固提交</div></div>
+  <div class="card"><div class="num ok">40 / 40</div><div class="lbl">Release 8 路并行复测</div></div>
+  <div class="card"><div class="num ok">11 / 11</div><div class="lbl">ASan 串行 3 + 并行 8</div></div>
+  <div class="card"><div class="num blue">0</div><div class="lbl">自 join / terminate</div></div>
+</div>
+
+<h2>1. 问题与根因</h2>
+<p>压测 <code>modules_test.exe</code> 时偶发无断言输出、无 ASan 报告的进程中止，退出码 <code>rc=127</code>（Windows 原始 <code>0xC0000409</code>，fail-fast abort）。通过按用例进度标记与 worker 线程 terminate 诊断处理器，定位到如下链条：</p>
+<ol>
+  <li>任务闭包捕获了 <code>shared_ptr&lt;thread_pool&gt;</code>（如 <code>pool-&gt;submit([pool]{ ... })</code>）。</li>
+  <li>主线程先释放自己的 <code>shared_ptr</code>；闭包中的副本成为最后一份引用。</li>
+  <li>任务执行结束、任务对象在 worker 上析构，最后一份引用在<strong>池自身 worker 线程</strong>上释放，进入 <code>~thread_pool()</code>（隐式 <code>noexcept</code>）。</li>
+  <li>析构调用 <code>shutdown(cancel_pending)</code> → <code>join_all()</code> → 对表示当前线程的 <code>std::jthread</code> 执行 <code>join()</code>，抛出 <code>std::system_error(errc::resource_deadlock_would_occur)</code>。</li>
+  <li>异常逃出 noexcept 析构 → <code>std::terminate</code> → abort。</li>
+</ol>
+<p class="small">说明：MSVC 的 <code>std::set_terminate</code> 按线程保存，主线程安装的处理器不会覆盖新 worker 线程；因此测试入口的 try/catch 也无法捕获该中止，根治必须在库层保证析构不在自身 worker 上自 join。</p>
+
+<h2>2. 为什么 <code>enable_shared_from_this&lt;thread_pool&gt;</code> 不够</h2>
+<ul>
+  <li><strong>循环引用会泄漏：</strong>worker 若持有 <code>shared_from_this()</code> 的强引用，池拥有 worker（<code>std::jthread</code>）、worker 又强持有池；外部最后一份引用释放时 <code>~thread_pool()</code> 根本不会调用，既没有 <code>request_stop()</code> 也无法退出。</li>
+  <li><strong>破坏栈对象与静态池：</strong><code>shared_from_this()</code> 仅对已由 <code>shared_ptr</code> 管理的对象有效；项目中大量使用栈上 <code>common::thread_pool pool(4)</code> 与静态 <code>default_combinator_pool()</code>，在析构函数中调用 <code>shared_from_this()</code> 也已失效。</li>
+  <li><strong>没有消除 UAF：</strong>即便 worker 只持 <code>weak_ptr</code>，对象存储仍由最后一份 <code>shared_ptr</code> 所在线程释放；worker 在任务返回后还要触碰 <code>this</code>（<code>completed_</code>、循环条件、队列），仍然悬空。</li>
+</ul>
+
+<h2>3. 设计：薄句柄 + 引用计数 core</h2>
+<p><code>thread_pool</code> 只保留公开 API、<code>Property&lt;std::size_t&amp;&gt; thread_count</code> 视图与 <code>std::shared_ptr&lt;core&gt; core_</code>；队列、原子计数、调度循环与全部私有逻辑移入私有嵌套 <code>struct core : std::enable_shared_from_this&lt;core&gt;</code>。worker 线程入口由 <code>spawn_worker()</code> 捕获 <code>shared_ptr&lt;core&gt;</code>，完全不依赖句柄存活；<code>enable_shared_from_this</code> 只用在 <code>core</code> 上为线程入口取引用。</p>
+<table>
+  <thead><tr><th>路径</th><th>行为</th></tr></thead>
+  <tbody>
+    <tr><td>句柄在非 worker 线程析构</td><td>置空 <code>core::owner_</code> → <code>core-&gt;shutdown(cancel_pending)</code> 同步 <code>join</code>，与原语义一致；随后句柄释放 <code>core_</code>，若为最后一份则就地销毁 <code>core</code>。</td></tr>
+    <tr><td>句柄在自身 worker 析构</td><td>检测 <code>core::current_core_ == core_.get()</code>：只置空 <code>owner_</code>、<code>request_stop()</code> 后立即返回，不 join 自身；<code>core</code> 由各 worker 入口的 <code>shared_ptr</code> 保活。</td></tr>
+    <tr><td>最后退出的 worker</td><td>释放线程入口最后的 <code>shared_ptr&lt;core&gt;</code> → 在 <code>~core()</code> 中看到线程已到达终点：自身对应 <code>jthread</code> <code>detach()</code>，其余已退出线程 <code>join()</code>。</td></tr>
+    <tr><td>任务内显式 <code>shutdown()</code></td><td><code>join_all()</code> 跳过当前线程（<code>get_id() == this_thread::get_id()</code>），返回后由 worker 循环观察到 stop 退出，再由 <code>~core()</code> 兜底回收。</td></tr>
+    <tr><td>外部线程 <code>try_run_one()</code></td><td>入口处若 <code>current_core_ != this</code>，临时持有 <code>shared_ptr&lt;core&gt;</code> 直到调用结束，防止所执行任务释放最后 <code>shared_ptr&lt;thread_pool&gt;</code> 时 <code>core</code> 在调用栈内析构。</td></tr>
+    <tr><td><code>thread_pool::current()</code></td><td>从 <code>core::owner_</code> 原子读取；句柄析构开始时置空，返回 <code>nullptr</code> 而非悬空指针。栈对象/静态池的 <code>current() == &amp;pool</code> 语义不变。</td></tr>
+    <tr><td>构造/扩容线程失败</td><td><code>start()</code> 失败路径回滚 <code>worker_target_</code>、<code>request_stop()</code>、<code>join_all()</code> 后重抛，与旧行为一致。</td></tr>
+  </tbody>
+</table>
+<pre>thread_pool 句柄                      core（shared_ptr 管理，worker 入口保活）
+┌──────────────────────┐            ┌────────────────────────────────────────┐
+│ Property thread_count│            │ queue_ / 各原子计数 / workers_          │
+│ shared_ptr&lt;core&gt; core_│ ──────────▶│ owner_  (atomic&lt;thread_pool*&gt;)         │
+│ submit/post/current… │            │ current_core_ (thread_local, 自 join 检测)│
+└──────────────────────┘            └────────────────────────────────────────┘
+        │ 析构：owner_=nullptr
+        ├─ 非 worker 线程 → core-&gt;shutdown(cancel_pending)（同步 join）
+        └─ 自身 worker    → core-&gt;request_stop() 后立即返回
+                              └─ 最后退出的 worker：~core() detach(self) + join(其余)</pre>
+
+<h2>4. 语义与边界</h2>
+<ul>
+  <li><strong>异步收尾：</strong>当最后一份 <code>shared_ptr&lt;thread_pool&gt;</code> 恰好在 worker 上释放时，句柄析构会立即返回（不能阻塞在 join 自己上）；线程回收与 <code>core</code> 内存在当前任务结束、worker 退出后由最后一个 worker 完成。非 worker 线程上的释放仍保持同步 join。</li>
+  <li><strong>公开 API 不变：</strong><code>submit</code> / <code>post</code> / future 语义、异常策略、<code>shutdown(cancel_pending|drain_pending)</code>、统计快照、<code>thread_count</code> 读写、<code>current()</code> 均保持原签名与行为；栈对象与静态默认池无需改动。</li>
+  <li><strong>代价：</strong>每个池通过一次 <code>std::make_shared&lt;core&gt;</code> 分配状态块；句柄仅保留共享指针与 <code>thread_count</code> 视图；热路径（<code>submit</code>/<code>post</code>）不增加额外 <code>shared_ptr</code> 引用计数。</li>
+  <li><strong>仍存在的逻辑约束：</strong>仅 1 个 worker 时，任务内同步等待嵌套任务（<code>raw-&gt;submit(...).get()</code>）依然是逻辑死锁，需走 <code>common::for_each(...) | *raw_pool</code> 的 worker-assist 路径，或保证线程数大于嵌套等待层数；这是调度语义而非生命周期问题。</li>
+</ul>
+
+<h2>5. 验证</h2>
+<h3>5.1 回归场景 E（<code>lazy::test_worker_assist_and_deadlock</code>）</h3>
+<p>新增确定性场景：<code>release_probe</code> 持有 <code>shared_ptr&lt;thread_pool&gt;</code>，任务闭包捕获该 probe 并在任务内继续嵌套 <code>submit</code>；主线程先 <code>pool.reset()</code>，使 probe 的 <code>holder</code> 成为最后一份引用；probe 析构时在 worker 线程执行 <code>holder.reset()</code>，精确触发旧实现的自 join 路径。验证嵌套结果 <code>future.get() == 42</code> 且 <code>released</code> 标志在 5 秒内到达。</p>
+<h3>5.2 测试结果</h3>
+<table>
+  <thead><tr><th>配置</th><th>规模</th><th>结果</th></tr></thead>
+  <tbody>
+    <tr><td>Release 全量回归</td><td>单次 <code>modules_test</code>（含新增场景 E）</td><td class="pass">通过，<code>[modules_test] ALL PASSED</code></td></tr>
+    <tr><td>Release 并行压测</td><td>5 轮 × 8 路并行 = 40 次</td><td class="pass">40 / 40（rc=0）</td></tr>
+    <tr><td>AddressSanitizer</td><td>串行 3 次 + 4 路并行 8 次（另含构建后单次）</td><td class="pass">11 / 11（加单次共 12 / 12）</td></tr>
+  </tbody>
+</table>
+<p class="small">注：旧实现在该模式（闭包自持 <code>shared_ptr&lt;thread_pool&gt;</code> 并在 worker 上释放最后引用）下会在任务收尾时自 join 触发 terminate；修复后定向场景与多轮压测均未再出现 <code>rc=127</code>。</p>
+
+<h2>6. 使用示例</h2>
+<pre>// 推荐（无需再关心谁持有最后一份 shared_ptr）
+auto pool = std::make_shared&lt;common::thread_pool&gt;(2);
+auto fut = pool-&gt;submit([pool] {
+    return pool-&gt;submit([] { return 21; }).get() * 2;   // 2 workers 下可同步等待嵌套任务
+});
+pool.reset();                                           // 闭包持有最后一份引用已安全
+// fut.get() == 42
+
+// 1 worker 且需嵌套等待：走 worker-assist 路径
+auto single = std::make_shared&lt;common::thread_pool&gt;(1);
+common::thread_pool* raw = single.get();
+auto f = single-&gt;submit([raw] {
+    auto nested = common::for_each(std::vector&lt;int&gt;{1, 2, 3}, [](int) {}) | *raw;
+    nested.get();
+});
+single.reset();
+// f.get()
+
+// 不需要共享所有权时仍推荐栈对象：析构前 wait_for_idle()
+common::thread_pool local(4);
+auto value = local.submit([] { return 7; }).get();</pre>
+
+<h2>7. 涉及文件与提交</h2>
+<table>
+  <thead><tr><th>文件</th><th>变更</th></tr></thead>
+  <tbody>
+    <tr><td><code>src/modules/concurrency.hpp</code></td><td><code>thread_pool</code> 句柄/状态分离：新增嵌套 <code>core</code>（<code>enable_shared_from_this&lt;core&gt;</code>）、<code>owner_</code>/<code>current_core_</code>、worker 入口自保活、worker 上析构走 <code>request_stop()</code>、<code>~core()</code> 分离自身、<code>join_all()</code> 跳过自身、外部 <code>try_run_one()</code> 持 core 引用。</td></tr>
+    <tr><td><code>src/modules/lazy.hpp</code></td><td><code>test_worker_assist_and_deadlock</code> 新增场景 E（闭包自持 <code>thread_pool</code> + 嵌套提交 + 在 worker 上释放最后引用）；更新场景 A 注释。</td></tr>
+    <tr><td><code>docs/STRESS-TEST-2026-12-19.html/.pdf</code></td><td>增补 5.4 节「库层加固：线程池句柄/状态分离」并更新结论与建议。</td></tr>
+    <tr><td><code>README.md</code> / <code>README.en.md</code></td><td>模块表补充生命周期保证，新增「线程池生命周期」章节与本报告链接。</td></tr>
+  </tbody>
+</table>
+
+</div>
+</body>
+</html>

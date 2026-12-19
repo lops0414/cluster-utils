@@ -9,7 +9,7 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | Module | File | Purpose |
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool`, and cross-platform 16-byte atomic wrapper `atomic16` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`), and cross-platform 16-byte atomic wrapper `atomic16` |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
@@ -56,6 +56,25 @@ target_link_libraries(app PRIVATE utils_modules)
 
 Add `"dependencies": ["utils"]` to `vcpkg.json`, point `vcpkg-configuration.json` at the git registry, and configure with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
 
+## thread_pool Lifetime
+
+`thread_pool` separates a thin handle from a reference-counted `core`. With `shared_ptr<thread_pool>` you no longer need to hand-manage the pool's lifetime inside task closures:
+
+```cpp
+auto pool = std::make_shared<common::thread_pool>(2);
+auto fut = pool->submit([pool] {                 // capturing shared_ptr in the closure is safe
+    return pool->submit([] { return 21; }).get() * 2;
+});
+pool.reset();                                    // the closure may now hold the last reference
+// fut.get() == 42; if the last shared_ptr is released on one of the pool's own workers,
+// ~thread_pool() only signals stop and returns; the last exiting worker reclaims the rest.
+```
+
+- Stack pools, static pools and `thread_pool::current()` (`current() == &pool`) are unchanged; `current()` returns `nullptr` once handle destruction begins.
+- Releasing the last reference on a non-worker thread still joins synchronously; releasing it on a worker switches to asynchronous reclamation (the handle destructor returns immediately and the last exiting worker joins the others and frees `core`).
+- With a single worker, synchronously waiting for a nested task inside a task still needs the worker-assist path `common::for_each(...) | *raw_pool` (otherwise it is a logical deadlock); hot closures may capture a raw `thread_pool*` to save one reference-count pair.
+- Mechanism and verification: [docs/THREAD-POOL-LIFETIME-2026-12-19.pdf](docs/THREAD-POOL-LIFETIME-2026-12-19.pdf) ([HTML](docs/THREAD-POOL-LIFETIME-2026-12-19.html), Chinese).
+
 ## Build and Test
 
 In this repository:
@@ -89,5 +108,6 @@ Targets:
 ## Documentation
 
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): component performance report excluding `aver::verify` (Chinese)
+- [docs/THREAD-POOL-LIFETIME-2026-12-19.pdf](docs/THREAD-POOL-LIFETIME-2026-12-19.pdf): `thread_pool` lifetime hardening report — self-join root cause, handle/core split, verification (Chinese)
 - [docs/HISTORY.md](docs/HISTORY.md): evolution record (R62 → R72), optimization history, and archived cost data (Chinese)
 - `docs/REPORT.html`, `docs/FIXES.html`, `docs/COST-R*.md`: benchmark reports and per-stage mechanism notes
