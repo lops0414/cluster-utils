@@ -6,7 +6,119 @@ import std;
 import utils.aver;
 import utils.concurrency;
 
-export namespace common {
+namespace common {
+
+	namespace detail {
+		struct PropertyAccess;
+	}
+
+	// @brief 属性模板主声明：引用视图形态在 utils.concurrency 中不再导出，值形态在下方定义。
+	export template <class T, bool = std::is_lvalue_reference_v<T>>
+	class Property;
+
+	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调（模块内部使用）。
+	template <class T>
+	class Property<T&, true> {
+	public:
+		using Getter = std::function<T()>;
+		using Setter = std::function<void(const T&)>;
+		using WriteInterceptor = std::function<bool(const T&)>;
+		using ChangedCallback = std::function<void(const T&)>;
+
+		friend struct detail::PropertyAccess;
+
+		Property() = default;
+
+		explicit Property(Getter getter)
+			: getter_(std::move(getter)) {
+		}
+
+		Property(Getter getter, Setter setter)
+			: getter_(std::move(getter)), setter_(std::move(setter)) {
+		}
+
+		Property(const Property&) = delete;
+		Property& operator=(const Property&) = delete;
+		Property(Property&&) = default;
+		Property& operator=(Property&&) = default;
+
+		template <typename U>
+			requires (!std::same_as<std::remove_cvref_t<U>, Property>) && std::constructible_from<T, U>
+		Property& operator=(U&& value) {
+			T typed(std::forward<U>(value));
+			if (interceptor_ && interceptor_(typed)) {
+				return *this;
+			}
+			if (setter_) {
+				setter_(typed);
+			}
+			if (changed_) {
+				changed_(typed);
+			}
+			return *this;
+		}
+
+		void ChangedInvolve(ChangedCallback callback) {
+			changed_ = std::move(callback);
+		}
+
+		void SetWriteInterceptor(WriteInterceptor interceptor) {
+			interceptor_ = std::move(interceptor);
+		}
+
+		[[nodiscard]] bool HasWriteInterceptor() const {
+			return static_cast<bool>(interceptor_);
+		}
+
+		operator T() const {
+			return getter_ ? getter_() : T{};
+		}
+
+	private:
+		Getter getter_;
+		Setter setter_;
+		WriteInterceptor interceptor_;
+		ChangedCallback changed_;
+	};
+
+	namespace detail {
+		struct PropertyAccess {
+			template <typename T>
+			static typename Property<T&>::Setter Writer(const Property<T&>& property) {
+				return property.setter_;
+			}
+
+			template <typename T>
+			static typename Property<T&>::Getter Reader(const Property<T&>& property) {
+				return property.getter_;
+			}
+
+			template <typename T>
+			static bool Writable(const Property<T&>& property) {
+				return static_cast<bool>(property.setter_);
+			}
+		};
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator==(const Property<T&>& lhs, const T& rhs) {
+		return static_cast<T>(lhs) == rhs;
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator==(const T& lhs, const Property<T&>& rhs) {
+		return lhs == static_cast<T>(rhs);
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator!=(const Property<T&>& lhs, const T& rhs) {
+		return !(lhs == rhs);
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator!=(const T& lhs, const Property<T&>& rhs) {
+		return !(lhs == rhs);
+	}
 
 	// @brief 值形态属性的约束：T 不能是引用。
 	template <class T>
@@ -2558,7 +2670,7 @@ namespace std {
 
 }
 
-export namespace Test {
+namespace Test {
 namespace property {
 
 namespace detail {
@@ -3263,7 +3375,7 @@ void test_property_callback_constraints() {
 }
 
 // @brief property 模块自测入口。
-void run() {
+export void run() {
 	test_value_accessors_and_move();
 	test_assignment_equality_interceptor_comparator();
 	test_mutation_and_silent_paths();

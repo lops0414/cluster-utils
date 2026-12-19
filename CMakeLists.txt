@@ -51,5 +51,12 @@ target_link_libraries(bench_probe PRIVATE utils_modules)
 add_executable(bench_components bench/bench_components.cpp)
 target_link_libraries(bench_components PRIVATE utils_modules)
 
+if(MSVC)
+	# 基准程序是 utils.property 的实现单元；bench_util.hpp 在全局模块片段里包含 windows.h。
+	foreach(bench_target bench_core bench_race bench_cost bench_probe bench_components)
+		target_compile_options(${bench_target} PRIVATE /wd5244)
+	endforeach()
+endif()
+
 add_executable(modules_test test/modules_test.cpp)
 target_link_libraries(modules_test PRIVATE utils_modules)

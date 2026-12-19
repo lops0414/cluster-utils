@@ -50,6 +50,20 @@ namespace utils {
 		return std::format("[{:%Y-%m-%d %H:%M:%S}] ", zt);
 	}
 
+	template <typename T>
+	void drain_chunk(common::mpmc_queue<T>& queue, std::vector<T>& chunk, std::size_t limit) {
+		for (std::size_t i = 0; i < limit; ++i) {
+			auto item = queue.pop();
+			if (!item) break;
+			chunk.push_back(std::move(*item));
+		}
+	}
+
+	template <typename T>
+	void drain_all(common::mpmc_queue<T>& queue, std::vector<T>& batch) {
+		while (auto item = queue.pop()) batch.push_back(std::move(*item));
+	}
+
 	// @brief 后台工作线程组：全部线程退出前执行最后一次 pull。
 	class last_puller : public std::enable_shared_from_this<last_puller> {
 	public:
@@ -834,7 +848,7 @@ namespace utils {
 			std::size_t dynamic_chunk_size = calculate_dynamic_chunk_size();
 
 			std::vector<LogRecord> popped_batch, disk_batch;
-			common::pop_chunk(hot_queue, popped_batch, dynamic_chunk_size);
+			drain_chunk(hot_queue, popped_batch, dynamic_chunk_size);
 
 			if (popped_batch.empty()) {
 				is_spilling.store(false, std::memory_order_release);
@@ -1084,7 +1098,7 @@ namespace utils {
 			}
 
 			if (!replay_queue.empty()) {
-				common::pop_chunk(replay_queue, batch, consumer_chunk_size);
+				drain_chunk(replay_queue, batch, consumer_chunk_size);
 			}
 			else if (has_spilled_data() || is_spilling.load(std::memory_order_acquire)) {
 				if (has_spilled_data()) {
@@ -1098,7 +1112,7 @@ namespace utils {
 				return false;
 			}
 			else {
-				common::pop_chunk(hot_queue, batch, consumer_chunk_size);
+				drain_chunk(hot_queue, batch, consumer_chunk_size);
 			}
 
 			if (batch.empty()) return false;
@@ -1109,8 +1123,8 @@ namespace utils {
 		void force_flush_remaining() {
 			while (replay_next_batch());
 			std::vector<LogRecord> remaining;
-			common::pop_all(replay_queue, remaining);
-			common::pop_all(hot_queue, remaining);
+			drain_all(replay_queue, remaining);
+			drain_all(hot_queue, remaining);
 			reorder_and_output(remaining);
 		}
 
@@ -1270,7 +1284,7 @@ namespace std {
 	};
 }
 
-export namespace Test {
+namespace Test {
 namespace console {
 
 namespace detail {
@@ -1472,7 +1486,7 @@ void test_console_cout_overloads() {
 }
 
 // @brief console 模块自测入口。
-void run() {
+export void run() {
 	test_usage_units();
 	test_config_properties();
 	test_console_ostream_format();

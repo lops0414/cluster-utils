@@ -3,7 +3,7 @@ export module utils.aver;
 
 import std;
 
-export namespace aver {
+namespace aver {
 
 #if defined(_MSC_VER)
 #define AVER_DETAIL_NOINLINE [[msvc::noinline]]
@@ -17,7 +17,7 @@ export namespace aver {
 #endif
 
 // @brief 断言消息：文本与调用点源码位置。
-struct source_msg {
+export struct source_msg {
 	std::string_view text;
 	std::source_location loc;
 
@@ -46,7 +46,7 @@ AVER_DETAIL_NOINLINE inline void compile_time_assertion_failed() {}
 }
 
 // @brief 断言校验：支持编译期与运行期，失败即终止。
-constexpr bool verify(bool condition, source_msg msg = "Assertion failed") {
+export constexpr bool verify(bool condition, source_msg msg = "Assertion failed") {
 	if (!condition) [[unlikely]] {
 		if (std::is_constant_evaluated()) {
 			compile_time_assertion_failed();
@@ -63,7 +63,7 @@ constexpr bool verify(bool condition, source_msg msg = "Assertion failed") {
 
 }
 
-export namespace Test {
+namespace Test {
 namespace aver_test {
 
 // @brief verify(true) 在运行期接受条件并返回 true，可带自定义消息。
@@ -107,7 +107,7 @@ void test_verify_constant_evaluation() {
 }
 
 // @brief aver 模块自测入口。
-void run() {
+export void run() {
 	test_verify_accepts_true();
 	test_source_msg_text_and_location();
 	test_source_msg_safety_and_cold_path();

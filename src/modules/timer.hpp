@@ -17,15 +17,17 @@ import std;
 import utils.aver;
 import utils.console;
 
+namespace common {
+
 // @brief 定时队列条件出队的结果状态。
-export enum class TryPopStatus {
+enum class TryPopStatus {
 	Empty,
 	ConditionFalse,
 	Success
 };
 
 // @brief 可唤醒工作线程的事件：唤醒标记加二元信号量。
-export class WakeEvent {
+class WakeEvent {
 	std::binary_semaphore sem{ 0 };
 	std::atomic<bool> signaled{ false };
 public:
@@ -58,12 +60,12 @@ public:
 };
 
 // @brief 超时定时器标签类型。
-export struct TimeoutTag {};
+struct TimeoutTag {};
 // @brief 周期定时器标签类型。
-export struct IntervalTag {};
+struct IntervalTag {};
 
 // @brief 定时事件：回调、周期、到期时间与取消标记。
-export struct TimerEvent {
+struct TimerEvent {
 	std::function<void()> fn;
 	std::chrono::steady_clock::duration interval;
 	std::chrono::steady_clock::time_point tp;
@@ -78,7 +80,7 @@ export struct TimerEvent {
 };
 
 // @brief 按触发时间升序、同时间按对象地址升序的严格全序比较器。
-export struct TimerEventCompare {
+struct TimerEventCompare {
 	using is_transparent = void;
 	bool operator()(const std::shared_ptr<TimerEvent>& lhs, const std::shared_ptr<TimerEvent>& rhs) const noexcept {
 		if (lhs->tp != rhs->tp) {
@@ -89,7 +91,7 @@ export struct TimerEventCompare {
 };
 
 // @brief 线程安全定时事件队列：读写锁保护的按到期时间排序集合。
-export template <class Mutex = std::shared_mutex>
+template <class Mutex = std::shared_mutex>
 class ConcurrentTimerQueue {
 public:
 	using value_type = std::shared_ptr<TimerEvent>;
@@ -490,8 +492,12 @@ public:
 	}
 };
 
-export namespace Test {
+} // namespace common
+
+namespace Test {
 namespace timer {
+
+using namespace common;
 
 namespace detail {
 
@@ -759,7 +765,7 @@ void test_destructor_stops_promptly() {
 }
 
 // @brief timer 模块自测入口。
-void run() {
+export void run() {
 	test_wake_event();
 	test_timer_event_compare();
 	test_concurrent_timer_queue();

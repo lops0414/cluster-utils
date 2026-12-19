@@ -2,10 +2,12 @@
 //  bench_core.cpp —— Property<T> 值模式：构造 / 读 / 写 / 订阅 / 批量
 //  每个用例都保证「条件成立」，不会触发 aver::verify 终止。
 // ============================================================================
+module;
+
+module utils.property;
 import std;
 import utils.aver;
 import utils.concurrency;
-import utils.property;
 
 #include "bench_util.hpp"
 
@@ -43,7 +45,7 @@ constexpr std::size_t kCtorIters = 300000;
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
 	bu::init_console();
 	std::cout << std::format("=== 组 0：对象布局（这决定了 cache 压力）===\n");
 	std::cout << std::format("sizeof(Property<int>)            = {:4} B   alignof={}\n", sizeof(Property<int>), alignof(Property<int>));

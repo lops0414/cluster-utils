@@ -5,9 +5,11 @@
 //   1) 读者在写压力下 PeekCopy() 的吞吐，以及**读到 T{}（读失败）的次数**；
 //   2) 多写者同时写同一个 Property 时，写者令牌 CAS 的争用代价。
 // ============================================================================
+module;
+
+module utils.property;
 import std;
 import utils.concurrency;
-import utils.property;
 
 #include "bench_util.hpp"
 
@@ -130,7 +132,7 @@ Result run_writers(int writers, int millis, bool sameProperty) {
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
 	bu::init_console();
 	std::cout << std::format("### 组 R1：1 写者 + N 读者（Property<wstring>，43 字符，200ms）\n");
 	std::cout << std::format("{:<6} {:14} {:14} {:10} {:12}\n", "读者数", "写/秒", "读/秒(总)", "空读次数", "空读率");

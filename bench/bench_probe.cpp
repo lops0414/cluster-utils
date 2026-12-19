@@ -8,9 +8,11 @@
 //  一切数字都是"本机同一台机器、同一个 Release、同一条测量路径"下的，
 //  不做跨平台比较。
 // ============================================================================
+module;
+
+module utils.property;
 import std;
 import utils.concurrency;
-import utils.property;
 
 #include "bench_util.hpp"
 
@@ -120,7 +122,7 @@ namespace {
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
 	bu::init_console();
 
 	table alloc("P0：堆分配");

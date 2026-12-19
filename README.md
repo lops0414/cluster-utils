@@ -11,11 +11,13 @@
 | `utils.aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
 | `utils.concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`）、跨平台 16 字节原子封装 `atomic16`（MSVC x64/ARM64 intrinsic、GCC `__sync`、AArch64 `__atomic`、`std::atomic_ref` 兜底） |
 | `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 内嵌单原子状态字 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象（`submit_work(std::move_only_function<void()>)`）、扁平 stop 传播与完成计数 |
-| `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>` / `Property<T&>`：值或引用视图、订阅派发、生命周期令牌、帧合并与不可变快照跨线程读 |
+| `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>`：订阅派发、生命周期令牌、帧合并与不可变快照跨线程读；引用视图与派发队列类型保留为模块内部实现 |
 | `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
 | `utils.timer` | `src/modules/timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
 
 模块依赖：`utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
+
+导出面：`utils.concurrency` 只导出 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `thread_pool`，`utils.property` 只导出 `Property`；其余模块只导出上表列出的公开类型与函数。`Test::<module>::run()` 是统一测试入口；压测程序作为 `utils.property` 的实现单元编译，以便访问内部测量点而不扩大对外导出面。
 
 ## 快速开始
 
@@ -43,6 +45,16 @@ import utils.timer;
 `src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主，并在配置期拒绝 GCC 15 及以下（其模块 bug c++/118904 无法干净链接）。
 
 环境要求：64 位目标（x86-64 / ARM64）、CMake 4.5+、C++23 模块支持（MSVC 19.52+、GCC 16+、Clang 21+ 均已实测）。GCC 必须用 16 及以上：GCC 15 的 `source_location::current()` 模块 bug（c++/118904）会留下未定义符号，无法干净链接。
+
+### 已知编译器限制：GCC 16 的模块 CMI 读取失败
+
+在 GCC 16 上构建本仓库时，**生产模块与全部 bench 均可编译运行，但 `modules_test` 会失败**：导入 `utils.lazy` 的测试单元报 `failed to read compiled module cluster …: Bad file data`，常伴随 `failed to load pendings for std::_Sp_counted_ptr_inplace<std::__future_base::_State_baseV2>`。触发点是 `Test::lazy` 段导出的 `std::future` 实例化把 `utils.lazy.gcm` 撑到约 28 MB（其余模块最大约 3 MB）；删除该测试段后 CMI 降到约 1.6 MB 且测试通过。
+
+**根因更正**：这不是 CMI 体积膨胀本身，也不是先前怀疑的 PR c++/129229。已用自建 GCC 16（仅打 PR c++/129229 的两行 `>`→`>=` 补丁，trunk 提交 `140f0e42`）做对照验证——该补丁能修好 129229 官方最小复现，但**修不好本项目**。本项目症状属于 PR c++/125635 / 125144 一类：GCC modules 对「虚析构基类 + 带析构函数的模板」的簇流式化缺陷（`tt_data_member` 的 `set_overrun`，由 r15-98 的 vtable emission ABI 引入），其官方最小复现同样失败，原版与打补丁版均失败。
+
+- PR c++/125635 / 125144 **至今没有上游修复提交**（gcc-mirror 全库搜索为 0，trunk `module.cc` 截至 2026-12-18 无相关提交），因此「等 GCC 16 正式版修复」的预期不成立。
+- `-fno-module-lazy` 绕行同样失败（换一个 cluster 号仍报 `Bad file data`）。
+- 本仓库已通过收窄导出面减小 CMI；若需运行 `modules_test`，请使用 **MSVC 19.52+ 或 Clang 21+**（均全绿）。该限制只影响 GCC 16 下的测试入口，不影响生产接口与 bench。
 
 ### 方式二：vcpkg 本地 registry
 

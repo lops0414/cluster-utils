@@ -1,6 +1,8 @@
 // @brief 组件性能基准：property / concurrency / console / timer（不含 aver 断言设施）。
+module;
+
+module utils.property;
 import std;
-import utils.property;
 import utils.concurrency;
 import utils.console;
 import utils.timer;
@@ -120,7 +122,20 @@ void property_section() {
 
 void concurrency_section() {
 	std::cout << std::format("\n=== concurrency：后端 ===\n");
-	std::cout << std::format("atomic16 backend = {}, is_lock_free = {}\n", mpmc_stats::atomic_backend(), int(mpmc_queue<int>::is_lock_free()));
+#if defined(_MSC_VER)
+# if defined(_M_ARM64) || defined(_M_ARM64EC)
+	const char* backend = "MSVC intrinsic (ARM64 ldaxp/stlxp)";
+# else
+	const char* backend = "MSVC intrinsic (lock cmpxchg16b)";
+# endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+	const char* backend = "AArch64 __atomic (casp / ldaxp+stlxp)";
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	const char* backend = "GCC __sync (lock cmpxchg16b)";
+#else
+	const char* backend = "std::atomic_ref<16B>";
+#endif
+	std::cout << std::format("atomic16 backend = {}, is_lock_free = {}\n", backend, int(mpmc_queue<int>::is_lock_free()));
 
 	bu::table t("concurrency：单线程原语");
 
@@ -153,7 +168,11 @@ void concurrency_section() {
 		t.add("mpmc_queue push + pop_chunk(256)（ns/批，256 元素）", timeit(4000, 5, [&](std::size_t n) {
 			for (std::size_t i = 0; i < n; ++i) {
 				for (int k = 0; k < 256; ++k) { q.push(k); }
-				pop_chunk(q, chunk, 256);
+				for (int k = 0; k < 256; ++k) {
+					auto item = q.pop();
+					if (!item) break;
+					chunk.push_back(std::move(*item));
+				}
 				keep(chunk.size());
 			}
 		}));
@@ -318,7 +337,7 @@ void timer_section() {
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
 	bu::init_console();
 	std::cout << std::format("=== cluster-utils 组件性能基准（排除 aver::verify）===\n");
 	property_section();

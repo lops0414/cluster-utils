@@ -5,14 +5,14 @@ import std;
 import utils.aver;
 export import utils.concurrency;
 
-export namespace common {
-	template <typename T>
+namespace common {
+	export template <typename T>
 	class lazy_task;
 
 	// @brief executor 抽象特征：自定义 executor 提供同名成员函数，或特化 executor_traits。
 	//   约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
 	//   try_run_one() / stop_requested()。thread_pool 已内置特化。
-	template <typename E>
+	export template <typename E>
 	struct executor_traits {
 		static std::size_t worker_count(E& e) noexcept { return e.worker_count(); }
 		static bool submit(E& e, std::move_only_function<void()> work) noexcept { return e.submit_work(std::move(work)); }
@@ -53,7 +53,7 @@ export namespace common {
 		}
 	};
 
-	template <typename E>
+	export template <typename E>
 	concept executor = requires(E& e, std::move_only_function<void()> work) {
 		{ executor_traits<std::remove_cvref_t<E>>::submit(e, std::move(work)) } -> std::same_as<bool>;
 		{ executor_traits<std::remove_cvref_t<E>>::worker_count(e) } -> std::convertible_to<std::size_t>;
@@ -1675,7 +1675,7 @@ export namespace common {
 
 	// @brief 惰性任务：首次 get() 求值并缓存结果；拷贝共享同一内部状态。
 	//   then 链使用堆上协程帧 + 对称转移，任意深度调用栈保持 O(1)。
-	template <typename T>
+	export template <typename T>
 	class lazy_task {
 	public:
 		using value_type = T;
@@ -3029,25 +3029,25 @@ export namespace common {
 		Pred pred;
 	};
 
-	template <typename Range, typename Fn>
+	export template <typename Range, typename Fn>
 	[[nodiscard]] auto for_each(Range&& range, Fn&& fn) {
 		return for_each_adaptor<Range, std::decay_t<Fn>>{
 			std::forward<Range>(range), std::forward<Fn>(fn)};
 	}
 
-	template <typename Range, typename Pred>
+	export template <typename Range, typename Pred>
 	[[nodiscard]] auto all(Range&& range, Pred&& pred) {
 		return all_adaptor<Range, std::decay_t<Pred>>{
 			std::forward<Range>(range), std::forward<Pred>(pred)};
 	}
 
-	template <typename Range, typename Pred>
+	export template <typename Range, typename Pred>
 	[[nodiscard]] auto any(Range&& range, Pred&& pred) {
 		return any_adaptor<Range, std::decay_t<Pred>>{
 			std::forward<Range>(range), std::forward<Pred>(pred)};
 	}
 
-	template <typename Range, typename Fn, executor E>
+	export template <typename Range, typename Fn, executor E>
 	auto operator|(for_each_adaptor<Range, Fn> adaptor, E& exec) -> lazy_task<void> {
 		using traits = executor_traits<std::remove_cvref_t<E>>;
 		auto source = std::make_shared<std::stop_source>();
@@ -3063,19 +3063,19 @@ export namespace common {
 		return detail::make_stop_task<void>(std::move(body), std::move(source));
 	}
 
-	template <typename Range, typename Pred, executor E>
+	export template <typename Range, typename Pred, executor E>
 	auto operator|(all_adaptor<Range, Pred> adaptor, E& exec) -> lazy_task<bool> {
 		return detail::make_quantifier_task<true>(std::move(adaptor), exec);
 	}
 
-	template <typename Range, typename Pred, executor E>
+	export template <typename Range, typename Pred, executor E>
 	auto operator|(any_adaptor<Range, Pred> adaptor, E& exec) -> lazy_task<bool> {
 		return detail::make_quantifier_task<false>(std::move(adaptor), exec);
 	}
 
 	// @brief 并行等待全部任务；全部完成后按参数顺序返回 tuple（跳过 void）或 void。
 	//   任一 task 抛异常不取消其他 task，全部完成后重抛第一个异常；stop_token 合并所有上游。
-	template <typename... Tasks>
+	export template <typename... Tasks>
 	auto when_all(Tasks&&... tasks) {
 		static_assert(sizeof...(Tasks) > 0, "when_all: at least one task is required");
 		static_assert((detail::is_lazy_task_v<Tasks> && ...),
@@ -3091,7 +3091,7 @@ export namespace common {
 
 	// @brief 首个完成任务即返回；混合结果用 variant<monostate, ...>（槽位 0 固定 monostate）。
 	//   首个完成后自动 request_stop 其余子任务；异常由首个完成者传播。
-	template <typename... Tasks>
+	export template <typename... Tasks>
 	auto when_any(Tasks&&... tasks) {
 		static_assert(sizeof...(Tasks) > 0, "when_any: at least one task is required");
 		static_assert((detail::is_lazy_task_v<Tasks> && ...),
@@ -3106,7 +3106,7 @@ export namespace common {
 	}
 
 	// @brief 同 when_any，但无论子任务结果类型均返回首个完成任务的索引。
-	template <typename... Tasks>
+	export template <typename... Tasks>
 	auto when_any_index(Tasks&&... tasks) -> lazy_task<std::size_t> {
 		static_assert(sizeof...(Tasks) > 0, "when_any_index: at least one task is required");
 		static_assert((detail::is_lazy_task_v<Tasks> && ...),
@@ -3120,21 +3120,21 @@ export namespace common {
 	}
 
 	// @brief schedule_from：上游完成后把结果投递到 executor 上发布，再返回给调用方。
-	template <typename T, typename E>
+	export template <typename T, typename E>
 		requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> schedule_from(lazy_task<T> upstream, E& exec) {
 		return detail::make_schedule_from<T, E>(std::move(upstream), exec);
 	}
 
 	// @brief transfer：把上游求值切换到 executor 上执行；then 等后续仍回到调用线程。
-	template <typename T, typename E>
+	export template <typename T, typename E>
 		requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> transfer(lazy_task<T> upstream, E& exec) {
 		return detail::make_transfer<T, E>(std::move(upstream), exec);
 	}
 
 	// @brief let_value：上游结果作为参数调用 fn 生成下游 lazy_task 并继续求值。
-	template <typename T, typename Fn>
+	export template <typename T, typename Fn>
 		requires (std::is_void_v<T> ? std::invocable<Fn&> : std::invocable<Fn&, T>)
 	[[nodiscard]] auto let_value(lazy_task<T> upstream, Fn&& fn) {
 		using fn_type = std::decay_t<Fn>;
@@ -3146,7 +3146,7 @@ export namespace common {
 	}
 
 	// @brief let_error：上游异常时调用 fn(exception_ptr) 生成恢复任务；成功时透传结果。
-	template <typename T, typename Fn>
+	export template <typename T, typename Fn>
 		requires std::invocable<Fn&, std::exception_ptr>
 	[[nodiscard]] lazy_task<T> let_error(lazy_task<T> upstream, Fn&& fn) {
 		using fn_type = std::decay_t<Fn>;
@@ -3159,7 +3159,7 @@ export namespace common {
 	}
 
 	// @brief let_stopped：上游完成时若 stop_token 已被请求，则调用 fn() 生成恢复任务。
-	template <typename T, typename Fn>
+	export template <typename T, typename Fn>
 		requires std::invocable<Fn&>
 	[[nodiscard]] lazy_task<T> let_stopped(lazy_task<T> upstream, Fn&& fn) {
 		using fn_type = std::decay_t<Fn>;
@@ -3172,13 +3172,13 @@ export namespace common {
 	}
 
 	// @brief split：转为可多播任务；所有副本共享同一状态，并发求值也只执行一次。
-	template <typename T>
+	export template <typename T>
 	[[nodiscard]] lazy_task<T> split(lazy_task<T> task) {
 		return task;
 	}
 
 	// @brief bulk：上游完成后按 [0, count) 并行调用 fn(index, value)，返回上游值。
-	template <typename T, typename Fn, typename E>
+	export template <typename T, typename Fn, typename E>
 		requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> bulk(lazy_task<T> upstream, std::size_t count, Fn&& fn, E& exec) {
 		return detail::make_bulk<T, E, std::decay_t<Fn>>(
@@ -3186,14 +3186,14 @@ export namespace common {
 	}
 
 	// @brief bulk（未指定 executor）：使用当前 worker 池或默认线程池。
-	template <typename T, typename Fn>
+	export template <typename T, typename Fn>
 	[[nodiscard]] lazy_task<T> bulk(lazy_task<T> upstream, std::size_t count, Fn&& fn) {
 		return detail::make_bulk<T, thread_pool, std::decay_t<Fn>>(
 			std::move(upstream), count, std::forward<Fn>(fn), detail::combinator_pool());
 	}
 
 	// @brief 异步启动任务：把 task.get() 投递到 executor 后台执行；配合 co_await / get() 等待。
-	template <typename T, typename E>
+	export template <typename T, typename E>
 		requires executor<std::remove_cvref_t<E>>
 	bool start_on(lazy_task<T> task, E& exec) noexcept {
 		using traits = executor_traits<std::remove_cvref_t<E>>;
@@ -3218,7 +3218,7 @@ export namespace common {
 	}
 } // namespace common
 
-export namespace Test {
+namespace Test {
 namespace lazy {
 // @brief 带超时的同步测试执行器：完成信号量 + try_acquire_until 阻塞到期等待，超时返回 false（避免卡死测试进程）。
 template <typename Fn>
@@ -4927,7 +4927,7 @@ void test_deep_nested_combinators() {
 	common::detail::default_combinator_pool().wait_for_idle();
 }
 
-void run() {
+export void run() {
 	test_lazy_task_core();
 	test_lazy_task_then_and_exceptions();
 	test_adaptors_basic();

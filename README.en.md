@@ -11,11 +11,13 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
 | `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`), and cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback) |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
-| `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>` / `Property<T&>`: value or reference views, subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads |
+| `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; reference views and dispatch-queue types remain module-internal |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
 | `utils.timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
 
 Dependency chain: `utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`; `utils.lazy` depends on `utils.concurrency` and `utils.aver`.
+
+Export surface: `utils.concurrency` exports only `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `thread_pool`, and `utils.property` exports only `Property`; other modules export only the public types and functions listed above. `Test::<module>::run()` is the unified test entry point, while the benchmarks compile as implementation units of `utils.property` so they can reach internal measurement points without widening the public export surface.
 
 ## Quick Start
 
@@ -43,6 +45,16 @@ import utils.timer;
 `src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`, and rejects GCC 15 or older at configure time (its module bug c++/118904 cannot link cleanly).
 
 Requirements: 64-bit target (x86-64 / ARM64), CMake 4.5+, C++23 module support (tested with MSVC 19.52+, GCC 16+, Clang 21+). GCC 16+ is mandatory: GCC 15's module `source_location::current()` bug (c++/118904) leaves undefined symbols and cannot link cleanly.
+
+### Known compiler limitation: GCC 16 module CMI read failure
+
+When building this repository with GCC 16, **all production modules and every bench target compile and run, but `modules_test` fails**: the translation unit importing `utils.lazy` reports `failed to read compiled module cluster …: Bad file data`, often followed by `failed to load pendings for std::_Sp_counted_ptr_inplace<std::__future_base::_State_baseV2>`. The trigger is the `std::future` instantiations exported by the `Test::lazy` section, which inflate `utils.lazy.gcm` to about 28 MB (every other module is at most ~3 MB); removing that test section shrinks the CMI to ~1.6 MB and the test passes.
+
+**Root cause correction**: this is not CMI bloat by itself, nor the previously suspected PR c++/129229. A controlled check with a self-built GCC 16 carrying only the PR c++/129229 two-line `>`→`>=` patch (trunk commit `140f0e42`) showed that the patch fixes 129229's own minimal reproducer but **does not fix this project**. The symptom here belongs to the PR c++/125635 / 125144 class: a GCC modules cluster-streaming defect for "virtual-destructor base classes plus templates with destructors" (`set_overrun` on `tt_data_member`, introduced by the r15-98 vtable-emission ABI); its own minimal reproducer fails identically on both the stock and patched compilers.
+
+- PR c++/125635 / 125144 have **no upstream fix to date** (zero matching commits in the gcc-mirror search; trunk `module.cc` has no related commit through 2026-12-18), so "wait for a GCC 16 release fix" will not help.
+- The `-fno-module-lazy` workaround also fails (a different cluster number, same `Bad file data`).
+- This repository has already narrowed its export surface to reduce the CMI; to run `modules_test`, use **MSVC 19.52+ or Clang 21+** (both fully green). The limitation affects only the test entry under GCC 16, not the production interfaces or benches.
 
 ### Option 2: vcpkg local registry
 

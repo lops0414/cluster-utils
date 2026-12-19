@@ -21,7 +21,7 @@ extern "C" void __yield(void);
 import std;
 import utils.aver;
 
-export namespace common {
+namespace common {
 
 	// @brief 队列内部计数、自旋让步与测试缝 hook。
 	namespace queue_detail {
@@ -234,7 +234,7 @@ export namespace common {
 	//   四条通道在编译期选定，方法体内只用 if constexpr 分派，不再按宏切整段类定义；
 	//   底层由 atomic16_detail 的 raw128（__int128 或 {long long lo, hi}）承载，T 与 raw128
 	//   之间用 std::bit_cast 互转。注意：CAS 读回式 load() 要求存储位于可写内存（不能是只读段）。
-	template <typename T>
+	export template <typename T>
 	class atomic16 {
 		static_assert(sizeof(T) == 16, "atomic16 只接受 16 字节类型");
 		static_assert(alignof(T) == 16, "atomic16 要求 16 字节对齐");
@@ -337,7 +337,7 @@ export namespace common {
 	};
 
 	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
-	template <typename T>
+	export template <typename T>
 	class mpmc_queue {
 	private:
 		struct node;
@@ -933,7 +933,7 @@ export namespace common {
 #endif
 
 	// @brief 基于 mpmc_queue 的 PMR 内存池（28 档 size class，32 块一批）。
-	class mpmc_pool_resource final : public std::pmr::unsynchronized_pool_resource {
+	export class mpmc_pool_resource final : public std::pmr::unsynchronized_pool_resource {
 	public:
 		static constexpr std::size_t max_supported_alignment = alignof(std::max_align_t);
 		static constexpr std::size_t chunks_per_refill = 32;
@@ -1058,62 +1058,39 @@ export namespace common {
 		return &res;
 	}
 
-	// @brief 属性模板主声明：值形态特化在 utils.property 模块，引用视图形态在下。
-	template <class T, bool = std::is_lvalue_reference_v<T>>
-	class Property;
-
-	namespace detail {
-		struct PropertyAccess;
-	}
-
-	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调。
-	template <class T>
-	class Property<T&, true> {
+	// @brief thread_pool::thread_count 使用的轻量 getter/setter 视图（模块内实现细节）。
+	class thread_count_view {
 	public:
-		using Getter = std::function<T()>;
-		using Setter = std::function<void(const T&)>;
-		using WriteInterceptor = std::function<bool(const T&)>;
-		using ChangedCallback = std::function<void(const T&)>;
+		using getter_type = std::function<std::size_t()>;
+		using setter_type = std::function<void(const std::size_t&)>;
+		using write_interceptor_type = std::function<bool(const std::size_t&)>;
+		using changed_callback_type = std::function<void(const std::size_t&)>;
 
-		friend struct detail::PropertyAccess;
+		thread_count_view() = default;
+		thread_count_view(getter_type getter, setter_type setter)
+			: getter_(std::move(getter)), setter_(std::move(setter)) {}
 
-		Property() = default;
-		// @brief 构造只读 getter 视图。
-		explicit Property(Getter getter)
-			: getter_(std::move(getter)) {
-		}
-		// @brief 构造 getter + setter 可写视图。
-		Property(Getter getter, Setter setter)
-			: getter_(std::move(getter)), setter_(std::move(setter)) {
-		}
+		thread_count_view(const thread_count_view&) = delete;
+		thread_count_view& operator=(const thread_count_view&) = delete;
+		thread_count_view(thread_count_view&&) = default;
+		thread_count_view& operator=(thread_count_view&&) = default;
 
-		Property(const Property&) = delete;
-		Property& operator=(const Property&) = delete;
-		Property(Property&&) = default;
-		Property& operator=(Property&&) = default;
-
-		// @brief 经写拦截器后调用 setter 并触发变更回调。
 		template <typename U>
-			requires (!std::same_as<std::remove_cvref_t<U>, Property>) && std::constructible_from<T, U>
-		Property& operator=(U&& value) {
-			T typed(std::forward<U>(value));
-			if (interceptor_ && interceptor_(typed)) {
-				return *this;
-			}
-			if (setter_) {
-				setter_(typed);
-			}
-			if (changed_) {
-				changed_(typed);
-			}
+			requires (!std::same_as<std::remove_cvref_t<U>, thread_count_view>) &&
+			         std::constructible_from<std::size_t, U>
+		thread_count_view& operator=(U&& value) {
+			std::size_t typed(std::forward<U>(value));
+			if (interceptor_ && interceptor_(typed)) return *this;
+			if (setter_) setter_(typed);
+			if (changed_) changed_(typed);
 			return *this;
 		}
 
-		void ChangedInvolve(ChangedCallback callback) {
+		void ChangedInvolve(changed_callback_type callback) {
 			changed_ = std::move(callback);
 		}
 
-		void SetWriteInterceptor(WriteInterceptor interceptor) {
+		void SetWriteInterceptor(write_interceptor_type interceptor) {
 			interceptor_ = std::move(interceptor);
 		}
 
@@ -1121,55 +1098,28 @@ export namespace common {
 			return static_cast<bool>(interceptor_);
 		}
 
-		operator T() const {
-			return getter_ ? getter_() : T{};
+		[[nodiscard]] operator std::size_t() const {
+			return getter_ ? getter_() : std::size_t{ 0 };
+		}
+
+		template <class U>
+			requires std::is_arithmetic_v<U>
+		[[nodiscard]] bool operator==(U rhs) const {
+			return static_cast<std::size_t>(*this) == static_cast<std::size_t>(rhs);
+		}
+
+		template <class U>
+			requires std::is_arithmetic_v<U>
+		[[nodiscard]] bool operator!=(U rhs) const {
+			return !(*this == rhs);
 		}
 
 	private:
-		Getter getter_;
-		Setter setter_;
-		WriteInterceptor interceptor_;
-		ChangedCallback changed_;
+		getter_type getter_;
+		setter_type setter_;
+		write_interceptor_type interceptor_;
+		changed_callback_type changed_;
 	};
-
-	namespace detail {
-		struct PropertyAccess {
-			template <typename T>
-			static typename Property<T&>::Setter Writer(const Property<T&>& property) {
-				return property.setter_;
-			}
-
-			template <typename T>
-			static typename Property<T&>::Getter Reader(const Property<T&>& property) {
-				return property.getter_;
-			}
-
-			template <typename T>
-			static bool Writable(const Property<T&>& property) {
-				return static_cast<bool>(property.setter_);
-			}
-		};
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator==(const Property<T&>& lhs, const T& rhs) {
-		return static_cast<T>(lhs) == rhs;
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator==(const T& lhs, const Property<T&>& rhs) {
-		return lhs == static_cast<T>(rhs);
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator!=(const Property<T&>& lhs, const T& rhs) {
-		return !(lhs == rhs);
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator!=(const T& lhs, const Property<T&>& rhs) {
-		return !(lhs == rhs);
-	}
 
 	namespace thread_pool_detail {
 
@@ -1288,7 +1238,7 @@ export namespace common {
 	//   shared_ptr<thread_pool>），~thread_pool() 也只发出停止信号并立即返回；core 由 worker
 	//   入口的 shared_ptr 保活，最后退出的 worker 在 ~core() 中回收其余线程（分离自身），
 	//   不会再出现"在自身 worker 上 join 自己"的 resource_deadlock_would_occur / terminate。
-	class thread_pool {
+	export class thread_pool {
 	public:
 		using task_type = thread_pool_detail::task;
 
@@ -1785,7 +1735,7 @@ export namespace common {
 
 	public:
 		// @brief 线程数配置视图：读取返回当前工作线程数；写入实时增减工作线程（>=1）。
-		Property<std::size_t&> thread_count;
+		thread_count_view thread_count;
 
 		// @brief 构造线程池；threads=0 时取硬件并发数。
 		explicit thread_pool(std::size_t threads = 0,
@@ -1899,7 +1849,7 @@ export namespace common {
 
 }
 
-export namespace Test {
+namespace Test {
 namespace concurrency {
 
 namespace detail {
@@ -2476,7 +2426,7 @@ void test_thread_pool_raii_node_reclaim() {
 }
 
 // @brief concurrency 模块自测入口。
-void run() {
+export void run() {
 	reset_hooks();
 	test_atomic16_basic();
 	test_queue_backend_and_stats();

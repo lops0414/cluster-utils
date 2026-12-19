@@ -8,9 +8,11 @@
 //  注意：数字与容器里 g++ 13 的那份不可比（编译器、std 实现、分配器都不同），
 //  但同一台机器上「优化前 / 优化后」是同一条测量路径，可以比。
 // ============================================================================
+module;
+
+module utils.property;
 import std;
 import utils.concurrency;
-import utils.property;
 
 #include "bench_util.hpp"
 
@@ -359,7 +361,7 @@ void queue_section() {
 
 }  // namespace
 
-int main() {
+extern "C++" int main() {
 	bu::init_console();
 	std::cout << std::format("### bench_cost —— 「代价」基线（MSVC 19.52 / C++23 modules / Release）\n");
 
