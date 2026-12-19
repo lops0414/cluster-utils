@@ -4034,8 +4034,8 @@ void test_worker_assist_and_deadlock() {
 	// A. 1-worker 嵌套 get
 	{
 		auto pool = std::make_shared<common::thread_pool>(1);
-		// 任务闭包只捕获裸指针：若捕获 shared_ptr 且主线程先释放，最后一份引用会在
-		// 池自身 worker 上析构 thread_pool，导致自 join 抛出 resource_deadlock_would_occur。
+		// 任务闭包只捕获裸指针（省一次 shared_ptr 引用计数）；即使闭包捕获 shared_ptr
+		// 并持有最后一份引用，thread_pool 也已能在自身 worker 上安全析构（见场景 E）。
 		auto* raw_pool = pool.get();
 		std::atomic<long long> sum{ 0 };
 		std::atomic<bool> finished{ false };
@@ -4153,6 +4153,43 @@ void test_worker_assist_and_deadlock() {
 		pool->wait_for_idle();
 		const auto stats = pool->snapshot();
 		aver::verify(stats.submitted == stats.completed, "场景 D：无泄漏任务");
+	}
+
+	// E. 任务闭包捕获 shared_ptr 且持有最后一份引用：句柄在池自身 worker 上析构也必须安全
+	{
+		struct release_probe {
+			std::shared_ptr<common::thread_pool> holder;
+			std::atomic<bool>* released;
+			~release_probe() {
+				holder.reset();  // 在 task 对象析构线程（此处为池自身 worker）释放最后一份 shared_ptr
+				released->store(true, std::memory_order_release);
+			}
+		};
+		std::atomic<bool> started{ false };
+		std::atomic<bool> proceed{ false };
+		std::atomic<bool> released{ false };
+		auto pool = std::make_shared<common::thread_pool>(2);
+		auto* raw = pool.get();
+		release_probe probe{ pool, &released };
+		auto future = raw->submit([probe = std::move(probe), &started, &proceed]() mutable {
+			auto inner = probe.holder->submit([] { return 21; });
+			started.store(true, std::memory_order_release);
+			while (!proceed.load(std::memory_order_acquire)) {
+				std::this_thread::yield();
+			}
+			return inner.get() * 2;
+		});
+		pool.reset();  // 主线程放手：闭包中的 holder 成为最后一份 shared_ptr
+		while (!started.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		proceed.store(true, std::memory_order_release);
+		aver::verify(future.get() == 42, "场景 E：闭包自持 thread_pool 并嵌套提交结果正确");
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!released.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::yield();
+		}
+		aver::verify(released.load(std::memory_order_acquire), "场景 E：最后一份 shared_ptr 在 worker 上安全释放");
 	}
 }
 

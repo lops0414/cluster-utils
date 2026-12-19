@@ -1143,12 +1143,19 @@ export namespace common {
 	}
 
 	// @brief 基于共享 mpmc_queue 的线程池：推出/窃取双调度路径。
+	//   句柄与运行状态分离：worker 线程只捕获 core 的 shared_ptr，不依赖 thread_pool 句柄存活。
+	//   即使最后一个 shared_ptr<thread_pool> 在池自身 worker 上释放（例如任务闭包捕获了
+	//   shared_ptr<thread_pool>），~thread_pool() 也只发出停止信号并立即返回；core 由 worker
+	//   入口的 shared_ptr 保活，最后退出的 worker 在 ~core() 中回收其余线程（分离自身），
+	//   不会再出现"在自身 worker 上 join 自己"的 resource_deadlock_would_occur / terminate。
 	class thread_pool {
 	public:
 		using task_type = thread_pool_detail::task;
 
-		// @brief 线程数配置视图：读取返回当前工作线程数；写入实时增减工作线程（>=1）。
-		Property<std::size_t&> thread_count;
+		[[nodiscard]] static std::size_t default_thread_count() noexcept {
+			const unsigned hc = std::thread::hardware_concurrency();
+			return hc == 0 ? std::size_t{ 1 } : static_cast<std::size_t>(hc);
+		}
 
 		// @brief 任务抛异常时的处理策略。
 		enum class exception_policy {
@@ -1174,46 +1181,498 @@ export namespace common {
 			std::size_t thread_count{ 0 };
 		};
 
-		[[nodiscard]] static std::size_t default_thread_count() noexcept {
-			const unsigned hc = std::thread::hardware_concurrency();
-			return hc == 0 ? std::size_t{ 1 } : static_cast<std::size_t>(hc);
-		}
+	private:
+		// @brief 线程池运行状态：所有字段与调度逻辑都在 core 中，worker 线程只捕获 core 的 shared_ptr。
+		struct core : std::enable_shared_from_this<core> {
+			core(std::size_t threads, exception_policy policy) : exception_policy_(policy) {
+				if (threads == 0) threads = thread_pool::default_thread_count();
+				worker_target_.store(threads, std::memory_order_release);
+				workers_.reserve(threads);
+			}
+
+			~core() noexcept {
+				// 常规路径下 worker 已全部 join（jthread 不可 join）；若 core 在最后一个 worker
+				// 上释放（句柄在 worker 上析构），则分离自身并 join 其余已退出的线程。
+				const auto self = std::this_thread::get_id();
+				for (auto& w : workers_) {
+					if (!w.joinable()) continue;
+					if (w.get_id() == self) {
+						w.detach();
+					}
+					else {
+						w.join();
+					}
+				}
+			}
+
+			void start() {
+				const std::size_t threads = worker_target_.load(std::memory_order_acquire);
+				try {
+					for (std::size_t i = 0; i < threads; ++i) {
+						spawn_worker(i);
+					}
+				}
+				catch (...) {
+					worker_target_.store(current_workers_.load(std::memory_order_acquire),
+						std::memory_order_release);
+					request_stop();
+					join_all();
+					throw;
+				}
+			}
+
+			void spawn_worker(std::size_t index) {
+				auto self = shared_from_this();
+				spawned_total_.fetch_add(1, std::memory_order_acq_rel);
+				try {
+					workers_.emplace_back([self = std::move(self), index] { self->worker_loop(index); });
+				}
+				catch (...) {
+					spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
+					throw;
+				}
+				current_workers_.fetch_add(1, std::memory_order_acq_rel);
+			}
+
+			// @brief 提交任务并返回 future。
+			template <typename F, typename... Args>
+				requires std::invocable<F, Args...>
+			[[nodiscard]] auto submit(F&& f, Args&&... args)
+				-> std::future<std::invoke_result_t<F, Args...>> {
+				using R = std::invoke_result_t<F, Args...>;
+				if (!accepting_.load(std::memory_order_acquire)) {
+					throw std::runtime_error("thread_pool: submit() after shutdown");
+				}
+				std::promise<R> promise;
+				std::future<R> future = promise.get_future();
+				auto nudge = [call = std::forward<F>(f),
+					...captured = std::forward<Args>(args),
+					p = std::move(promise)]() mutable {
+						try {
+							if constexpr (std::is_void_v<R>) {
+								std::invoke(std::move(call), std::move(captured)...);
+								p.set_value();
+							}
+							else {
+								p.set_value(std::invoke(std::move(call), std::move(captured)...));
+							}
+						}
+						catch (...) {
+
+							p.set_exception(std::current_exception());
+							throw;
+						}
+					};
+				submitted_.fetch_add(1, std::memory_order_relaxed);
+				try {
+					queue_.push(task_type(std::move(nudge)));
+				}
+				catch (...) {
+					submitted_.fetch_sub(1, std::memory_order_relaxed);
+					throw;
+				}
+				bump_activity();
+				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+				wake_epoch_.notify_one();
+				return future;
+			}
+
+			// @brief 投递无结果任务（不创建 future/promise），供执行器适配层使用。
+			template <typename F>
+				requires std::invocable<F>
+			void post(F&& f) {
+				if (!accepting_.load(std::memory_order_acquire)) {
+					throw std::runtime_error("thread_pool: post() after shutdown");
+				}
+				submitted_.fetch_add(1, std::memory_order_relaxed);
+				try {
+					queue_.push(task_type(std::forward<F>(f)));
+				}
+				catch (...) {
+					submitted_.fetch_sub(1, std::memory_order_relaxed);
+					throw;
+				}
+				bump_activity();
+				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+				wake_epoch_.notify_one();
+			}
+
+			// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
+			[[nodiscard]] std::uint64_t activity_epoch() const noexcept {
+				return activity_epoch_.load(std::memory_order_acquire);
+			}
+
+			// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
+			void notify_activity() noexcept {
+				bump_activity();
+			}
+
+			void wait_activity(std::uint64_t observed) const noexcept {
+				activity_waiters_.fetch_add(1, std::memory_order_seq_cst);
+				while (activity_epoch_.load(std::memory_order_seq_cst) == observed) {
+					activity_epoch_.wait(observed, std::memory_order_acquire);
+				}
+				activity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+			}
+
+			// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
+			[[nodiscard]] bool try_run_one() noexcept {
+				if (stop_.load(std::memory_order_acquire)) {
+					return false;
+				}
+				// 外部线程执行任务时，任务闭包可能释放最后一个 shared_ptr<thread_pool>；
+				// 持有一份 core 引用直到调用结束，避免 core 在调用栈内被析构。
+				std::shared_ptr<core> keep;
+				if (current_core_ != this) {
+					keep = shared_from_this();
+				}
+				auto popped = queue_.pop();
+				if (!popped) {
+					return false;
+				}
+				dequeued_.fetch_add(1, std::memory_order_relaxed);
+				execute_assist(std::move(*popped));
+				return true;
+			}
+
+			// @brief 停止接收新任务并关闭工作线程。
+			void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
+				lock_structure();
+				accepting_.store(false, std::memory_order_release);
+				if (policy == shutdown_policy::drain_pending) {
+					wait_for_idle();
+				}
+				request_stop();
+				join_all();
+				drain_cancel();
+				unlock_structure();
+			}
+
+			// @brief 等待所有已提交任务完成。
+			void wait_for_idle() const noexcept {
+				const std::uint64_t target = submitted_.load(std::memory_order_acquire);
+				std::uint64_t done = completed_.load(std::memory_order_acquire);
+				while (done < target && !stop_.load(std::memory_order_acquire)) {
+					completed_.wait(done, std::memory_order_acquire);
+					done = completed_.load(std::memory_order_acquire);
+				}
+			}
+
+			void wait_for_stop_requested() const noexcept {
+				while (!stop_.load(std::memory_order_acquire)) {
+					stop_.wait(false, std::memory_order_acquire);
+				}
+			}
+
+			void wait_for_cancelled(std::uint64_t count) const noexcept {
+				std::uint64_t c = cancelled_.load(std::memory_order_acquire);
+				while (c < count) {
+					cancelled_.wait(c, std::memory_order_acquire);
+					c = cancelled_.load(std::memory_order_acquire);
+				}
+			}
+
+			void wait_until_workers_sleeping() const noexcept {
+				const std::uint64_t want =
+					static_cast<std::uint64_t>(current_workers_.load(std::memory_order_acquire));
+				std::uint64_t s = sleeping_workers_.load(std::memory_order_acquire);
+				while (s < want && !stop_.load(std::memory_order_acquire)) {
+					sleeping_workers_.wait(s, std::memory_order_acquire);
+					s = sleeping_workers_.load(std::memory_order_acquire);
+				}
+			}
+
+			[[nodiscard]] bool stop_requested() const noexcept {
+				return stop_.load(std::memory_order_acquire);
+			}
+			[[nodiscard]] exception_policy get_exception_policy() const noexcept {
+				return exception_policy_;
+			}
+			// @brief 读取当前运行统计。
+			[[nodiscard]] stats_snapshot snapshot() const noexcept {
+				stats_snapshot s;
+				s.submitted = submitted_.load(std::memory_order_relaxed);
+				s.completed = completed_.load(std::memory_order_relaxed);
+				s.dequeued = dequeued_.load(std::memory_order_relaxed);
+				s.stolen = stolen_.load(std::memory_order_relaxed);
+				s.exceptions = exceptions_.load(std::memory_order_relaxed);
+				s.cancelled = cancelled_.load(std::memory_order_relaxed);
+				s.queue_size = queue_.size();
+				s.thread_count = current_workers_.load(std::memory_order_acquire);
+				return s;
+			}
+
+			task_type fetch(bool woke_from_wait) noexcept {
+				if (woke_from_wait) {
+					if (auto t = queue_.pop_tail()) {
+						stolen_.fetch_add(1, std::memory_order_relaxed);
+						return task_type(std::move(*t));
+					}
+				}
+				if (auto t = queue_.pop()) {
+					dequeued_.fetch_add(1, std::memory_order_relaxed);
+					return task_type(std::move(*t));
+				}
+				if (!woke_from_wait) {
+					if (auto t = queue_.pop_tail()) {
+						stolen_.fetch_add(1, std::memory_order_relaxed);
+						return task_type(std::move(*t));
+					}
+				}
+				return task_type{};
+			}
+
+			void execute(task_type&& t) noexcept {
+				try {
+					t();
+				}
+				catch (...) {
+					exceptions_.fetch_add(1, std::memory_order_relaxed);
+					completed_.fetch_add(1, std::memory_order_release);
+					completed_.notify_all();
+					if (exception_policy_ == exception_policy::stop_pool) {
+
+						request_stop();
+					}
+					return;
+				}
+				completed_.fetch_add(1, std::memory_order_release);
+				completed_.notify_all();
+			}
+
+			// @brief 与 execute 相同地记账，但异常时绝不触发 stop_pool（协助路径专用）。
+			void execute_assist(task_type&& t) noexcept {
+				try {
+					t();
+				}
+				catch (...) {
+					exceptions_.fetch_add(1, std::memory_order_relaxed);
+					completed_.fetch_add(1, std::memory_order_release);
+					completed_.notify_all();
+					return;
+				}
+				completed_.fetch_add(1, std::memory_order_release);
+				completed_.notify_all();
+			}
+
+			void worker_loop(std::size_t id) noexcept {
+				current_core_ = this;
+				bool woke = false;
+				for (;;) {
+					if (retire_requested(id)) {
+						// 退出前把可能被本 worker 抢到的任务唤醒接力给其他 worker。
+						wake_epoch_.notify_one();
+						break;
+					}
+					const std::uint64_t observed = wake_epoch_.load(std::memory_order_acquire);
+					task_type t = fetch(woke);
+					woke = false;
+					if (t) {
+						execute(std::move(t));
+						continue;
+					}
+					if (retire_requested(id)) {
+						wake_epoch_.notify_one();
+						break;
+					}
+					sleeping_workers_.fetch_add(1, std::memory_order_release);
+					sleeping_workers_.notify_all();
+					while (wake_epoch_.load(std::memory_order_acquire) == observed) {
+						wake_epoch_.wait(observed, std::memory_order_acquire);
+					}
+					sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+					woke = true;
+				}
+				exited_total_.fetch_add(1, std::memory_order_release);
+			}
+
+			// @brief 工作线程退出条件：全局停止或编号超出目标线程数。
+			[[nodiscard]] bool retire_requested(std::size_t id) const noexcept {
+				return stop_.load(std::memory_order_acquire)
+					|| id >= worker_target_.load(std::memory_order_acquire);
+			}
+
+			void lock_structure() noexcept {
+				while (shutdown_lock_.exchange(true, std::memory_order_acquire)) {
+					shutdown_lock_.wait(true, std::memory_order_acquire);
+				}
+			}
+
+			void unlock_structure() noexcept {
+				shutdown_lock_.store(false, std::memory_order_release);
+				shutdown_lock_.notify_all();
+			}
+
+			// @brief 串行化 resize / shutdown 对 workers_ 的修改。
+			struct structure_lock_guard {
+				core& state;
+
+				explicit structure_lock_guard(core& target) noexcept : state(target) {
+					state.lock_structure();
+				}
+				~structure_lock_guard() { state.unlock_structure(); }
+				structure_lock_guard(const structure_lock_guard&) = delete;
+				structure_lock_guard& operator=(const structure_lock_guard&) = delete;
+			};
+
+			[[nodiscard]] std::size_t live_workers() const noexcept {
+				return spawned_total_.load(std::memory_order_acquire)
+					- exited_total_.load(std::memory_order_acquire);
+			}
+
+			// @brief 写入线程数配置：扩容立即增开线程，缩容等待多余线程退出后回收。
+			void set_thread_count(std::size_t requested) {
+				if (requested == 0) {
+					throw std::invalid_argument("thread_pool: thread_count must be >= 1");
+				}
+				structure_lock_guard guard(*this);
+				if (stop_.load(std::memory_order_acquire) || !accepting_.load(std::memory_order_acquire)) {
+					throw std::runtime_error("thread_pool: thread_count write after shutdown");
+				}
+				const std::size_t current = current_workers_.load(std::memory_order_acquire);
+				if (requested == current) {
+					worker_target_.store(requested, std::memory_order_release);
+					return;
+				}
+				if (requested > current) {
+					worker_target_.store(requested, std::memory_order_release);
+					workers_.reserve(requested);
+					try {
+						for (std::size_t index = current; index < requested; ++index) {
+							spawn_worker(index);
+						}
+					}
+					catch (...) {
+						worker_target_.store(current_workers_.load(std::memory_order_acquire),
+							std::memory_order_release);
+						throw;
+					}
+					return;
+				}
+				worker_target_.store(requested, std::memory_order_release);
+				// 只唤醒一次全部 worker，直接 join 多余线程退出；避免循环释放信号量造成计数膨胀。
+				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+				wake_epoch_.notify_all();
+				while (workers_.size() > requested) {
+					if (workers_.back().joinable()) {
+						workers_.back().join();
+					}
+					workers_.pop_back();
+				}
+				current_workers_.store(requested, std::memory_order_release);
+			}
+
+			// @brief 仅当有 worker 正在协助等待时通知活动纪元，避免热路径无条件 notify_all。
+			void bump_activity() noexcept {
+				activity_epoch_.fetch_add(1, std::memory_order_seq_cst);
+				if (activity_waiters_.load(std::memory_order_seq_cst) != 0) {
+					activity_epoch_.notify_all();
+				}
+			}
+
+			void request_stop() noexcept {
+				accepting_.store(false, std::memory_order_release);
+				const bool was_stopped = stop_.exchange(true, std::memory_order_acq_rel);
+				if (!was_stopped) {
+					stop_.notify_all();
+					completed_.notify_all();
+					sleeping_workers_.notify_all();
+
+					wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+					wake_epoch_.notify_all();
+					drain_cancel();
+				}
+			}
+
+			void drain_cancel() noexcept {
+				for (int round = 0; round < 2; ++round) {
+					bool any = false;
+					while (auto t = queue_.pop()) {
+						t.reset();
+						cancelled_.fetch_add(1, std::memory_order_release);
+						cancelled_.notify_all();
+						any = true;
+					}
+					while (auto t = queue_.pop_tail()) {
+						t.reset();
+						cancelled_.fetch_add(1, std::memory_order_release);
+						cancelled_.notify_all();
+						any = true;
+					}
+					if (!any) break;
+				}
+			}
+
+			void join_all() noexcept {
+				const auto self = std::this_thread::get_id();
+				for (auto& w : workers_) {
+					if (!w.joinable()) continue;
+					// 在自身 worker 上调用 shutdown() 时跳过自己，由 ~core() 兜底。
+					if (w.get_id() == self) continue;
+					w.join();
+				}
+			}
+
+			mpmc_queue<task_type> queue_;
+			std::atomic<std::uint64_t> wake_epoch_{ 0 };
+			std::atomic<std::size_t> worker_target_{ 0 };
+			std::atomic<std::size_t> spawned_total_{ 0 };
+			std::atomic<std::size_t> exited_total_{ 0 };
+			std::atomic<std::size_t> current_workers_{ 0 };
+			std::atomic<bool> stop_{ false };
+			std::atomic<bool> accepting_{ true };
+			std::atomic<bool> shutdown_lock_{ false };
+			exception_policy exception_policy_;
+			std::vector<std::jthread> workers_;
+
+			std::atomic<std::uint64_t> submitted_{ 0 };
+			std::atomic<std::uint64_t> completed_{ 0 };
+			std::atomic<std::uint64_t> sleeping_workers_{ 0 };
+			std::atomic<std::uint64_t> dequeued_{ 0 };
+			std::atomic<std::uint64_t> stolen_{ 0 };
+			std::atomic<std::uint64_t> exceptions_{ 0 };
+			std::atomic<std::uint64_t> cancelled_{ 0 };
+			std::atomic<std::uint64_t> activity_epoch_{ 0 };
+			mutable std::atomic<std::uint32_t> activity_waiters_{ 0 };
+
+			// @brief 当前线程所属的 core；worker_loop 入口设置，供 current() 与自 join 检测使用。
+			inline static thread_local core* current_core_ = nullptr;
+			// @brief 公开句柄指针；句柄析构开始时置空，避免 current() 返回悬空指针。
+			std::atomic<thread_pool*> owner_{ nullptr };
+		};
+
+		std::shared_ptr<core> core_;
+
+	public:
+		// @brief 线程数配置视图：读取返回当前工作线程数；写入实时增减工作线程（>=1）。
+		Property<std::size_t&> thread_count;
 
 		// @brief 构造线程池；threads=0 时取硬件并发数。
 		explicit thread_pool(std::size_t threads = 0,
 			exception_policy policy = exception_policy::stop_pool)
-			: thread_count(
-				[this]() -> std::size_t {
-					return current_workers_.load(std::memory_order_acquire);
-				},
-				[this](const std::size_t& count) { set_thread_count(count); }),
-			  exception_policy_(policy) {
-			if (threads == 0) threads = default_thread_count();
-			workers_.reserve(threads);
-			worker_target_.store(threads, std::memory_order_release);
-			try {
-				for (std::size_t i = 0; i < threads; ++i) {
-					spawned_total_.fetch_add(1, std::memory_order_acq_rel);
-					try {
-						workers_.emplace_back([this, i] { worker_loop(i); });
-					}
-					catch (...) {
-						spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
-						throw;
-					}
-					current_workers_.fetch_add(1, std::memory_order_acq_rel);
-				}
-			}
-			catch (...) {
-				const std::size_t started = current_workers_.load(std::memory_order_acquire);
-				worker_target_.store(started, std::memory_order_release);
-				request_stop();
-				join_all();
-				throw;
-			}
+			: core_(std::make_shared<core>(threads, policy)),
+			  thread_count(
+				  [state = core_.get()]() -> std::size_t {
+					  return state->current_workers_.load(std::memory_order_acquire);
+				  },
+				  [state = core_.get()](const std::size_t& count) { state->set_thread_count(count); }) {
+			core_->owner_.store(this, std::memory_order_release);
+			core_->start();
 		}
 
-		~thread_pool() { shutdown(shutdown_policy::cancel_pending); }
+		~thread_pool() {
+			if (!core_) {
+				return;
+			}
+			core_->owner_.store(nullptr, std::memory_order_release);
+			if (core::current_core_ == core_.get()) {
+				// 最后一个 shared_ptr 在池自身 worker 上释放：不能在这里同步 join 自己。
+				// 只发出停止信号；core 由 worker 入口捕获的 shared_ptr 保活，最后退出的 worker 收尾。
+				core_->request_stop();
+				return;
+			}
+			core_->shutdown(shutdown_policy::cancel_pending);
+		}
 
 		thread_pool(const thread_pool&) = delete;
 		thread_pool& operator=(const thread_pool&) = delete;
@@ -1225,411 +1684,75 @@ export namespace common {
 			requires std::invocable<F, Args...>
 		[[nodiscard]] auto submit(F&& f, Args&&... args)
 			-> std::future<std::invoke_result_t<F, Args...>> {
-			using R = std::invoke_result_t<F, Args...>;
-			if (!accepting_.load(std::memory_order_acquire)) {
-				throw std::runtime_error("thread_pool: submit() after shutdown");
-			}
-			std::promise<R> promise;
-			std::future<R> future = promise.get_future();
-			auto nudge = [call = std::forward<F>(f),
-				...captured = std::forward<Args>(args),
-				p = std::move(promise)]() mutable {
-					try {
-						if constexpr (std::is_void_v<R>) {
-							std::invoke(std::move(call), std::move(captured)...);
-							p.set_value();
-						}
-						else {
-							p.set_value(std::invoke(std::move(call), std::move(captured)...));
-						}
-					}
-					catch (...) {
-
-						p.set_exception(std::current_exception());
-						throw;
-					}
-				};
-			submitted_.fetch_add(1, std::memory_order_relaxed);
-			try {
-				queue_.push(task_type(std::move(nudge)));
-			}
-			catch (...) {
-				submitted_.fetch_sub(1, std::memory_order_relaxed);
-				throw;
-			}
-			bump_activity();
-			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			wake_epoch_.notify_one();
-			return future;
+			return core_->submit(std::forward<F>(f), std::forward<Args>(args)...);
 		}
 
 		// @brief 投递无结果任务（不创建 future/promise），供执行器适配层使用。
 		template <typename F>
 			requires std::invocable<F>
 		void post(F&& f) {
-			if (!accepting_.load(std::memory_order_acquire)) {
-				throw std::runtime_error("thread_pool: post() after shutdown");
-			}
-			submitted_.fetch_add(1, std::memory_order_relaxed);
-			try {
-				queue_.push(task_type(std::forward<F>(f)));
-			}
-			catch (...) {
-				submitted_.fetch_sub(1, std::memory_order_relaxed);
-				throw;
-			}
-			bump_activity();
-			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			wake_epoch_.notify_one();
+			core_->post(std::forward<F>(f));
 		}
 
 		// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
 		[[nodiscard]] std::uint64_t activity_epoch() const noexcept {
-			return activity_epoch_.load(std::memory_order_acquire);
+			return core_->activity_epoch();
 		}
 
 		// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
 		void notify_activity() noexcept {
-			bump_activity();
+			core_->notify_activity();
 		}
 
 		void wait_activity(std::uint64_t observed) const noexcept {
-			activity_waiters_.fetch_add(1, std::memory_order_seq_cst);
-			while (activity_epoch_.load(std::memory_order_seq_cst) == observed) {
-				activity_epoch_.wait(observed, std::memory_order_acquire);
-			}
-			activity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+			core_->wait_activity(observed);
 		}
 
 		// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
 		[[nodiscard]] bool try_run_one() noexcept {
-			if (stop_.load(std::memory_order_acquire)) {
-				return false;
-			}
-			auto popped = queue_.pop();
-			if (!popped) {
-				return false;
-			}
-			dequeued_.fetch_add(1, std::memory_order_relaxed);
-			execute_assist(std::move(*popped));
-			return true;
+			return core_->try_run_one();
 		}
 
-		// @brief 返回当前工作线程所属线程池；主线程或非 worker 线程返回 nullptr。
+		// @brief 返回当前工作线程所属线程池；主线程、非 worker 线程或句柄已开始析构时返回 nullptr。
 		[[nodiscard]] static thread_pool* current() noexcept {
-			return current_pool_;
+			core* state = core::current_core_;
+			return state == nullptr ? nullptr : state->owner_.load(std::memory_order_acquire);
 		}
 
 		// @brief 停止接收新任务并关闭工作线程。
 		void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
-			lock_structure();
-			accepting_.store(false, std::memory_order_release);
-			if (policy == shutdown_policy::drain_pending) {
-				wait_for_idle();
-			}
-			request_stop();
-			join_all();
-			drain_cancel();
-			unlock_structure();
+			auto keep = core_;
+			core_->shutdown(policy);
 		}
 
 		// @brief 等待所有已提交任务完成。
 		void wait_for_idle() const noexcept {
-			const std::uint64_t target = submitted_.load(std::memory_order_acquire);
-			std::uint64_t done = completed_.load(std::memory_order_acquire);
-			while (done < target && !stop_.load(std::memory_order_acquire)) {
-				completed_.wait(done, std::memory_order_acquire);
-				done = completed_.load(std::memory_order_acquire);
-			}
+			core_->wait_for_idle();
 		}
 
 		void wait_for_stop_requested() const noexcept {
-			while (!stop_.load(std::memory_order_acquire)) {
-				stop_.wait(false, std::memory_order_acquire);
-			}
+			core_->wait_for_stop_requested();
 		}
 
 		void wait_for_cancelled(std::uint64_t count) const noexcept {
-			std::uint64_t c = cancelled_.load(std::memory_order_acquire);
-			while (c < count) {
-				cancelled_.wait(c, std::memory_order_acquire);
-				c = cancelled_.load(std::memory_order_acquire);
-			}
+			core_->wait_for_cancelled(count);
 		}
 
 		void wait_until_workers_sleeping() const noexcept {
-			const std::uint64_t want =
-				static_cast<std::uint64_t>(current_workers_.load(std::memory_order_acquire));
-			std::uint64_t s = sleeping_workers_.load(std::memory_order_acquire);
-			while (s < want && !stop_.load(std::memory_order_acquire)) {
-				sleeping_workers_.wait(s, std::memory_order_acquire);
-				s = sleeping_workers_.load(std::memory_order_acquire);
-			}
+			core_->wait_until_workers_sleeping();
 		}
 
 		[[nodiscard]] bool stop_requested() const noexcept {
-			return stop_.load(std::memory_order_acquire);
+			return core_->stop_requested();
 		}
 		[[nodiscard]] exception_policy get_exception_policy() const noexcept {
-			return exception_policy_;
+			return core_->get_exception_policy();
 		}
 		// @brief 读取当前运行统计。
 		[[nodiscard]] stats_snapshot snapshot() const noexcept {
-			stats_snapshot s;
-			s.submitted = submitted_.load(std::memory_order_relaxed);
-			s.completed = completed_.load(std::memory_order_relaxed);
-			s.dequeued = dequeued_.load(std::memory_order_relaxed);
-			s.stolen = stolen_.load(std::memory_order_relaxed);
-			s.exceptions = exceptions_.load(std::memory_order_relaxed);
-			s.cancelled = cancelled_.load(std::memory_order_relaxed);
-			s.queue_size = queue_.size();
-			s.thread_count = current_workers_.load(std::memory_order_acquire);
-			return s;
+			return core_->snapshot();
 		}
-
-	private:
-
-		task_type fetch(bool woke_from_wait) noexcept {
-			if (woke_from_wait) {
-				if (auto t = queue_.pop_tail()) {
-					stolen_.fetch_add(1, std::memory_order_relaxed);
-					return task_type(std::move(*t));
-				}
-			}
-			if (auto t = queue_.pop()) {
-				dequeued_.fetch_add(1, std::memory_order_relaxed);
-				return task_type(std::move(*t));
-			}
-			if (!woke_from_wait) {
-				if (auto t = queue_.pop_tail()) {
-					stolen_.fetch_add(1, std::memory_order_relaxed);
-					return task_type(std::move(*t));
-				}
-			}
-			return task_type{};
-		}
-
-		void execute(task_type&& t) noexcept {
-			try {
-				t();
-			}
-			catch (...) {
-				exceptions_.fetch_add(1, std::memory_order_relaxed);
-				completed_.fetch_add(1, std::memory_order_release);
-				completed_.notify_all();
-				if (exception_policy_ == exception_policy::stop_pool) {
-
-					request_stop();
-				}
-				return;
-			}
-			completed_.fetch_add(1, std::memory_order_release);
-			completed_.notify_all();
-		}
-
-		// @brief 与 execute 相同地记账，但异常时绝不触发 stop_pool（协助路径专用）。
-		void execute_assist(task_type&& t) noexcept {
-			try {
-				t();
-			}
-			catch (...) {
-				exceptions_.fetch_add(1, std::memory_order_relaxed);
-				completed_.fetch_add(1, std::memory_order_release);
-				completed_.notify_all();
-				return;
-			}
-			completed_.fetch_add(1, std::memory_order_release);
-			completed_.notify_all();
-		}
-
-		void worker_loop(std::size_t id) noexcept {
-			current_pool_ = this;
-			bool woke = false;
-			for (;;) {
-				if (retire_requested(id)) {
-					// 退出前把可能被本 worker 抢到的任务唤醒接力给其他 worker。
-					wake_epoch_.notify_one();
-					break;
-				}
-				const std::uint64_t observed = wake_epoch_.load(std::memory_order_acquire);
-				task_type t = fetch(woke);
-				woke = false;
-				if (t) {
-					execute(std::move(t));
-					continue;
-				}
-				if (retire_requested(id)) {
-					wake_epoch_.notify_one();
-					break;
-				}
-				sleeping_workers_.fetch_add(1, std::memory_order_release);
-				sleeping_workers_.notify_all();
-				while (wake_epoch_.load(std::memory_order_acquire) == observed) {
-					wake_epoch_.wait(observed, std::memory_order_acquire);
-				}
-				sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
-				woke = true;
-			}
-			exited_total_.fetch_add(1, std::memory_order_release);
-		}
-
-		// @brief 工作线程退出条件：全局停止或编号超出目标线程数。
-		[[nodiscard]] bool retire_requested(std::size_t id) const noexcept {
-			return stop_.load(std::memory_order_acquire)
-				|| id >= worker_target_.load(std::memory_order_acquire);
-		}
-
-		void lock_structure() noexcept {
-			while (shutdown_lock_.exchange(true, std::memory_order_acquire)) {
-				shutdown_lock_.wait(true, std::memory_order_acquire);
-			}
-		}
-
-		void unlock_structure() noexcept {
-			shutdown_lock_.store(false, std::memory_order_release);
-			shutdown_lock_.notify_all();
-		}
-
-		// @brief 串行化 resize / shutdown 对 workers_ 的修改。
-		struct structure_lock_guard {
-			thread_pool& pool;
-
-			explicit structure_lock_guard(thread_pool& target) noexcept : pool(target) {
-				pool.lock_structure();
-			}
-			~structure_lock_guard() { pool.unlock_structure(); }
-			structure_lock_guard(const structure_lock_guard&) = delete;
-			structure_lock_guard& operator=(const structure_lock_guard&) = delete;
-		};
-
-		[[nodiscard]] std::size_t live_workers() const noexcept {
-			return spawned_total_.load(std::memory_order_acquire)
-				- exited_total_.load(std::memory_order_acquire);
-		}
-
-		// @brief 写入线程数配置：扩容立即增开线程，缩容等待多余线程退出后回收。
-		void set_thread_count(std::size_t requested) {
-			if (requested == 0) {
-				throw std::invalid_argument("thread_pool: thread_count must be >= 1");
-			}
-			structure_lock_guard guard(*this);
-			if (stop_.load(std::memory_order_acquire) || !accepting_.load(std::memory_order_acquire)) {
-				throw std::runtime_error("thread_pool: thread_count write after shutdown");
-			}
-			const std::size_t current = current_workers_.load(std::memory_order_acquire);
-			if (requested == current) {
-				worker_target_.store(requested, std::memory_order_release);
-				return;
-			}
-			if (requested > current) {
-				worker_target_.store(requested, std::memory_order_release);
-				workers_.reserve(requested);
-				try {
-					for (std::size_t index = current; index < requested; ++index) {
-						spawned_total_.fetch_add(1, std::memory_order_acq_rel);
-						try {
-							workers_.emplace_back([this, index] { worker_loop(index); });
-						}
-						catch (...) {
-							spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
-							throw;
-						}
-						current_workers_.fetch_add(1, std::memory_order_acq_rel);
-					}
-				}
-				catch (...) {
-					worker_target_.store(current_workers_.load(std::memory_order_acquire),
-						std::memory_order_release);
-					throw;
-				}
-				return;
-			}
-			worker_target_.store(requested, std::memory_order_release);
-			// 只唤醒一次全部 worker，直接 join 多余线程退出；避免循环释放信号量造成计数膨胀。
-			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			wake_epoch_.notify_all();
-			while (workers_.size() > requested) {
-				if (workers_.back().joinable()) {
-					workers_.back().join();
-				}
-				workers_.pop_back();
-			}
-			current_workers_.store(requested, std::memory_order_release);
-		}
-
-		// @brief 仅当有 worker 正在协助等待时通知活动纪元，避免热路径无条件 notify_all。
-		void bump_activity() noexcept {
-			activity_epoch_.fetch_add(1, std::memory_order_seq_cst);
-			if (activity_waiters_.load(std::memory_order_seq_cst) != 0) {
-				activity_epoch_.notify_all();
-			}
-		}
-
-		void request_stop() noexcept {
-			accepting_.store(false, std::memory_order_release);
-			const bool was_stopped = stop_.exchange(true, std::memory_order_acq_rel);
-			if (!was_stopped) {
-				stop_.notify_all();
-				completed_.notify_all();
-				sleeping_workers_.notify_all();
-
-				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-				wake_epoch_.notify_all();
-				drain_cancel();
-			}
-		}
-
-		void drain_cancel() noexcept {
-			for (int round = 0; round < 2; ++round) {
-				bool any = false;
-				while (auto t = queue_.pop()) {
-					t.reset();
-					cancelled_.fetch_add(1, std::memory_order_release);
-					cancelled_.notify_all();
-					any = true;
-				}
-				while (auto t = queue_.pop_tail()) {
-					t.reset();
-					cancelled_.fetch_add(1, std::memory_order_release);
-					cancelled_.notify_all();
-					any = true;
-				}
-				if (!any) break;
-			}
-		}
-
-		void join_all() noexcept {
-			for (auto& w : workers_) {
-				if (w.joinable()) w.join();
-			}
-		}
-
-		mpmc_queue<task_type> queue_;
-		std::atomic<std::uint64_t> wake_epoch_{ 0 };
-		std::atomic<std::size_t> worker_target_{ 0 };
-		std::atomic<std::size_t> spawned_total_{ 0 };
-		std::atomic<std::size_t> exited_total_{ 0 };
-		std::atomic<std::size_t> current_workers_{ 0 };
-		std::atomic<bool> stop_{ false };
-		std::atomic<bool> accepting_{ true };
-		std::atomic<bool> shutdown_lock_{ false };
-		exception_policy exception_policy_;
-		std::vector<std::jthread> workers_;
-
-		std::atomic<std::uint64_t> submitted_{ 0 };
-		std::atomic<std::uint64_t> completed_{ 0 };
-		std::atomic<std::uint64_t> sleeping_workers_{ 0 };
-		std::atomic<std::uint64_t> dequeued_{ 0 };
-		std::atomic<std::uint64_t> stolen_{ 0 };
-		std::atomic<std::uint64_t> exceptions_{ 0 };
-		std::atomic<std::uint64_t> cancelled_{ 0 };
-		std::atomic<std::uint64_t> activity_epoch_{ 0 };
-		mutable std::atomic<std::uint32_t> activity_waiters_{ 0 };
-
-		static thread_local thread_pool* current_pool_;
 	};
-
-	inline thread_local thread_pool* thread_pool::current_pool_ = nullptr;
 
 	static_assert(!std::copy_constructible<thread_pool>);
 	static_assert(!std::is_move_constructible_v<thread_pool>);

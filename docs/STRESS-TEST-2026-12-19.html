@@ -203,9 +203,16 @@ tbody tr:nth-child(even) td { background: #fcfbf9; }
     <tr><td>ASan 复测</td><td>串行 5 次 + 4 路并行 20 次</td><td class="pass">25 / 25 通过</td></tr>
   </tbody>
 </table>
+<h3>5.4 库层加固：线程池句柄/状态分离</h3>
+<ul>
+  <li>为从根本上消除该心智负担，<code>thread_pool</code> 改为「句柄 + 共享状态 <code>core</code>」：worker 线程入口只捕获 <code>shared_ptr&lt;core&gt;</code>，不访问 <code>thread_pool</code> 句柄；<code>thread_pool::current()</code> 从 <code>core::owner_</code> 原子读取，句柄析构开始时置空。</li>
+  <li><code>~thread_pool()</code> 检测到当前线程就是本池 worker（<code>core::current_core_ == core_.get()</code>）时，不再同步 <code>join</code>，只调用 <code>request_stop()</code> 后立即返回；<code>core</code> 由各 worker 入口捕获的 <code>shared_ptr</code> 保活，最后退出的 worker 在 <code>~core()</code> 中分离自身并 <code>join</code> 其余已退出线程，彻底避免自 join 触发 <code>std::terminate</code>。</li>
+  <li><code>join_all()</code> 跳过自身线程；在任务/外部线程上调用 <code>try_run_one()</code> 时临时持有 <code>core</code> 引用，避免 <code>core</code> 在调用栈内析构。</li>
+  <li>因此任务闭包直接捕获 <code>shared_ptr&lt;thread_pool&gt;</code> 并持有最后一份引用也已安全，用户无需再充当生命周期保姆；<code>lazy.hpp</code> 新增场景 E 覆盖「闭包自持 <code>thread_pool</code> + 嵌套提交 + 在 worker 上释放最后引用」。</li>
+</ul>
 <h3>建议</h3>
 <ul>
-  <li>线程池使用者应保证池内任务不持有线程池自身的最后一份 <code>shared_ptr</code>；若必须延长生命周期，应使用裸指针/引用并由池外部所有者保证存活。</li>
+  <li>线程池任务闭包可自由捕获 <code>shared_ptr&lt;thread_pool&gt;</code>；若追求更低开销，可继续在闭包内使用裸指针/引用（省一次引用计数），由外部所有者或闭包自身保证存活即可。</li>
   <li>压测失败时保留完整日志；后续若引入多线程异常路径，可考虑在常驻 worker 内安装 terminate 诊断处理器（仅测试构建）以获取异常类型。</li>
 </ul>
 
@@ -234,7 +241,7 @@ done</pre>
 <h2>7. 结论与限制</h2>
 <ul>
   <li>当前提交基础上，Release 与 ASan 双配置通过全量清编；原压测的偶发中止已定位并修复，根因是测试任务闭包捕获 <code>shared_ptr&lt;thread_pool&gt;</code> 导致池在自身 worker 上析构并自 join。</li>
-  <li>修复后定向循环 10,000 次、Release 8 路并行 400 次、ASan 25 次全部通过；线程池自身实现（<code>utils.concurrency</code>、<code>utils.lazy</code> 业务路径）未改动，仅调整测试捕获方式与 <code>main</code> 异常处理。</li>
+  <li>修复后定向循环 10,000 次、Release 8 路并行 400 次、ASan 25 次全部通过；随后进一步完成线程池句柄/状态分离加固（见 5.4）：<code>shared_ptr&lt;thread_pool&gt;</code> 被任务闭包持有并作为最后一份引用在 worker 上释放也安全。加固后 Release 8 路并行 40 次、ASan 串行 3 次 + 4 路并行 8 次全部通过。</li>
   <li><code>bench_race</code> 在写压力下读路径保持零空读；帧合并路径正常（<code>RequestFrame</code> 次数与写入一致，宿主侧合并中间值）。</li>
   <li>性能类数字仅代表同机同构建下的相对参考；原始运行日志位于临时目录 <code>.scratch/</code>（已清理）。</li>
 </ul>
