@@ -1,7 +1,7 @@
 // @brief utils.aver —— 编译期/运行期断言设施。
 export module utils.aver;
 
-export import std;
+import std;
 
 export namespace aver {
 
@@ -25,12 +25,15 @@ struct source_msg {
 		requires std::constructible_from<std::string_view, const S&>
 	constexpr source_msg(const S& s, std::source_location l = std::source_location::current())
 		: text(s), loc(l) {}
+
+	// 禁止用临时 std::string 构造：source_msg 只借用视图，临时对象析构后即悬垂。
+	source_msg(std::string&& s, std::source_location l = std::source_location::current()) = delete;
 };
 
 AVER_DETAIL_NOINLINE inline void compile_time_assertion_failed() {}
 
 // @brief 运行期断言失败：打印位置并终止进程（冷路径）。
-AVER_DETAIL_COLD inline void verify_failed(const source_msg& msg) {
+[[noreturn]] AVER_DETAIL_COLD inline void verify_failed(const source_msg& msg) {
 	const std::string_view full_path = msg.loc.file_name();
 	const auto pos = full_path.find_last_of("\\/");
 	const std::string_view file_name =
@@ -87,6 +90,15 @@ void test_source_msg_text_and_location() {
 	aver::verify(explicit_msg.loc.column() == loc.column(), "source_msg 保留显式列号");
 }
 
+// @brief source_msg 禁止临时 string 悬垂；verify_failed 属冷路径不可返回。
+void test_source_msg_safety_and_cold_path() {
+	static_assert(!std::is_constructible_v<aver::source_msg, std::string>,
+		"source_msg 禁止用临时 std::string 构造");
+	static_assert(std::is_same_v<decltype(aver::verify(true)), bool>,
+		"verify 返回 bool");
+	aver::verify(true, "source_msg 构造约束通过");
+}
+
 // @brief verify 支持常量求值，可用于 static_assert 场景。
 void test_verify_constant_evaluation() {
 	constexpr bool ok = aver::verify(true);
@@ -98,6 +110,7 @@ void test_verify_constant_evaluation() {
 void run() {
 	test_verify_accepts_true();
 	test_source_msg_text_and_location();
+	test_source_msg_safety_and_cold_path();
 	test_verify_constant_evaluation();
 }
 

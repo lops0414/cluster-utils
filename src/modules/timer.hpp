@@ -13,7 +13,7 @@ module;
 
 export module utils.timer;
 
-export import std;
+import std;
 import utils.aver;
 import utils.console;
 

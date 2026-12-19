@@ -6,7 +6,7 @@ export module utils.console;
 #define UTILS_CONSOLE_STRIP_ANSI_FOR_FILE 1
 #endif
 
-export import std;
+import std;
 import utils.aver;
 import utils.property;
 import utils.concurrency;

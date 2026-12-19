@@ -1,7 +1,7 @@
 // @brief utils.lazy —— 基于 thread_pool 的惰性并行求值：lazy_task、adaptors、when_all/when_any。
 export module utils.lazy;
 
-export import std;
+import std;
 import utils.aver;
 export import utils.concurrency;
 

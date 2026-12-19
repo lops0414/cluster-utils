@@ -10,7 +10,7 @@ extern "C" void _mm_pause(void);
 #pragma intrinsic(_mm_pause)
 #endif
 
-export import std;
+import std;
 import utils.aver;
 
 export namespace common {
