@@ -1256,8 +1256,45 @@ export namespace common {
 				submitted_.fetch_sub(1, std::memory_order_relaxed);
 				throw;
 			}
+			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			activity_epoch_.notify_all();
 			wake_.release();
 			return future;
+		}
+
+		// @brief 投递无结果任务（不创建 future/promise），供执行器适配层使用。
+		template <typename F>
+			requires std::invocable<F>
+		void post(F&& f) {
+			if (!accepting_.load(std::memory_order_acquire)) {
+				throw std::runtime_error("thread_pool: post() after shutdown");
+			}
+			submitted_.fetch_add(1, std::memory_order_relaxed);
+			try {
+				queue_.push(task_type(std::forward<F>(f)));
+			}
+			catch (...) {
+				submitted_.fetch_sub(1, std::memory_order_relaxed);
+				throw;
+			}
+			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			activity_epoch_.notify_all();
+			wake_.release();
+		}
+
+		// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
+		[[nodiscard]] std::uint64_t activity_epoch() const noexcept {
+			return activity_epoch_.load(std::memory_order_acquire);
+		}
+
+		// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
+		void notify_activity() noexcept {
+			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			activity_epoch_.notify_all();
+		}
+
+		void wait_activity(std::uint64_t observed) const noexcept {
+			activity_epoch_.wait(observed, std::memory_order_acquire);
 		}
 
 		// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
@@ -1565,6 +1602,7 @@ export namespace common {
 		std::atomic<std::uint64_t> stolen_{ 0 };
 		std::atomic<std::uint64_t> exceptions_{ 0 };
 		std::atomic<std::uint64_t> cancelled_{ 0 };
+		std::atomic<std::uint64_t> activity_epoch_{ 0 };
 
 		static thread_local thread_pool* current_pool_;
 	};
