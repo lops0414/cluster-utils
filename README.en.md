@@ -40,9 +40,9 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, and propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`.
+`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`, and rejects GCC 15 or older at configure time (its module bug c++/118904 cannot link cleanly).
 
-Requirements: 64-bit target (x86-64 / ARM64), CMake 4.5+, C++23 module support (tested with MSVC 19.52+; GCC/Clang verified on WSL).
+Requirements: 64-bit target (x86-64 / ARM64), CMake 4.5+, C++23 module support (tested with MSVC 19.52+, GCC 16+, Clang 21+). GCC 16+ is mandatory: GCC 15's module `source_location::current()` bug (c++/118904) leaves undefined symbols and cannot link cleanly.
 
 ### Option 2: vcpkg local registry
 

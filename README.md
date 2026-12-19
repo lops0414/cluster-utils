@@ -40,9 +40,9 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主。
+`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主，并在配置期拒绝 GCC 15 及以下（其模块 bug c++/118904 无法干净链接）。
 
-环境要求：64 位目标（x86-64 / ARM64）、CMake 4.5+、C++23 模块支持（MSVC 19.52+ 已实测，GCC/Clang 在 WSL 验证过）。
+环境要求：64 位目标（x86-64 / ARM64）、CMake 4.5+、C++23 模块支持（MSVC 19.52+、GCC 16+、Clang 21+ 均已实测）。GCC 必须用 16 及以上：GCC 15 的 `source_location::current()` 模块 bug（c++/118904）会留下未定义符号，无法干净链接。
 
 ### 方式二：vcpkg 本地 registry
 
