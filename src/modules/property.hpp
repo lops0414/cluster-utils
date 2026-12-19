@@ -57,6 +57,88 @@ export namespace common {
 		ChangedSlotHeapAllocationCounter().fetch_add(1, std::memory_order_relaxed);
 	}
 
+	// @brief 侵入式引用计数基类：供订阅注册中心跨线程无锁持有与释放。
+	struct RegistryBase {
+		std::atomic<std::size_t> refs{ 1 };
+
+		RegistryBase() = default;
+		virtual ~RegistryBase() = default;
+		RegistryBase(const RegistryBase&) = delete;
+		RegistryBase& operator=(const RegistryBase&) = delete;
+
+		void Retain() noexcept {
+			refs.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		void Release() noexcept {
+			if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+				delete this;
+			}
+		}
+	};
+
+	// @brief 注册中心引用句柄：复制/赋值自动增减侵入式计数。
+	class RegistryHandle {
+	public:
+		RegistryHandle() noexcept = default;
+		RegistryHandle(std::nullptr_t) noexcept {}
+
+		explicit RegistryHandle(RegistryBase* ptr) noexcept : ptr_(ptr) {
+			if (ptr_ != nullptr) {
+				ptr_->Retain();
+			}
+		}
+
+		RegistryHandle(const RegistryHandle& other) noexcept : ptr_(other.ptr_) {
+			if (ptr_ != nullptr) {
+				ptr_->Retain();
+			}
+		}
+
+		RegistryHandle(RegistryHandle&& other) noexcept
+			: ptr_(std::exchange(other.ptr_, nullptr)) {}
+
+		RegistryHandle& operator=(const RegistryHandle& other) noexcept {
+			if (this != &other) {
+				reset(other.ptr_);
+			}
+			return *this;
+		}
+
+		RegistryHandle& operator=(RegistryHandle&& other) noexcept {
+			if (this != &other) {
+				reset();
+				ptr_ = std::exchange(other.ptr_, nullptr);
+			}
+			return *this;
+		}
+
+		RegistryHandle& operator=(RegistryBase* ptr) noexcept {
+			reset(ptr);
+			return *this;
+		}
+
+		~RegistryHandle() {
+			reset();
+		}
+
+		void reset(RegistryBase* ptr = nullptr) noexcept {
+			RegistryBase* previous = std::exchange(ptr_, nullptr);
+			if (ptr != nullptr) {
+				ptr->Retain();
+			}
+			if (previous != nullptr) {
+				previous->Release();
+			}
+		}
+
+		[[nodiscard]] RegistryBase* get() const noexcept { return ptr_; }
+		[[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+	private:
+		RegistryBase* ptr_ = nullptr;
+	};
+
 	// @brief 订阅令牌：记录激活状态、生命周期与断开钩子。
 	struct ConnectionToken {
 		std::atomic<bool> active{ true };
@@ -65,7 +147,7 @@ export namespace common {
 
 		void (*onDisconnect)(void*, ConnectionToken*) = nullptr;
 		void* onDisconnectContext = nullptr;
-		std::shared_ptr<void> registryKeepAlive;
+		RegistryHandle registryKeepAlive;
 		std::atomic<bool> hookArmed{ false };
 
 		bool inTable = false;
@@ -169,7 +251,7 @@ export namespace common {
 		void* context = nullptr;
 		void (*dispatch)(void* context) = nullptr;
 		std::shared_ptr<LifetimeState> alive;
-		std::shared_ptr<void> keepAlive;
+		RegistryHandle keepAlive;
 
 		[[nodiscard]] bool Alive() const {
 			return alive == nullptr || alive->Active();
@@ -504,95 +586,6 @@ export namespace common {
 
 	inline PropertyBatchDepthView g_propertyBatchDepth;
 	inline PropertyBatchPendingView g_propertyBatchPending;
-
-	// @brief 线程安全帧请求回调槽：内部锁只保护回调存取，调用用户回调时先复制再在锁外执行。
-	class PropertyBatchRequestFrame {
-	public:
-		PropertyBatchRequestFrame() = default;
-
-		PropertyBatchRequestFrame(const PropertyBatchRequestFrame& other) {
-			set(copy_of(other));
-		}
-
-		PropertyBatchRequestFrame& operator=(const PropertyBatchRequestFrame& other) {
-			if (this != &other) {
-				set(copy_of(other));
-			}
-			return *this;
-		}
-
-		PropertyBatchRequestFrame(PropertyBatchRequestFrame&& other) noexcept {
-			std::function<void()> moved;
-			{
-				std::lock_guard<std::mutex> lock(Mutex());
-				moved = std::move(other.fn_);
-			}
-			fn_ = std::move(moved);
-		}
-
-		PropertyBatchRequestFrame& operator=(PropertyBatchRequestFrame&& other) noexcept {
-			if (this != &other) {
-				std::function<void()> moved;
-				{
-					std::lock_guard<std::mutex> lock(Mutex());
-					moved = std::move(other.fn_);
-				}
-				set(std::move(moved));
-			}
-			return *this;
-		}
-
-		template <typename Fn>
-			requires std::is_invocable_r_v<void, std::decay_t<Fn>&>
-		PropertyBatchRequestFrame& operator=(Fn&& fn) {
-			set(std::function<void()>(std::forward<Fn>(fn)));
-			return *this;
-		}
-
-		void operator=(std::nullptr_t) noexcept {
-			set({});
-		}
-
-		[[nodiscard]] operator std::function<void()>() const {
-			return copy_of(*this);
-		}
-
-		void operator()() const {
-			std::function<void()> fn;
-			{
-				std::lock_guard<std::mutex> lock(Mutex());
-				fn = fn_;
-			}
-			if (fn) {
-				fn();
-			}
-		}
-
-		[[nodiscard]] explicit operator bool() const {
-			std::lock_guard<std::mutex> lock(Mutex());
-			return static_cast<bool>(fn_);
-		}
-
-	private:
-		static std::mutex& Mutex() {
-			static std::mutex mutex;
-			return mutex;
-		}
-
-		static std::function<void()> copy_of(const PropertyBatchRequestFrame& slot) {
-			std::lock_guard<std::mutex> lock(Mutex());
-			return slot.fn_;
-		}
-
-		void set(std::function<void()> fn) {
-			std::lock_guard<std::mutex> lock(Mutex());
-			fn_ = std::move(fn);
-		}
-
-		std::function<void()> fn_;
-	};
-
-	PropertyBatchRequestFrame g_propertyBatchRequestFrame;
 
 	class Connection;
 	class Subscription;
@@ -1186,18 +1179,15 @@ export namespace common {
 		SnapshotLease& operator=(const SnapshotLease&) = delete;
 
 		SnapshotLease(SnapshotLease&& other) noexcept
-			: snapshot_(other.snapshot_), slot_(other.slot_) {
+			: snapshot_(other.snapshot_) {
 			other.snapshot_ = nullptr;
-			other.slot_ = nullptr;
 		}
 
 		SnapshotLease& operator=(SnapshotLease&& other) noexcept {
 			if (this != &other) {
 				Release();
 				snapshot_ = other.snapshot_;
-				slot_ = other.slot_;
 				other.snapshot_ = nullptr;
-				other.slot_ = nullptr;
 			}
 			return *this;
 		}
@@ -1213,13 +1203,12 @@ export namespace common {
 		[[nodiscard]] const T* operator->() const noexcept { return &snapshot_->value; }
 
 	private:
-		explicit SnapshotLease(const SnapshotValueSlot<T>* slot, SnapshotNode<T>* snapshot) noexcept
-			: snapshot_(snapshot), slot_(slot) {}
+		explicit SnapshotLease(SnapshotNode<T>* snapshot) noexcept
+			: snapshot_(snapshot) {}
 
 		void Release() noexcept;
 
 		SnapshotNode<T>* snapshot_ = nullptr;
-		const SnapshotValueSlot<T>* slot_ = nullptr;
 
 		friend struct SnapshotValueSlot<T>;
 	};
@@ -1263,7 +1252,25 @@ export namespace common {
 				++desired.external;
 				if (published_.compare_exchange_weak(current, desired,
 					std::memory_order_acq_rel, std::memory_order_acquire)) {
-					return Lease(this, desired.ptr);
+					SnapshotNode<T>* node = desired.ptr;
+					// 先把租约计数记入节点自身，再归还临时槽位外部计数；租约不再依赖槽位存活。
+					node->state.fetch_add(1, std::memory_order_acq_rel);
+					for (;;) {
+						Ref snapshot = published_.load(std::memory_order_acquire);
+						if (snapshot.ptr == node && snapshot.external > 0) {
+							Ref next = snapshot;
+							--next.external;
+							if (published_.compare_exchange_weak(snapshot, next,
+								std::memory_order_acq_rel, std::memory_order_acquire)) {
+								break;
+							}
+							continue;
+						}
+						// 槽位已切换到新节点：临时外部计数已并入节点 state，撤掉多记的一份。
+						node->state.fetch_sub(1, std::memory_order_acq_rel);
+						break;
+					}
+					return Lease(node);
 				}
 			}
 		}
@@ -1285,24 +1292,8 @@ export namespace common {
 			return *lease;
 		}
 
-		void ReleaseLease(SnapshotNode<T>* node) const noexcept {
-			Ref current = published_.load(std::memory_order_acquire);
-			for (;;) {
-				if (current.ptr == node && current.external > 0) {
-					Ref desired = current;
-					--desired.external;
-					if (published_.compare_exchange_weak(current, desired,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
-						return;
-					}
-					continue;
-				}
-				const std::int64_t after = node->state.fetch_sub(1, std::memory_order_acq_rel) - 1;
-				if (after == split_detail::kClosed) {
-					SnapshotNodePool<T>::Recycle(node);
-				}
-				return;
-			}
+		void Reset() noexcept {
+			Close();
 		}
 
 	private:
@@ -1327,12 +1318,93 @@ export namespace common {
 
 	template <class T>
 	void SnapshotLease<T>::Release() noexcept {
-		if (snapshot_ != nullptr && slot_ != nullptr) {
-			slot_->ReleaseLease(snapshot_);
+		if (snapshot_ != nullptr) {
+			SnapshotNode<T>* node = std::exchange(snapshot_, nullptr);
+			const std::int64_t after = node->state.fetch_sub(1, std::memory_order_acq_rel) - 1;
+			if (after == split_detail::kClosed) {
+				SnapshotNodePool<T>::Recycle(node);
+			}
 		}
-		snapshot_ = nullptr;
-		slot_ = nullptr;
 	}
+
+	// @brief 线程安全帧请求回调槽：基于无锁快照槽，读取/调用/替换均无锁且无全局互斥。
+	class PropertyBatchRequestFrame {
+	public:
+		PropertyBatchRequestFrame() = default;
+
+		PropertyBatchRequestFrame(const PropertyBatchRequestFrame& other) {
+			set(other.slot_.Copy());
+		}
+
+		PropertyBatchRequestFrame& operator=(const PropertyBatchRequestFrame& other) {
+			if (this != &other) {
+				set(other.slot_.Copy());
+			}
+			return *this;
+		}
+
+		PropertyBatchRequestFrame(PropertyBatchRequestFrame&& other) {
+			MoveFrom(other);
+		}
+
+		PropertyBatchRequestFrame& operator=(PropertyBatchRequestFrame&& other) {
+			if (this != &other) {
+				MoveFrom(other);
+			}
+			return *this;
+		}
+
+		template <typename Fn>
+			requires std::is_invocable_r_v<void, std::decay_t<Fn>&>
+		PropertyBatchRequestFrame& operator=(Fn&& fn) {
+			set(std::function<void()>(std::forward<Fn>(fn)));
+			return *this;
+		}
+
+		void operator=(std::nullptr_t) noexcept {
+			slot_.Reset();
+		}
+
+		[[nodiscard]] operator std::function<void()>() const {
+			return slot_.Copy();
+		}
+
+		void operator()() const {
+			std::function<void()> fn = slot_.Copy();
+			if (fn) {
+				fn();
+			}
+		}
+
+		[[nodiscard]] explicit operator bool() const {
+			return static_cast<bool>(slot_.Copy());
+		}
+
+	private:
+		void set(std::function<void()> fn) {
+			if (fn) {
+				slot_.Store(fn);
+			}
+			else {
+				slot_.Reset();
+			}
+		}
+
+		void MoveFrom(PropertyBatchRequestFrame& other) {
+			std::function<void()> fn = other.slot_.Copy();
+			other.slot_.Reset();
+			if (fn) {
+				slot_.Store(fn);
+			}
+			else {
+				slot_.Reset();
+			}
+		}
+
+		SnapshotValueSlot<std::function<void()>> slot_;
+	};
+
+	PropertyBatchRequestFrame g_propertyBatchRequestFrame;
 
 	// @brief 值形态属性：宿主线程读写 + 跨线程快照读 + 脏回调/订阅派发。
 	template <ValueType T>
@@ -1418,7 +1490,7 @@ export namespace common {
 			, cold_(std::move(other.cold_)) {
 			aver::verify(!other.attached_.load(std::memory_order_acquire),
 				"Property 在 attach 之后被移动：派发视图持有 this，移动会让它悬垂（R63）");
-			aver::verify(!other.registry_,
+			aver::verify(other.registry_.load(std::memory_order_acquire) == nullptr,
 				"Property 在存在订阅者时被移动：订阅视图与队列项持有原对象指针");
 			slot_.Store(committed_);
 			other.ResetToDetached();
@@ -1427,8 +1499,8 @@ export namespace common {
 		Property& operator=(Property&&) = delete;
 
 		~Property() {
-			std::shared_ptr<ChangedRegistry> registry = std::move(registry_);
-			if (!registry) {
+			ChangedRegistry* registry = registry_.exchange(nullptr, std::memory_order_acq_rel);
+			if (registry == nullptr) {
 				return;
 			}
 			// 先断开 owner，随后等待所有在途派发退出，再解绑订阅。
@@ -1437,6 +1509,7 @@ export namespace common {
 				registry->alive->Invalidate();
 			}
 			ReleaseChangedRegistry(*registry);
+			registry->Release();
 		}
 
 		// @brief 绑定宿主；绑定后 Get() 仅限宿主线程调用。
@@ -1500,7 +1573,7 @@ export namespace common {
 			return *this;
 		}
 
-		// @brief 基于当前值做原地修改后写回。
+		// @brief 基于当前值做原地修改后写回；读-改-写不是原子操作，仅限宿主线程或单写者使用。
 		template <typename Mutator>
 		decltype(auto) Mutate(Mutator&& mutator) {
 			T next = PeekCopy();
@@ -1637,16 +1710,20 @@ export namespace common {
 		}
 
 		[[nodiscard]] std::uint64_t RejectedCount() const {
-			const std::shared_ptr<ChangedRegistry>& registry = registry_;
-			return registry ? registry->rejected.load(std::memory_order_relaxed) : 0;
-		}
-
-		[[nodiscard]] std::size_t ChangedSubscriberCount() const {
-			const std::shared_ptr<ChangedRegistry>& registry = registry_;
+			RegistryHandle registry(registry_.load(std::memory_order_acquire));
 			if (!registry) {
 				return 0;
 			}
-			ChangedTable* table = AcquireTable(registry->table);
+			return static_cast<ChangedRegistry*>(registry.get())->rejected.load(std::memory_order_relaxed);
+		}
+
+		[[nodiscard]] std::size_t ChangedSubscriberCount() const {
+			RegistryHandle registry(registry_.load(std::memory_order_acquire));
+			if (!registry) {
+				return 0;
+			}
+			ChangedRegistry* raw = static_cast<ChangedRegistry*>(registry.get());
+			ChangedTable* table = AcquireTable(raw->table);
 			if (table == nullptr) {
 				return 0;
 			}
@@ -1658,7 +1735,7 @@ export namespace common {
 					++count;
 				}
 			}
-			ReleaseTable(registry->table, table);
+			ReleaseTable(raw->table, table);
 			return count;
 		}
 
@@ -1846,7 +1923,7 @@ export namespace common {
 		if (cold != nullptr && cold->changedSync) {
 			cold->changedSync(committed_);
 		}
-		if (hasSubscribers_.load(std::memory_order_relaxed)) {
+		if (hasSubscribers_.load(std::memory_order_acquire)) {
 			PublishChangedSlow();
 		}
 	}
@@ -1885,7 +1962,7 @@ public:
 		if (cold != nullptr && cold->changedSync) {
 			cold->changedSync(committed_);
 		}
-		if (hasSubscribers_.load(std::memory_order_relaxed)) {
+		if (hasSubscribers_.load(std::memory_order_acquire)) {
 			PublishChangedSlow();
 		}
 		return true;
@@ -2035,7 +2112,7 @@ public:
 		}
 
 		// @brief 订阅表与派发注册中心：分片引用计数立即回收旧表，无 retired 堆积。
-		struct ChangedRegistry {
+		struct ChangedRegistry : RegistryBase {
 			std::binary_semaphore semaphore{ 1 };
 			ChangedTableAtomic table{};
 			std::atomic<std::uint64_t> rejected{ 0 };
@@ -2130,16 +2207,18 @@ public:
 			return semaphore;
 		}
 
-		std::shared_ptr<ChangedRegistry> EnsureChangedRegistry() {
-			if (registry_) {
-				return registry_;
+		RegistryHandle EnsureChangedRegistry() {
+			ChangedRegistry* existing = registry_.load(std::memory_order_acquire);
+			if (existing != nullptr) {
+				return RegistryHandle(existing);
 			}
 			SemaphoreGuard guard(RegistryCreateSemaphore());
-			if (registry_) {
-				return registry_;
+			existing = registry_.load(std::memory_order_acquire);
+			if (existing != nullptr) {
+				return RegistryHandle(existing);
 			}
 
-			auto fresh = std::make_shared<ChangedRegistry>();
+			auto* fresh = new ChangedRegistry();
 			fresh->dispatchId = NextPropertyDispatchId().fetch_add(1, std::memory_order_relaxed);
 			fresh->alive = std::allocate_shared<LifetimeState>(BlockAllocator<LifetimeState>{});
 			fresh->queued = std::make_shared<std::atomic<bool>>(false);
@@ -2150,8 +2229,9 @@ public:
 				queue = DefaultPropertyDispatchQueue();
 			}
 			fresh->queue = queue;
-			registry_ = fresh;
-			return fresh;
+			// 初始 refs=1 归 Property 所有；返回的句柄再 Retain 一份给调用方。
+			registry_.store(fresh, std::memory_order_release);
+			return RegistryHandle(fresh);
 		}
 
 		static void ReleaseChangedSlot(void* context, ConnectionToken* token) {
@@ -2168,14 +2248,15 @@ public:
 			token->lifetime = std::move(lifetime);
 			const bool hasLifetime = token->lifetime != nullptr;
 
-			std::shared_ptr<ChangedRegistry> registry = EnsureChangedRegistry();
+			RegistryHandle registry = EnsureChangedRegistry();
+			ChangedRegistry* raw = static_cast<ChangedRegistry*>(registry.get());
 
 			{
-				SemaphoreGuard guard(registry->semaphore);
-				ChangedTable* current = RawTable(registry->table);
+				SemaphoreGuard guard(raw->semaphore);
+				ChangedTable* current = RawTable(raw->table);
 				const std::size_t size = current != nullptr ? current->Size() : 0;
 
-				if (registry->liveCount >= kInlineChangedSlots) {
+				if (raw->liveCount >= kInlineChangedSlots) {
 					NoteChangedSlotHeapAllocation();
 				}
 
@@ -2183,11 +2264,11 @@ public:
 					AppendChangedEntry(current, size, ChangedEntry{ token, std::move(callback), hasLifetime });
 					current->count.store(size + 1, std::memory_order_release);
 
-					++registry->liveCount;
+					++raw->liveCount;
 					token->inTable = true;
 				}
 				else {
-					const std::size_t liveNow = registry->liveCount;
+					const std::size_t liveNow = raw->liveCount;
 					const std::size_t capacity = liveNow == 0 ? 2 : liveNow * 2;
 					ChangedTable* next = CreateChangedTable(capacity);
 					std::size_t live = 0;
@@ -2204,18 +2285,18 @@ public:
 					}
 					AppendChangedEntry(next, live, ChangedEntry{ token, std::move(callback), hasLifetime });
 					next->count.store(live + 1, std::memory_order_release);
-					PublishTable(registry->table, next);
-					registry->liveCount = live + 1;
-					registry->staleCount = 0;
+					PublishTable(raw->table, next);
+					raw->liveCount = live + 1;
+					raw->staleCount = 0;
 					token->inTable = true;
 				}
 
 				hasSubscribers_.store(true, std::memory_order_release);
 
-				// 武装前先持有 registry 引用（shared_ptr keepAlive），与 DetachHook 竞争 hookArmed。
+				// 武装前先持有 registry 引用（侵入式 keepAlive），与 DetachHook 竞争 hookArmed。
 				token->onDisconnect = &Property::ReleaseChangedSlot;
-				token->onDisconnectContext = registry.get();
-				token->registryKeepAlive = registry;
+				token->onDisconnectContext = raw;
+				token->registryKeepAlive = raw;
 				token->hookArmed.store(true, std::memory_order_release);
 			}
 
@@ -2223,8 +2304,9 @@ public:
 		}
 
 		void PublishChangedSlow() {
-			std::shared_ptr<ChangedRegistry> registry = registry_;
-			if (!registry) {
+			RegistryHandle registryHandle(registry_.load(std::memory_order_acquire));
+			ChangedRegistry* registry = static_cast<ChangedRegistry*>(registryHandle.get());
+			if (registry == nullptr) {
 				return;
 			}
 
@@ -2238,7 +2320,7 @@ public:
 			}
 
 			PropertyDispatchItem view;
-			view.context = registry.get();
+			view.context = registry;
 			view.dispatch = &DispatchChangedThunk;
 			view.alive = registry->alive;
 			view.keepAlive = registry;
@@ -2332,7 +2414,7 @@ public:
 		bool defaultCompare_ = true;
 
 		std::atomic<bool> hasSubscribers_{ false };
-		std::shared_ptr<ChangedRegistry> registry_{};
+		std::atomic<ChangedRegistry*> registry_{ nullptr };
 		ColdPtr cold_{};
 	};
 
@@ -3009,6 +3091,46 @@ void test_snapshot_lease_across_overwrites() {
 	aver::verify(!lease && moved && (*moved)[0] == L'a', "快照租约移动语义");
 }
 
+// @brief 快照租约生存期独立于 Property：Property 先析构后租约仍可安全读取与释放。
+void test_snapshot_lease_outlives_property() {
+	common::Property<std::wstring>::ValueLease lease;
+	{
+		common::Property<std::wstring> p(make_payload(L'm'));
+		lease = p.PeekLease();
+	}
+	aver::verify(static_cast<bool>(lease) && (*lease)[0] == L'm' && payload_intact(*lease),
+		"Property 析构后快照租约仍有效");
+	lease = {};
+	aver::verify(!lease, "快照租约可安全重置");
+}
+
+// @brief 并发首次订阅：多线程同时触发 EnsureChangedRegistry 不得产生数据竞争。
+void test_concurrent_registry_creation() {
+	common::Property<int> p(0);
+	constexpr std::size_t threadCount = 8;
+	std::vector<common::Connection> connections(threadCount);
+	std::atomic<bool> go{ false };
+	std::vector<std::thread> threads;
+	threads.reserve(threadCount);
+	for (std::size_t index = 0; index < threadCount; ++index) {
+		threads.emplace_back([&, index] {
+			while (!go.load(std::memory_order_acquire)) {
+				std::this_thread::yield();
+			}
+			connections[index] = p.OnChanged([index](const int&) { (void)index; });
+		});
+	}
+	go.store(true, std::memory_order_release);
+	for (auto& th : threads) {
+		th.join();
+	}
+	aver::verify(p.ChangedSubscriberCount() == threadCount, "并发首次订阅全部登记");
+	for (auto& conn : connections) {
+		conn.Disconnect();
+	}
+	aver::verify(p.ChangedSubscriberCount() == 0, "并发订阅断开后计数归零");
+}
+
 // @brief 队列取消：跳过时复位 queued；异常中途退出时取消记录保留。
 void test_queue_cancel_and_exception_safety() {
 	common::PropertyChangeQueue q;
@@ -3155,6 +3277,8 @@ void run() {
 	test_view_property();
 	test_concurrent_read_write();
 	test_snapshot_lease_across_overwrites();
+	test_snapshot_lease_outlives_property();
+	test_concurrent_registry_creation();
 	test_queue_cancel_and_exception_safety();
 	test_subscriber_table_reclamation();
 	test_dispatch_table_retired_while_reading();

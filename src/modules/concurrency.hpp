@@ -87,6 +87,7 @@ export namespace common {
 
 
 	// @brief 16 字节原子的统一跨平台封装：MSVC intrinsic / GCC __sync / std::atomic 三通道。
+	//   注意：MSVC/GCC 通道的 load() 用 CAS 读回同一值实现，存储必须位于可写内存（不能是只读段）。
 	template <typename T>
 	class atomic16 {
 		static_assert(sizeof(T) == 16, "atomic16 只接受 16 字节类型");
@@ -1256,9 +1257,9 @@ export namespace common {
 				submitted_.fetch_sub(1, std::memory_order_relaxed);
 				throw;
 			}
-			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			activity_epoch_.notify_all();
-			wake_.release();
+			bump_activity();
+			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			wake_epoch_.notify_one();
 			return future;
 		}
 
@@ -1277,9 +1278,9 @@ export namespace common {
 				submitted_.fetch_sub(1, std::memory_order_relaxed);
 				throw;
 			}
-			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			activity_epoch_.notify_all();
-			wake_.release();
+			bump_activity();
+			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			wake_epoch_.notify_one();
 		}
 
 		// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
@@ -1289,12 +1290,15 @@ export namespace common {
 
 		// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
 		void notify_activity() noexcept {
-			activity_epoch_.fetch_add(1, std::memory_order_acq_rel);
-			activity_epoch_.notify_all();
+			bump_activity();
 		}
 
 		void wait_activity(std::uint64_t observed) const noexcept {
-			activity_epoch_.wait(observed, std::memory_order_acquire);
+			activity_waiters_.fetch_add(1, std::memory_order_seq_cst);
+			while (activity_epoch_.load(std::memory_order_seq_cst) == observed) {
+				activity_epoch_.wait(observed, std::memory_order_acquire);
+			}
+			activity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
 		}
 
 		// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
@@ -1442,17 +1446,27 @@ export namespace common {
 			current_pool_ = this;
 			bool woke = false;
 			for (;;) {
-				if (retire_requested(id)) break;
+				if (retire_requested(id)) {
+					// 退出前把可能被本 worker 抢到的任务唤醒接力给其他 worker。
+					wake_epoch_.notify_one();
+					break;
+				}
+				const std::uint64_t observed = wake_epoch_.load(std::memory_order_acquire);
 				task_type t = fetch(woke);
 				woke = false;
 				if (t) {
 					execute(std::move(t));
 					continue;
 				}
-				if (retire_requested(id)) break;
+				if (retire_requested(id)) {
+					wake_epoch_.notify_one();
+					break;
+				}
 				sleeping_workers_.fetch_add(1, std::memory_order_release);
 				sleeping_workers_.notify_all();
-				wake_.acquire();
+				while (wake_epoch_.load(std::memory_order_acquire) == observed) {
+					wake_epoch_.wait(observed, std::memory_order_acquire);
+				}
 				sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
 				woke = true;
 			}
@@ -1531,11 +1545,9 @@ export namespace common {
 				return;
 			}
 			worker_target_.store(requested, std::memory_order_release);
-			const std::ptrdiff_t wake_batch = static_cast<std::ptrdiff_t>(current - requested) + 1;
-			while (live_workers() > requested) {
-				wake_.release(wake_batch);
-				std::this_thread::yield();
-			}
+			// 只唤醒一次全部 worker，直接 join 多余线程退出；避免循环释放信号量造成计数膨胀。
+			wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			wake_epoch_.notify_all();
 			while (workers_.size() > requested) {
 				if (workers_.back().joinable()) {
 					workers_.back().join();
@@ -1543,6 +1555,14 @@ export namespace common {
 				workers_.pop_back();
 			}
 			current_workers_.store(requested, std::memory_order_release);
+		}
+
+		// @brief 仅当有 worker 正在协助等待时通知活动纪元，避免热路径无条件 notify_all。
+		void bump_activity() noexcept {
+			activity_epoch_.fetch_add(1, std::memory_order_seq_cst);
+			if (activity_waiters_.load(std::memory_order_seq_cst) != 0) {
+				activity_epoch_.notify_all();
+			}
 		}
 
 		void request_stop() noexcept {
@@ -1553,7 +1573,8 @@ export namespace common {
 				completed_.notify_all();
 				sleeping_workers_.notify_all();
 
-				wake_.release(static_cast<std::ptrdiff_t>(current_workers_.load(std::memory_order_acquire)));
+				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
+				wake_epoch_.notify_all();
 				drain_cancel();
 			}
 		}
@@ -1584,7 +1605,7 @@ export namespace common {
 		}
 
 		mpmc_queue<task_type> queue_;
-		std::counting_semaphore<> wake_{ 0 };
+		std::atomic<std::uint64_t> wake_epoch_{ 0 };
 		std::atomic<std::size_t> worker_target_{ 0 };
 		std::atomic<std::size_t> spawned_total_{ 0 };
 		std::atomic<std::size_t> exited_total_{ 0 };
@@ -1603,6 +1624,7 @@ export namespace common {
 		std::atomic<std::uint64_t> exceptions_{ 0 };
 		std::atomic<std::uint64_t> cancelled_{ 0 };
 		std::atomic<std::uint64_t> activity_epoch_{ 0 };
+		mutable std::atomic<std::uint32_t> activity_waiters_{ 0 };
 
 		static thread_local thread_pool* current_pool_;
 	};

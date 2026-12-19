@@ -201,10 +201,11 @@ export namespace common {
 		//   都恰好一次递减 active_tasks，避免被取消的任务让 dispatch 永久等待。
 		template <typename Work>
 		struct dispatch_active_holder {
-			dispatch_context<Work>* ctx;
+			std::shared_ptr<dispatch_context<Work>> ctx;
 			std::atomic<bool> finished{ false };
 
-			explicit dispatch_active_holder(dispatch_context<Work>* c) noexcept : ctx(c) {}
+			explicit dispatch_active_holder(std::shared_ptr<dispatch_context<Work>> c) noexcept
+				: ctx(std::move(c)) {}
 
 			void finish() noexcept {
 				if (!finished.exchange(true, std::memory_order_acq_rel)) {
@@ -243,7 +244,7 @@ export namespace common {
 			const std::size_t submit_count = std::min(workers, num_chunks);
 			for (std::size_t i = 0; i < submit_count; ++i) {
 				ctx->active_tasks.fetch_add(1, std::memory_order_acq_rel);
-				auto holder = std::make_shared<dispatch_active_holder<work_type>>(ctx.get());
+				auto holder = std::make_shared<dispatch_active_holder<work_type>>(ctx);
 				std::move_only_function<void()> job = [ctx, holder]() noexcept {
 					struct finisher {
 						std::shared_ptr<dispatch_active_holder<work_type>> h;
@@ -624,6 +625,8 @@ export namespace common {
 			trampoline_coro& operator=(const trampoline_coro&) = delete;
 		};
 
+		inline thread_local bool t_deferred_destroyed = false;
+
 		struct deferred_runtime {
 			bool trampoline_active{ false };
 			bool destroying{ false };
@@ -637,6 +640,7 @@ export namespace common {
 			std::vector<std::shared_ptr<void>> release_scratch;
 
 			~deferred_runtime() {
+				t_deferred_destroyed = true;
 				if (trampoline) {
 					trampoline.destroy();
 				}
@@ -721,6 +725,10 @@ export namespace common {
 		//   避免深链析构递归占栈。
 		inline void destroy_coroutine_iteratively(std::coroutine_handle<> handle) noexcept {
 			if (!handle) {
+				return;
+			}
+			if (t_deferred_destroyed) {
+				handle.destroy();
 				return;
 			}
 			tls_deferred().destroy_queue.push_back(handle);
@@ -1441,9 +1449,7 @@ export namespace common {
 		// @brief 叶子协程：把普通可调用对象包装成堆上协程帧。
 		template <typename T, typename Fn>
 		coro_task<T> make_leaf_coro(Fn fn) {
-			T result = fn();
-
-			co_return result;
+			co_return std::invoke(fn);
 		}
 
 		template <typename Fn>
@@ -2521,7 +2527,7 @@ export namespace common {
 		lazy_task<T> make_bulk(lazy_task<T> upstream, std::size_t count, Fn fn, E& exec) {
 			auto source = std::make_shared<std::stop_source>();
 			auto combiner = make_stop_combiner_for(upstream);
-			combiner->control->add_leaf(source, false);
+			combiner->control->add_leaf(source, true);
 			return adopt_coro_task<T>(
 				bulk_coro<T, E, Fn>(std::move(upstream), count, std::move(fn), &exec, source),
 				combiner->control);
@@ -2569,8 +2575,11 @@ export namespace common {
 			if (!state) {
 				return;
 			}
+			using traits = executor_traits<std::remove_cvref_t<E>>;
 			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
-			submit_work_or_run(exec, std::move(job));
+			if (!traits::submit(exec, std::move(job))) {
+				resume_task_root_once(state);
+			}
 		}
 
 		// @brief 自持有协程根：promise.self_owner 持 state，完成时由 final_awaiter 的 handoff 释放。
@@ -2588,9 +2597,11 @@ export namespace common {
 		template <typename E, typename T>
 		void launch_detached_coro(E& exec, coro_task<T> coro) {
 			auto state = make_detached_coro_state<T>(std::move(coro));
-
+			using traits = executor_traits<std::remove_cvref_t<E>>;
 			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
-			submit_work_or_run(exec, std::move(job));
+			if (!traits::submit(exec, std::move(job))) {
+				resume_task_root_once(state);
+			}
 		}
 
 		// @brief 把 coro_task 适配成 lazy_task（根协程 + 状态缓存）。
