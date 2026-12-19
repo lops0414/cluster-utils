@@ -482,6 +482,43 @@ export namespace common {
 		template <typename U>
 		lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> state);
 
+		// @brief 延迟动作侵入式节点：排队项全部内嵌在协程 promise / waiter 节点中，
+		//   延迟队列只保存头尾指针，恢复/投递/销毁/释放路径 100% 零堆分配且 noexcept。
+		struct deferred_resume_action {
+			deferred_resume_action* next{ nullptr };
+			std::coroutine_handle<> handle{};
+		};
+
+		struct deferred_destroy_action {
+			deferred_destroy_action* next{ nullptr };
+			std::coroutine_handle<> handle{};
+		};
+
+		struct deferred_release_action {
+			deferred_release_action* next{ nullptr };
+			std::shared_ptr<void>* owner{ nullptr };
+		};
+
+		// @brief coro_task promise 内嵌的延迟动作节点集合。
+		struct coro_deferred_links {
+			deferred_resume_action resume;
+			deferred_destroy_action destroy;
+			deferred_release_action release;
+		};
+
+		template <typename Promise>
+		inline deferred_resume_action* promise_resume_action(
+			std::coroutine_handle<Promise> handle) noexcept {
+			if constexpr (requires(Promise& promise) { promise.deferred_links.resume; }) {
+				return &handle.promise().deferred_links.resume;
+			}
+			else {
+				return nullptr;
+			}
+		}
+
+		struct sync_context;
+
 		// @brief 同步驱动上下文：保证同步 get() 链上的 then / 协调续体回到调用线程恢复。
 		//   无锁 MPSC 侵入式栈（节点内嵌于 promise / waiter）+ atomic::wait 唤醒；不分配堆内存。
 		struct sync_post_node {
@@ -490,6 +527,8 @@ export namespace common {
 			// 跨线程续体投递时随节点转移的协程帧：目标线程摘取节点后再销毁，
 			// 避免帧先于节点消费被销毁导致 UAF。
 			std::coroutine_handle<> destroy_after{};
+			// 延迟投递队列使用：仅在节点尚未交给目标 sync_context 时非空。
+			sync_context* deferred_context{ nullptr };
 		};
 
 		struct sync_context {
@@ -597,15 +636,11 @@ export namespace common {
 			async_waiter_node* next{ nullptr };
 			std::atomic<unsigned char> phase{ 0 };
 			sync_post_node post_node;
+			deferred_resume_action resume_action;
 		};
 
 		// @brief 协程挂起后执行的动作（恢复/投递/销毁/释放），避免在 await_suspend 内重入，
 		//   并通过 trampoline 循环迭代恢复，消除深链递归占栈。
-		struct deferred_post_action {
-			sync_context* context{ nullptr };
-			sync_post_node* node{ nullptr };
-			std::coroutine_handle<> handle{};
-		};
 
 		struct trampoline_coro {
 			struct promise_type {
@@ -630,36 +665,99 @@ export namespace common {
 		struct deferred_runtime {
 			bool trampoline_active{ false };
 			bool destroying{ false };
+			bool draining{ false };
 			std::coroutine_handle<> trampoline{};
-			std::vector<std::coroutine_handle<>> resume_queue;
-			std::vector<std::coroutine_handle<>> resume_scratch;
-			std::vector<deferred_post_action> post_queue;
-			std::vector<deferred_post_action> post_scratch;
-			std::vector<std::coroutine_handle<>> destroy_queue;
-			std::vector<std::shared_ptr<void>> release_queue;
-			std::vector<std::shared_ptr<void>> release_scratch;
+			deferred_resume_action* resume_head{ nullptr };
+			deferred_resume_action* resume_tail{ nullptr };
+			sync_post_node* post_head{ nullptr };
+			sync_post_node* post_tail{ nullptr };
+			deferred_destroy_action* destroy_head{ nullptr };
+			deferred_destroy_action* destroy_tail{ nullptr };
+			deferred_release_action* release_head{ nullptr };
+			deferred_release_action* release_tail{ nullptr };
 
 			~deferred_runtime() {
 				t_deferred_destroyed = true;
 				if (trampoline) {
 					trampoline.destroy();
 				}
-				for (deferred_post_action& action : post_queue) {
-					if (action.context) {
-						action.context->release();
+				while (post_head) {
+					sync_post_node* node = post_head;
+					post_head = node->next;
+					node->next = nullptr;
+					if (node->deferred_context) {
+						node->deferred_context->release();
+						node->deferred_context = nullptr;
 					}
 				}
-				for (deferred_post_action& action : post_scratch) {
-					if (action.context) {
-						action.context->release();
+				post_tail = nullptr;
+				while (release_head) {
+					deferred_release_action* action = release_head;
+					release_head = action->next;
+					action->next = nullptr;
+					if (action->owner) {
+						std::shared_ptr<void> released = std::move(*action->owner);
+						(void)released;
+						action->owner = nullptr;
 					}
 				}
+				release_tail = nullptr;
+				resume_head = resume_tail = nullptr;
+				destroy_head = destroy_tail = nullptr;
 			}
 		};
 
 		inline deferred_runtime& tls_deferred() noexcept {
 			static thread_local deferred_runtime runtime;
 			return runtime;
+		}
+
+		inline void push_resume(deferred_resume_action& action) noexcept {
+			deferred_runtime& runtime = tls_deferred();
+			action.next = nullptr;
+			if (runtime.resume_tail) {
+				runtime.resume_tail->next = &action;
+			}
+			else {
+				runtime.resume_head = &action;
+			}
+			runtime.resume_tail = &action;
+		}
+
+		inline void push_post(sync_post_node& node) noexcept {
+			deferred_runtime& runtime = tls_deferred();
+			node.next = nullptr;
+			if (runtime.post_tail) {
+				runtime.post_tail->next = &node;
+			}
+			else {
+				runtime.post_head = &node;
+			}
+			runtime.post_tail = &node;
+		}
+
+		inline void push_destroy(deferred_destroy_action& action) noexcept {
+			deferred_runtime& runtime = tls_deferred();
+			action.next = nullptr;
+			if (runtime.destroy_tail) {
+				runtime.destroy_tail->next = &action;
+			}
+			else {
+				runtime.destroy_head = &action;
+			}
+			runtime.destroy_tail = &action;
+		}
+
+		inline void push_release(deferred_release_action& action) noexcept {
+			deferred_runtime& runtime = tls_deferred();
+			action.next = nullptr;
+			if (runtime.release_tail) {
+				runtime.release_tail->next = &action;
+			}
+			else {
+				runtime.release_head = &action;
+			}
+			runtime.release_tail = &action;
 		}
 
 		inline trampoline_coro trampoline_main();
@@ -679,10 +777,15 @@ export namespace common {
 				return;
 			}
 			runtime.destroying = true;
-			while (!runtime.destroy_queue.empty()) {
-				const std::coroutine_handle<> handle = runtime.destroy_queue.back();
-				runtime.destroy_queue.pop_back();
-
+			while (runtime.destroy_head) {
+				deferred_destroy_action* action = runtime.destroy_head;
+				runtime.destroy_head = action->next;
+				if (!runtime.destroy_head) {
+					runtime.destroy_tail = nullptr;
+				}
+				action->next = nullptr;
+				const std::coroutine_handle<> handle = action->handle;
+				action->handle = {};
 				if (handle) {
 					handle.destroy();
 				}
@@ -690,9 +793,11 @@ export namespace common {
 			runtime.destroying = false;
 		}
 
-		inline void schedule_resume(std::coroutine_handle<> handle) noexcept {
+		inline void schedule_resume(deferred_resume_action& action,
+			std::coroutine_handle<> handle) noexcept {
 			if (handle) {
-				tls_deferred().resume_queue.push_back(handle);
+				action.handle = handle;
+				push_resume(action);
 			}
 		}
 
@@ -700,30 +805,40 @@ export namespace common {
 			std::coroutine_handle<> handle,
 			std::coroutine_handle<> destroy_after = {}) noexcept {
 			context.add_ref();
+			node->handle = handle;
 			node->destroy_after = destroy_after;
-			tls_deferred().post_queue.push_back(deferred_post_action{ &context, node, handle });
+			node->deferred_context = &context;
+			push_post(*node);
 		}
 
-		inline void schedule_notify(sync_context& context) noexcept {
+		inline void schedule_notify(sync_context& context, sync_post_node* node) noexcept {
 			context.add_ref();
-			tls_deferred().post_queue.push_back(deferred_post_action{ &context, nullptr, {} });
+			node->handle = {};
+			node->destroy_after = {};
+			node->deferred_context = &context;
+			push_post(*node);
 		}
 
-		inline void schedule_destroy(std::coroutine_handle<> handle) noexcept {
+		inline void schedule_destroy(deferred_destroy_action& action,
+			std::coroutine_handle<> handle) noexcept {
 			if (handle) {
-				tls_deferred().destroy_queue.push_back(handle);
+				action.handle = handle;
+				push_destroy(action);
 			}
 		}
 
-		inline void schedule_release(std::shared_ptr<void> owner) noexcept {
+		inline void schedule_release(deferred_release_action& action,
+			std::shared_ptr<void>& owner) noexcept {
 			if (owner) {
-				tls_deferred().release_queue.push_back(std::move(owner));
+				action.owner = &owner;
+				push_release(action);
 			}
 		}
 
 		// @brief 迭代销毁协程帧：析构共享状态时若持有根帧，压入队列由本线程循环销毁，
-		//   避免深链析构递归占栈。
-		inline void destroy_coroutine_iteratively(std::coroutine_handle<> handle) noexcept {
+		//   避免深链析构递归占栈；延迟排空期间仅入队，交由外层循环在释放阶段之后处理。
+		template <typename Promise>
+		inline void destroy_coroutine_iteratively(std::coroutine_handle<Promise> handle) noexcept {
 			if (!handle) {
 				return;
 			}
@@ -731,53 +846,92 @@ export namespace common {
 				handle.destroy();
 				return;
 			}
-			tls_deferred().destroy_queue.push_back(handle);
-			drain_destroy_queue();
+			if constexpr (requires(Promise& promise) { promise.deferred_links.destroy; }) {
+				deferred_destroy_action& action = handle.promise().deferred_links.destroy;
+				action.handle = std::coroutine_handle<>::from_address(handle.address());
+				push_destroy(action);
+				deferred_runtime& runtime = tls_deferred();
+				if (!runtime.draining) {
+					drain_destroy_queue();
+				}
+			}
+			else {
+				handle.destroy();
+			}
 		}
 
 		inline void drain_deferred_runtime() noexcept {
 			deferred_runtime& runtime = tls_deferred();
+			const bool was_draining = runtime.draining;
+			runtime.draining = true;
 			for (;;) {
-				if (!runtime.resume_queue.empty()) {
-					runtime.resume_scratch.swap(runtime.resume_queue);
-					for (std::coroutine_handle<> handle : runtime.resume_scratch) {
+				if (runtime.resume_head) {
+					deferred_resume_action* list = runtime.resume_head;
+					runtime.resume_head = nullptr;
+					runtime.resume_tail = nullptr;
+					while (list) {
+						deferred_resume_action* action = list;
+						list = action->next;
+						action->next = nullptr;
+						const std::coroutine_handle<> handle = action->handle;
+						action->handle = {};
 						if (handle) {
 							handle.resume();
 						}
 					}
-					runtime.resume_scratch.clear();
 					continue;
 				}
-				if (!runtime.post_queue.empty()) {
-					runtime.post_scratch.swap(runtime.post_queue);
-					for (auto& action : runtime.post_scratch) {
-						if (action.context) {
-							if (action.node) {
-								action.context->post(action.node, action.handle);
-							}
-							else {
-								action.context->notify_progress();
-							}
-							action.context->release();
-						}
-						else if (action.handle) {
-							action.handle.resume();
+				if (runtime.release_head) {
+					deferred_release_action* list = runtime.release_head;
+					runtime.release_head = nullptr;
+					runtime.release_tail = nullptr;
+					while (list) {
+						deferred_release_action* action = list;
+						list = action->next;
+						action->next = nullptr;
+						std::shared_ptr<void>* owner = action->owner;
+						action->owner = nullptr;
+						if (owner) {
+							std::shared_ptr<void> released = std::move(*owner);
+							(void)released;
 						}
 					}
-					runtime.post_scratch.clear();
 					continue;
 				}
-				if (!runtime.destroy_queue.empty()) {
+				if (runtime.post_head) {
+					sync_post_node* list = runtime.post_head;
+					runtime.post_head = nullptr;
+					runtime.post_tail = nullptr;
+					while (list) {
+						sync_post_node* node = list;
+						list = node->next;
+						node->next = nullptr;
+						sync_context* context = node->deferred_context;
+						node->deferred_context = nullptr;
+						const std::coroutine_handle<> handle = node->handle;
+						if (context) {
+							if (handle) {
+								context->post(node, handle);
+							}
+							else {
+								node->destroy_after = {};
+								context->notify_progress();
+							}
+							context->release();
+						}
+						else if (handle) {
+							handle.resume();
+						}
+					}
+					continue;
+				}
+				if (runtime.destroy_head) {
 					drain_destroy_queue();
-					continue;
-				}
-				if (!runtime.release_queue.empty()) {
-					runtime.release_scratch.swap(runtime.release_queue);
-					runtime.release_scratch.clear();
 					continue;
 				}
 				break;
 			}
+			runtime.draining = was_draining;
 		}
 
 		inline trampoline_coro trampoline_main() {
@@ -796,8 +950,8 @@ export namespace common {
 			if (runtime.trampoline_active) {
 				return;
 			}
-			if (runtime.resume_queue.empty() && runtime.post_queue.empty()
-				&& runtime.destroy_queue.empty() && runtime.release_queue.empty()) {
+			if (!runtime.resume_head && !runtime.post_head
+				&& !runtime.destroy_head && !runtime.release_head) {
 				return;
 			}
 			const std::coroutine_handle<> handle = ensure_trampoline();
@@ -819,7 +973,7 @@ export namespace common {
 						schedule_post(*context, post_node, handle);
 					}
 					else {
-						schedule_resume(handle);
+						schedule_resume(list->resume_action, handle);
 					}
 				}
 				list = next;
@@ -836,6 +990,10 @@ export namespace common {
 			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
 				Promise& promise = handle.promise();
 				std::coroutine_handle<> continuation = std::exchange(promise.continuation, {});
+				deferred_resume_action* continuation_resume = nullptr;
+				if constexpr (requires { promise.continuation_resume; }) {
+					continuation_resume = std::exchange(promise.continuation_resume, nullptr);
+				}
 				sync_context* context = nullptr;
 				if constexpr (requires { promise.sync_ctx; }) {
 					context = std::exchange(promise.sync_ctx, nullptr);
@@ -881,26 +1039,36 @@ export namespace common {
 					}
 				}
 				if (!frame_handed_off) {
-					schedule_destroy(frame);
+					schedule_destroy(promise.deferred_links.destroy, frame);
 					if (context && context != active_sync_context && !continuation) {
-						schedule_notify(*context);
+						schedule_notify(*context, &promise.post_node);
 					}
 				}
 
 				// 原子发布 done 并一次性摘取全部等待者。
 				async_waiter_node* waiters = state->finish_and_take_waiters();
 
-				// 此后不再访问 state / promise / 协程帧。
+				// 此后不再访问 state；promise 仅用于内嵌延迟节点（帧在 destroy 阶段才销毁）。
+				std::coroutine_handle<> direct_continuation{};
 				if (continuation) {
-					schedule_resume(continuation);
+					if (continuation_resume) {
+						schedule_resume(*continuation_resume, continuation);
+					}
+					else {
+						direct_continuation = continuation;
+					}
 				}
 				if (waiters) {
 					resume_waiter_nodes(waiters);
 				}
 				if (self_owner) {
-					schedule_release(std::move(self_owner));
+					promise.self_owner = std::move(self_owner);
+					schedule_release(promise.deferred_links.release, promise.self_owner);
 				}
 
+				if (direct_continuation) {
+					return direct_continuation;
+				}
 				deferred_runtime& runtime = tls_deferred();
 				return runtime.trampoline_active ? std::noop_coroutine() : ensure_trampoline();
 			}
@@ -914,9 +1082,11 @@ export namespace common {
 			struct promise_type {
 				lazy_state<T>* state{ nullptr };
 				std::coroutine_handle<> continuation{};
+				deferred_resume_action* continuation_resume{ nullptr };
 				std::shared_ptr<void> self_owner;
 				sync_context* sync_ctx{ nullptr };
 				sync_post_node post_node;
+				coro_deferred_links deferred_links;
 				std::exception_ptr exception;
 				std::optional<T> value;
 
@@ -968,9 +1138,11 @@ export namespace common {
 			struct promise_type {
 				lazy_state<void>* state{ nullptr };
 				std::coroutine_handle<> continuation{};
+				deferred_resume_action* continuation_resume{ nullptr };
 				std::shared_ptr<void> self_owner;
 				sync_context* sync_ctx{ nullptr };
 				sync_post_node post_node;
+				coro_deferred_links deferred_links;
 				std::exception_ptr exception;
 
 				~promise_type() noexcept {
@@ -1034,6 +1206,7 @@ export namespace common {
 					handle.promise().sync_ctx = context;
 				}
 				handle.promise().continuation = parent;
+				handle.promise().continuation_resume = promise_resume_action(parent);
 				return handle;
 			}
 
@@ -1070,8 +1243,7 @@ export namespace common {
 
 			~lazy_state() {
 				if (handle) {
-					const std::coroutine_handle<> h =
-						std::coroutine_handle<>::from_address(handle.address());
+					const auto h = handle;
 					handle = {};
 					destroy_coroutine_iteratively(h);
 				}
@@ -1155,8 +1327,7 @@ export namespace common {
 
 			~lazy_state() {
 				if (handle) {
-					const std::coroutine_handle<> h =
-						std::coroutine_handle<>::from_address(handle.address());
+					const auto h = handle;
 					handle = {};
 					destroy_coroutine_iteratively(h);
 				}
@@ -1347,6 +1518,12 @@ export namespace common {
 					}
 					state->handle.promise().sync_ctx = context;
 					state->handle.promise().continuation = parent;
+					deferred_resume_action* parent_resume = promise_resume_action(parent);
+					if (parent_resume == nullptr) {
+						node.handle = parent;
+						parent_resume = &node.resume_action;
+					}
+					state->handle.promise().continuation_resume = parent_resume;
 
 					return state->handle;
 				}
@@ -1420,6 +1597,12 @@ export namespace common {
 					}
 					state->handle.promise().sync_ctx = context;
 					state->handle.promise().continuation = parent;
+					deferred_resume_action* parent_resume = promise_resume_action(parent);
+					if (parent_resume == nullptr) {
+						node.handle = parent;
+						parent_resume = &node.resume_action;
+					}
+					state->handle.promise().continuation_resume = parent_resume;
 
 					return state->handle;
 				}
@@ -2131,7 +2314,7 @@ export namespace common {
 								schedule_post(*context, post_node, handle);
 							}
 							else {
-								schedule_resume(handle);
+								schedule_resume(node->resume_action, handle);
 							}
 							flush_deferred_actions();
 						}
