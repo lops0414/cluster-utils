@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>cluster-utils 全量压测报告（2026-12-19）</title>
+<style>
+:root {
+  --bg:#ffffff; --ink:#191817; --muted:#6d6a64; --line:#e4e1da;
+  --panel:#fbfaf7; --accent:#a4342a; --accent2:#1f5f8b; --head:#f3f1ec;
+  --ok:#1f6b45; --warn:#8a5a12;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 13px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.page { max-width: 860px; margin: 0 auto; padding: 34px 40px 40px; }
+h1 {
+  font-size: 22px; line-height: 1.3; margin: 0 0 14px; letter-spacing: -.2px;
+  padding-bottom: 10px; border-bottom: 2px solid var(--accent);
+}
+h2 {
+  font-size: 15.5px; margin: 22px 0 8px; padding-left: 9px;
+  border-left: 3px solid var(--accent); line-height: 1.35; break-after: avoid;
+}
+h3 { font-size: 13.5px; margin: 14px 0 5px; color: #2a2622; break-after: avoid; }
+p { margin: 7px 0; }
+ul, ol { margin: 6px 0 12px; padding-left: 20px; }
+li { margin: 3px 0; }
+code {
+  font-family: "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+  font-size: 11.5px; background: #f4f2ed; border-radius: 4px; padding: 1px 5px;
+  color: #2a2622; word-break: break-word;
+}
+pre {
+  margin: 7px 0 12px; padding: 9px 11px; background: #f7f5f0; border: 1px solid var(--line);
+  border-radius: 5px; font: 11px/1.55 "Cascadia Code", Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word;
+}
+table {
+  width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0 14px;
+  background: var(--bg);
+}
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th {
+  text-align: left; font-weight: 600; color: var(--muted); font-size: 11px;
+  letter-spacing: .03em; background: var(--head); padding: 6px 8px;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+td { padding: 5px 8px; border-bottom: 1px solid #efece6; vertical-align: top; }
+td:first-child { white-space: nowrap; }
+tbody tr:nth-child(even) td { background: #fcfbf9; }
+.meta { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+.cards { display: flex; gap: 10px; margin: 10px 0 16px; }
+.card {
+  flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 9px 11px; break-inside: avoid;
+}
+.card .num { font-size: 20px; font-weight: 700; line-height: 1.2; color: var(--accent); }
+.card .num.blue { color: var(--accent2); }
+.card .num.ok { color: var(--ok); }
+.card .lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.summary {
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent2);
+  border-radius: 5px; padding: 10px 13px; margin: 10px 0 14px; break-inside: avoid;
+}
+.pass { color: var(--ok); font-weight: 600; }
+.fail { color: var(--accent); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
+.small { font-size: 11.5px; color: var(--muted); }
+@page { size: A4; margin: 14mm 12mm; }
+@media print {
+  .page { max-width: none; padding: 0; }
+  h2, h3 { break-after: avoid; }
+  table { break-inside: auto; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+<h1>cluster-utils 全量压测报告</h1>
+<p class="meta">
+  采集日期：2026-12-19（17:20–17:30 GMT+8）　|　代码版本：<code>a7408ae</code>（<code>refactor(lazy): replace deferred std::vector queues with intrusive nodes</code>）<br>
+  环境：Windows 11 / Git Bash / MSVC 14.52.37025 / CMake / Release（<code>/O2 /DNDEBUG</code>）与 ASan 双配置<br>
+  范围：模块 <code>utils.aver</code>、<code>utils.concurrency</code>、<code>utils.property</code>、<code>utils.console</code>、<code>utils.timer</code>、<code>utils.lazy</code>
+</p>
+
+<div class="summary">
+  <strong>结论：</strong>全量清编通过；原压测 880 次中出现 1 次 <code>rc=127</code> 无信息中止，经定位是测试任务闭包持有 <code>shared_ptr&lt;thread_pool&gt;</code> 导致最后一份引用在线程池自身 worker 上析构、触发自 join 异常；已修复测试捕获方式并在 <code>main</code> 外层补充异常捕获。修复后定向循环 10,000 次、Release 8 路并行 400 次、ASan 25 次全部通过；基准可执行正常退出，<code>bench_race</code> 空读率 0%。
+</div>
+
+<div class="cards">
+  <div class="card"><div class="num ok">879 / 880</div><div class="lbl">原压测 Release 通过</div></div>
+  <div class="card"><div class="num blue">10,000 / 10,000</div><div class="lbl">修复后定向循环通过</div></div>
+  <div class="card"><div class="num ok">400 / 400</div><div class="lbl">修复后 Release 并行</div></div>
+  <div class="card"><div class="num ok">25 / 25</div><div class="lbl">ASan 复测通过</div></div>
+</div>
+
+<h2>1. 构建验证</h2>
+<table>
+  <thead><tr><th>配置</th><th>构建方式</th><th>结果</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>Release</td><td>删除 <code>build-check</code> 后 <code>python tools/build.py --config Release --build-dir build-check</code></td><td class="pass">通过（rc=0）</td><td>42 个目标；<code>modules_test</code> 与 5 个 bench 全部链接成功</td></tr>
+    <tr><td>ASan</td><td>删除 <code>build-asan</code> 后 <code>python tools/build.py --config Release --build-dir build-asan --asan</code></td><td class="pass">通过（rc=0）</td><td>27 秒完成；运行需将 MSVC 与 UCRT 运行时目录加入 <code>PATH</code></td></tr>
+  </tbody>
+</table>
+
+<h2>2. Release 功能回归压测</h2>
+<p>对 <code>build-check/bin/modules_test.exe</code> 采用每轮 8 路并行、全部轮次串行推进的方式压测，每次运行覆盖六个模块的自测并校验输出 <code>[modules_test] ALL PASSED</code> 与退出码 0。</p>
+<table>
+  <thead><tr><th>批次</th><th>规模</th><th>通过</th><th>失败</th><th>耗时</th><th>备注</th></tr></thead>
+  <tbody>
+    <tr><td>第 1 批</td><td>20 轮 × 8 = 160 次</td><td>159</td><td class="fail">1（<code>r7_6</code>，rc=127）</td><td>49 s</td><td>与 ASan 全量编译并行执行</td></tr>
+    <tr><td>第 2 批</td><td>20 轮 × 8 = 160 次</td><td class="pass">160</td><td>0</td><td>46 s</td><td>异常事件后复测</td></tr>
+    <tr><td>第 3 批</td><td>30 轮 × 8 = 240 次</td><td class="pass">240</td><td>0</td><td>70 s</td><td>异常事件后复测</td></tr>
+    <tr><td>第 4 批</td><td>40 轮 × 8 = 320 次</td><td class="pass">320</td><td>0</td><td>92 s</td><td>异常事件后复测</td></tr>
+    <tr><td><strong>合计</strong></td><td><strong>110 轮 × 8 = 880 次</strong></td><td><strong>879</strong></td><td><strong>1</strong></td><td>257 s</td><td>事件后连续 720 次 100% 通过</td></tr>
+  </tbody>
+</table>
+<p class="small">说明：Release 压测期间未观察到断言失败输出；除第 1 批单次中止外，其余日志均以 <code>[modules_test] ALL PASSED</code> 结束。</p>
+
+<h2>3. ASan 内存安全验证</h2>
+<table>
+  <thead><tr><th>方式</th><th>次数</th><th>结果</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>串行运行</td><td>5</td><td class="pass">5 / 5 通过</td><td>每次输出 <code>[modules_test] ALL PASSED</code>，无 ASan 报告</td></tr>
+    <tr><td>4 路并行 × 5 轮</td><td>20</td><td class="pass">20 / 20 通过</td><td>每次退出码 0，无 ASan 内存错误报告</td></tr>
+    <tr><td><strong>合计</strong></td><td><strong>25</strong></td><td class="pass"><strong>25 / 25</strong></td><td>覆盖快照租约、订阅表回收、队列取消、跨线程提交、协程延迟队列等路径</td></tr>
+  </tbody>
+</table>
+
+<h2>4. 基准与并发程序冒烟</h2>
+<table>
+  <thead><tr><th>可执行</th><th>运行次数</th><th>退出码</th><th>耗时 / 输出</th><th>结论</th></tr></thead>
+  <tbody>
+    <tr><td><code>bench_race</code></td><td>3</td><td class="pass">0</td><td>约数秒 / 每次完整输出 R1–R3</td><td>空读 0 次，0.000%</td></tr>
+    <tr><td><code>bench_components</code></td><td>1</td><td class="pass">0</td><td>6 s / 64 行</td><td>console / timer / atomic16 / thread_pool 正常</td></tr>
+    <tr><td><code>bench_probe</code></td><td>1</td><td class="pass">0</td><td>3 s / 71 行</td><td>Property 尺寸与各路径探针正常</td></tr>
+    <tr><td><code>bench_cost</code></td><td>1</td><td class="pass">0</td><td>7 s / 56 行</td><td>Property 成本与帧尾队列正常</td></tr>
+    <tr><td><code>bench_core</code></td><td>1</td><td class="pass">0</td><td>11 s / 85 行</td><td>Property 核心路径与队列派发正常</td></tr>
+  </tbody>
+</table>
+
+<h3>4.1 bench_race 并发数据（第 1 次运行）</h3>
+<p>组 R1：1 写者 + N 读者，<code>Property&lt;std::wstring&gt;</code>（43 字符），200 ms 窗口：</p>
+<table>
+  <thead><tr><th>读者数</th><th>写/秒</th><th>读/秒（总）</th><th>空读次数</th><th>空读率</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>1,841,662</td><td>2,697,417</td><td>0</td><td>0.000%</td></tr>
+    <tr><td>2</td><td>1,155,074</td><td>3,515,030</td><td>0</td><td>0.000%</td></tr>
+    <tr><td>4</td><td>868,162</td><td>3,827,048</td><td>0</td><td>0.000%</td></tr>
+    <tr><td>8</td><td>385,607</td><td>2,949,375</td><td>0</td><td>0.000%</td></tr>
+  </tbody>
+</table>
+<p>组 R2：N 写者争用同一 <code>Property&lt;int&gt;</code> 与各自独立实例（200 ms）：</p>
+<table>
+  <thead><tr><th>写者数</th><th>争用同一属性（写/秒）</th><th>各自独立（写/秒）</th><th>衰减</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>156,356,398</td><td>138,773,299</td><td>-12.7%</td></tr>
+    <tr><td>2</td><td>17,038,667</td><td>39,668,698</td><td>57.0%</td></tr>
+    <tr><td>4</td><td>13,620,429</td><td>26,718,123</td><td>49.0%</td></tr>
+    <tr><td>8</td><td>15,456,735</td><td>23,571,364</td><td>34.4%</td></tr>
+  </tbody>
+</table>
+<p>组 R3：帧循环（跨线程写 → 宿主 <code>CommitPending</code> + <code>Drain</code>，200,000 帧）：</p>
+<table>
+  <thead><tr><th>指标</th><th>结果</th></tr></thead>
+  <tbody>
+    <tr><td>每帧成本（CommitPending + Drain）</td><td>220.3 ns</td></tr>
+    <tr><td>生产者写入次数</td><td>318,391</td></tr>
+    <tr><td>实际提交帧数</td><td>172,325</td></tr>
+    <tr><td>丢弃中间值次数</td><td>146,066</td></tr>
+    <tr><td><code>RequestFrame</code> 调用次数</td><td>318,391（与写入次数一致）</td></tr>
+  </tbody>
+</table>
+<p class="small">注：以上为单次运行数据，仅用于并发正确性与趋势参考；共享/节能调度环境下跨运行波动较大，不作为绝对性能承诺。</p>
+
+<h2>5. 异常事件定位与修复</h2>
+<div class="summary">
+  <strong>事件：</strong>压测中 <code>modules_test.exe</code> 偶发以 <code>rc=127</code> 中止，日志无 <code>[ASSERTION FAILED]</code> 或 ASan 报告；Windows 原始退出码为 <code>3221226505</code>（<code>0xC0000409</code>，fail-fast abort）。
+</div>
+<h3>5.1 定位过程</h3>
+<ul>
+  <li>在测试入口加入按用例的 stderr 进度标记后，失败稳定落在 <code>lazy::test_worker_assist_and_deadlock</code>；在释放版中为每个 <code>thread_pool</code> 工作线程安装 <code>std::set_terminate</code> 诊断处理器，捕获到 <code>std::system_error: resource deadlock would occur</code>。</li>
+  <li>进一步记录线程池析构与自 join：确认某次运行中 <code>~thread_pool()</code> 在自身 worker 线程执行（<code>current_pool_ == this</code>），随后 <code>join_all()</code> 尝试 <code>join</code> 当前线程，抛出 <code>errc::resource_deadlock_would_occur</code>；析构函数为 <code>noexcept</code>，异常触发 <code>std::terminate</code>/abort。</li>
+  <li>复现条件：场景 A/B/C/D 的工作线程池通过 <code>std::make_shared&lt;thread_pool&gt;</code> 管理，提交到池中的任务闭包同时捕获了该 <code>shared_ptr</code>。当 <code>future.get()</code> 返回后主线程先释放自己的引用、而 worker 尚未销毁任务闭包时，最后一份 <code>shared_ptr</code> 在 worker 线程析构，触发 <code>~thread_pool()</code> 自 join。原压测约每数百次全量运行触发一次；定向循环可稳定复现。</li>
+</ul>
+<h3>5.2 修复内容</h3>
+<ul>
+  <li><code>src/modules/lazy.hpp</code> <code>test_worker_assist_and_deadlock</code> 的 A/B/C/D 四组场景：池内任务闭包改为只捕获裸指针 <code>raw_pool = pool.get()</code>，不再捕获 <code>shared_ptr</code>；<code>shared_ptr</code> 仍由测试作用域与超时辅助线程持有，确保池在 <code>wait_for_idle()</code> 之后于主线程析构。</li>
+  <li><code>test/modules_test.cpp</code> <code>main</code> 外层增加 <code>try/catch (const std::exception&amp;)</code> 与 <code>catch (...)</code>，失败时向 stderr 打印异常类型（<code>typeid(e).name()</code>）与 <code>e.what()</code> 并返回 1；成功输出后显式 <code>flush</code>。</li>
+  <li>说明：MSVC 下 <code>std::set_terminate</code> 按线程保存，主线程安装的处理器不会覆盖新 worker 线程；因此除入口捕获外，仍需修复线程池析构发生在自身 worker 上的根因。</li>
+</ul>
+<h3>5.3 修复后重测</h3>
+<table>
+  <thead><tr><th>项目</th><th>规模</th><th>结果</th></tr></thead>
+  <tbody>
+    <tr><td>定向循环复测</td><td>100 进程 × 100 轮 <code>test_worker_assist_and_deadlock</code>（8 路并行）= 10,000 次场景执行</td><td class="pass">全部通过（修复前 1–8 个进程内即可复现中止）</td></tr>
+    <tr><td>Release 全量回归</td><td>50 轮 × 8 = 400 次并行</td><td class="pass">400 / 400 通过</td></tr>
+    <tr><td>ASan 复测</td><td>串行 5 次 + 4 路并行 20 次</td><td class="pass">25 / 25 通过</td></tr>
+  </tbody>
+</table>
+<h3>建议</h3>
+<ul>
+  <li>线程池使用者应保证池内任务不持有线程池自身的最后一份 <code>shared_ptr</code>；若必须延长生命周期，应使用裸指针/引用并由池外部所有者保证存活。</li>
+  <li>压测失败时保留完整日志；后续若引入多线程异常路径，可考虑在常驻 worker 内安装 terminate 诊断处理器（仅测试构建）以获取异常类型。</li>
+</ul>
+
+<h2>6. 复现命令</h2>
+<pre># 全量清编
+rm -rf build-check build-asan
+python tools/build.py --config Release --build-dir build-check
+python tools/build.py --config Release --build-dir build-asan --asan
+
+# Release 8 路并行压测（以 20 轮 × 8 = 160 次为例）
+for round in $(seq 1 20); do
+  for i in $(seq 1 8); do
+    (./build-check/bin/modules_test.exe &gt; r${round}_${i}.log 2&gt;&amp;1; echo $? &gt; r${round}_${i}.rc) &amp;
+  done; wait
+done
+
+# ASan 运行（Git Bash 需先将运行时目录加入 PATH）
+export PATH="/d/Apps/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64:/d/Windows Kits/10/Redist/10.0.26100.0/ucrt/DLLs/x64:$PATH"
+./build-asan/bin/modules_test.exe
+
+# 基准与并发程序
+for b in bench_race bench_components bench_probe bench_cost bench_core; do
+  ./build-check/bin/$b.exe
+done</pre>
+
+<h2>7. 结论与限制</h2>
+<ul>
+  <li>当前提交基础上，Release 与 ASan 双配置通过全量清编；原压测的偶发中止已定位并修复，根因是测试任务闭包捕获 <code>shared_ptr&lt;thread_pool&gt;</code> 导致池在自身 worker 上析构并自 join。</li>
+  <li>修复后定向循环 10,000 次、Release 8 路并行 400 次、ASan 25 次全部通过；线程池自身实现（<code>utils.concurrency</code>、<code>utils.lazy</code> 业务路径）未改动，仅调整测试捕获方式与 <code>main</code> 异常处理。</li>
+  <li><code>bench_race</code> 在写压力下读路径保持零空读；帧合并路径正常（<code>RequestFrame</code> 次数与写入一致，宿主侧合并中间值）。</li>
+  <li>性能类数字仅代表同机同构建下的相对参考；原始运行日志位于临时目录 <code>.scratch/</code>（已清理）。</li>
+</ul>
+
+</div>
+</body>
+</html>

@@ -4034,14 +4034,17 @@ void test_worker_assist_and_deadlock() {
 	// A. 1-worker 嵌套 get
 	{
 		auto pool = std::make_shared<common::thread_pool>(1);
+		// 任务闭包只捕获裸指针：若捕获 shared_ptr 且主线程先释放，最后一份引用会在
+		// 池自身 worker 上析构 thread_pool，导致自 join 抛出 resource_deadlock_would_occur。
+		auto* raw_pool = pool.get();
 		std::atomic<long long> sum{ 0 };
 		std::atomic<bool> finished{ false };
-		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, &sum, &finished] {
-			auto outer = pool->submit([pool, &sum] {
+		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &sum, &finished] {
+			auto outer = pool->submit([raw_pool, &sum] {
 				std::vector<int> data{ 1, 2, 3, 4, 5 };
 				auto nested = common::for_each(data, [&sum](int value) {
 					sum.fetch_add(value);
-				}) | *pool;
+				}) | *raw_pool;
 				nested.get();
 			});
 			outer.get();
@@ -4057,16 +4060,17 @@ void test_worker_assist_and_deadlock() {
 	// B. 4 worker 同时嵌套
 	{
 		auto pool = std::make_shared<common::thread_pool>(4);
+		auto* raw_pool = pool.get();
 		std::atomic<int> results{ 0 };
-		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, &results] {
+		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &results] {
 			std::vector<std::future<int>> futures;
 			for (int t = 0; t < 4; ++t) {
-				futures.push_back(pool->submit([pool, t, &results] {
+				futures.push_back(pool->submit([raw_pool, t, &results] {
 					std::vector<int> data{ 1, 2, 3, 4 };
 					std::atomic<int> local{ 0 };
 					auto nested = common::for_each(data, [&local](int value) {
 						local.fetch_add(value);
-					}) | *pool;
+					}) | *raw_pool;
 					nested.get();
 					results.fetch_add(local.load() == 10 ? 1 : 0);
 					return t;
@@ -4086,19 +4090,20 @@ void test_worker_assist_and_deadlock() {
 	// C. 嵌套深度 2
 	{
 		auto pool = std::make_shared<common::thread_pool>(1);
+		auto* raw_pool = pool.get();
 		std::atomic<long long> total{ 0 };
-		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, &total] {
-			auto outer = pool->submit([pool, &total] {
+		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &total] {
+			auto outer = pool->submit([raw_pool, &total] {
 				std::vector<int> outer_data{ 1, 2, 3, 4 };
-				auto outer_task = common::for_each(outer_data, [pool, &total](int value) {
+				auto outer_task = common::for_each(outer_data, [raw_pool, &total](int value) {
 					std::vector<int> inner_data{ value, value * 2 };
 					std::atomic<int> inner_sum{ 0 };
 					auto inner_task = common::for_each(inner_data, [&inner_sum](int item) {
 						inner_sum.fetch_add(item);
-					}) | *pool;
+					}) | *raw_pool;
 					inner_task.get();
 					total.fetch_add(inner_sum.load());
-				}) | *pool;
+				}) | *raw_pool;
 				outer_task.get();
 			});
 			outer.get();
@@ -4113,21 +4118,22 @@ void test_worker_assist_and_deadlock() {
 	// D. 嵌套与普通 submit 混杂
 	{
 		auto pool = std::make_shared<common::thread_pool>(2);
+		auto* raw_pool = pool.get();
 		std::atomic<int> nested_done{ 0 };
 		std::atomic<int> normal_done{ 0 };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000),
-			[pool, &nested_done, &normal_done] {
-				auto nested_future = pool->submit([pool, &nested_done] {
+			[pool, raw_pool, &nested_done, &normal_done] {
+				auto nested_future = pool->submit([raw_pool, &nested_done] {
 					std::vector<int> data(64, 1);
 					auto nested = common::for_each(data, [&nested_done](int) {
 						nested_done.fetch_add(1);
-					}) | *pool;
+					}) | *raw_pool;
 					nested.get();
 				});
-				std::thread submitter([pool, &normal_done] {
+				std::thread submitter([raw_pool, &normal_done] {
 					std::vector<std::future<int>> ordinary;
 					for (int i = 0; i < 50; ++i) {
-						ordinary.push_back(pool->submit([&normal_done, i] {
+						ordinary.push_back(raw_pool->submit([&normal_done, i] {
 							normal_done.fetch_add(1);
 							return i;
 						}));
