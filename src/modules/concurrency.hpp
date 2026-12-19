@@ -1,4 +1,4 @@
-// @brief utils.concurrency —— 双端无锁 MPMC 队列、PMR 内存池与线程池。
+// @brief utils.concurrency —— 双端无锁 MPMC 队列、PMR 内存池、线程池与引用视图属性句柄。
 export module utils.concurrency;
 
 #if defined(_MSC_VER)
@@ -917,6 +917,119 @@ export namespace common {
 		return &res;
 	}
 
+	// @brief 属性模板主声明：值形态特化在 utils.property 模块，引用视图形态在下。
+	template <class T, bool = std::is_lvalue_reference_v<T>>
+	class Property;
+
+	namespace detail {
+		struct PropertyAccess;
+	}
+
+	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调。
+	template <class T>
+	class Property<T&, true> {
+	public:
+		using Getter = std::function<T()>;
+		using Setter = std::function<void(const T&)>;
+		using WriteInterceptor = std::function<bool(const T&)>;
+		using ChangedCallback = std::function<void(const T&)>;
+
+		friend struct detail::PropertyAccess;
+
+		Property() = default;
+		// @brief 构造只读 getter 视图。
+		explicit Property(Getter getter)
+			: getter_(std::move(getter)) {
+		}
+		// @brief 构造 getter + setter 可写视图。
+		Property(Getter getter, Setter setter)
+			: getter_(std::move(getter)), setter_(std::move(setter)) {
+		}
+
+		Property(const Property&) = delete;
+		Property& operator=(const Property&) = delete;
+		Property(Property&&) = default;
+		Property& operator=(Property&&) = default;
+
+		// @brief 经写拦截器后调用 setter 并触发变更回调。
+		template <typename U>
+			requires (!std::same_as<std::remove_cvref_t<U>, Property>) && std::constructible_from<T, U>
+		Property& operator=(U&& value) {
+			T typed(std::forward<U>(value));
+			if (interceptor_ && interceptor_(typed)) {
+				return *this;
+			}
+			if (setter_) {
+				setter_(typed);
+			}
+			if (changed_) {
+				changed_(typed);
+			}
+			return *this;
+		}
+
+		void ChangedInvolve(ChangedCallback callback) {
+			changed_ = std::move(callback);
+		}
+
+		void SetWriteInterceptor(WriteInterceptor interceptor) {
+			interceptor_ = std::move(interceptor);
+		}
+
+		[[nodiscard]] bool HasWriteInterceptor() const {
+			return static_cast<bool>(interceptor_);
+		}
+
+		operator T() const {
+			return getter_ ? getter_() : T{};
+		}
+
+	private:
+		Getter getter_;
+		Setter setter_;
+		WriteInterceptor interceptor_;
+		ChangedCallback changed_;
+	};
+
+	namespace detail {
+		struct PropertyAccess {
+			template <typename T>
+			static typename Property<T&>::Setter Writer(const Property<T&>& property) {
+				return property.setter_;
+			}
+
+			template <typename T>
+			static typename Property<T&>::Getter Reader(const Property<T&>& property) {
+				return property.getter_;
+			}
+
+			template <typename T>
+			static bool Writable(const Property<T&>& property) {
+				return static_cast<bool>(property.setter_);
+			}
+		};
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator==(const Property<T&>& lhs, const T& rhs) {
+		return static_cast<T>(lhs) == rhs;
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator==(const T& lhs, const Property<T&>& rhs) {
+		return lhs == static_cast<T>(rhs);
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator!=(const Property<T&>& lhs, const T& rhs) {
+		return !(lhs == rhs);
+	}
+
+	template <class T>
+	[[nodiscard]] bool operator!=(const T& lhs, const Property<T&>& rhs) {
+		return !(lhs == rhs);
+	}
+
 	namespace thread_pool_detail {
 
 		// @brief 64 字节 SBO 的 move-only 类型擦除任务。
@@ -1033,6 +1146,9 @@ export namespace common {
 	public:
 		using task_type = thread_pool_detail::task;
 
+		// @brief 线程数配置视图：读取返回当前工作线程数；写入实时增减工作线程（>=1）。
+		Property<std::size_t&> thread_count;
+
 		// @brief 任务抛异常时的处理策略。
 		enum class exception_policy {
 			stop_pool,
@@ -1065,15 +1181,31 @@ export namespace common {
 		// @brief 构造线程池；threads=0 时取硬件并发数。
 		explicit thread_pool(std::size_t threads = 0,
 			exception_policy policy = exception_policy::stop_pool)
-			: exception_policy_(policy) {
+			: thread_count(
+				[this]() -> std::size_t {
+					return current_workers_.load(std::memory_order_acquire);
+				},
+				[this](const std::size_t& count) { set_thread_count(count); }),
+			  exception_policy_(policy) {
 			if (threads == 0) threads = default_thread_count();
 			workers_.reserve(threads);
+			worker_target_.store(threads, std::memory_order_release);
 			try {
 				for (std::size_t i = 0; i < threads; ++i) {
-					workers_.emplace_back([this, i] { worker_loop(i); });
+					spawned_total_.fetch_add(1, std::memory_order_acq_rel);
+					try {
+						workers_.emplace_back([this, i] { worker_loop(i); });
+					}
+					catch (...) {
+						spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
+						throw;
+					}
+					current_workers_.fetch_add(1, std::memory_order_acq_rel);
 				}
 			}
 			catch (...) {
+				const std::size_t started = current_workers_.load(std::memory_order_acquire);
+				worker_target_.store(started, std::memory_order_release);
 				request_stop();
 				join_all();
 				throw;
@@ -1130,9 +1262,7 @@ export namespace common {
 
 		// @brief 停止接收新任务并关闭工作线程。
 		void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
-			while (shutdown_lock_.exchange(true, std::memory_order_acquire)) {
-				shutdown_lock_.wait(true, std::memory_order_acquire);
-			}
+			lock_structure();
 			accepting_.store(false, std::memory_order_release);
 			if (policy == shutdown_policy::drain_pending) {
 				wait_for_idle();
@@ -1140,8 +1270,7 @@ export namespace common {
 			request_stop();
 			join_all();
 			drain_cancel();
-			shutdown_lock_.store(false, std::memory_order_release);
-			shutdown_lock_.notify_all();
+			unlock_structure();
 		}
 
 		// @brief 等待所有已提交任务完成。
@@ -1169,7 +1298,8 @@ export namespace common {
 		}
 
 		void wait_until_workers_sleeping() const noexcept {
-			const std::uint64_t want = static_cast<std::uint64_t>(workers_.size());
+			const std::uint64_t want =
+				static_cast<std::uint64_t>(current_workers_.load(std::memory_order_acquire));
 			std::uint64_t s = sleeping_workers_.load(std::memory_order_acquire);
 			while (s < want && !stop_.load(std::memory_order_acquire)) {
 				sleeping_workers_.wait(s, std::memory_order_acquire);
@@ -1179,9 +1309,6 @@ export namespace common {
 
 		[[nodiscard]] bool stop_requested() const noexcept {
 			return stop_.load(std::memory_order_acquire);
-		}
-		[[nodiscard]] std::size_t thread_count() const noexcept {
-			return workers_.size();
 		}
 		[[nodiscard]] exception_policy get_exception_policy() const noexcept {
 			return exception_policy_;
@@ -1196,7 +1323,7 @@ export namespace common {
 			s.exceptions = exceptions_.load(std::memory_order_relaxed);
 			s.cancelled = cancelled_.load(std::memory_order_relaxed);
 			s.queue_size = queue_.size();
-			s.thread_count = workers_.size();
+			s.thread_count = current_workers_.load(std::memory_order_acquire);
 			return s;
 		}
 
@@ -1240,23 +1367,110 @@ export namespace common {
 			completed_.notify_all();
 		}
 
-		void worker_loop(std::size_t  ) noexcept {
+		void worker_loop(std::size_t id) noexcept {
 			bool woke = false;
 			for (;;) {
-				if (stop_.load(std::memory_order_acquire)) break;
+				if (retire_requested(id)) break;
 				task_type t = fetch(woke);
 				woke = false;
 				if (t) {
 					execute(std::move(t));
 					continue;
 				}
-				if (stop_.load(std::memory_order_acquire)) break;
+				if (retire_requested(id)) break;
 				sleeping_workers_.fetch_add(1, std::memory_order_release);
 				sleeping_workers_.notify_all();
 				wake_.acquire();
 				sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
 				woke = true;
 			}
+			exited_total_.fetch_add(1, std::memory_order_release);
+		}
+
+		// @brief 工作线程退出条件：全局停止或编号超出目标线程数。
+		[[nodiscard]] bool retire_requested(std::size_t id) const noexcept {
+			return stop_.load(std::memory_order_acquire)
+				|| id >= worker_target_.load(std::memory_order_acquire);
+		}
+
+		void lock_structure() noexcept {
+			while (shutdown_lock_.exchange(true, std::memory_order_acquire)) {
+				shutdown_lock_.wait(true, std::memory_order_acquire);
+			}
+		}
+
+		void unlock_structure() noexcept {
+			shutdown_lock_.store(false, std::memory_order_release);
+			shutdown_lock_.notify_all();
+		}
+
+		// @brief 串行化 resize / shutdown 对 workers_ 的修改。
+		struct structure_lock_guard {
+			thread_pool& pool;
+
+			explicit structure_lock_guard(thread_pool& target) noexcept : pool(target) {
+				pool.lock_structure();
+			}
+			~structure_lock_guard() { pool.unlock_structure(); }
+			structure_lock_guard(const structure_lock_guard&) = delete;
+			structure_lock_guard& operator=(const structure_lock_guard&) = delete;
+		};
+
+		[[nodiscard]] std::size_t live_workers() const noexcept {
+			return spawned_total_.load(std::memory_order_acquire)
+				- exited_total_.load(std::memory_order_acquire);
+		}
+
+		// @brief 写入线程数配置：扩容立即增开线程，缩容等待多余线程退出后回收。
+		void set_thread_count(std::size_t requested) {
+			if (requested == 0) {
+				throw std::invalid_argument("thread_pool: thread_count must be >= 1");
+			}
+			structure_lock_guard guard(*this);
+			if (stop_.load(std::memory_order_acquire) || !accepting_.load(std::memory_order_acquire)) {
+				throw std::runtime_error("thread_pool: thread_count write after shutdown");
+			}
+			const std::size_t current = current_workers_.load(std::memory_order_acquire);
+			if (requested == current) {
+				worker_target_.store(requested, std::memory_order_release);
+				return;
+			}
+			if (requested > current) {
+				worker_target_.store(requested, std::memory_order_release);
+				workers_.reserve(requested);
+				try {
+					for (std::size_t index = current; index < requested; ++index) {
+						spawned_total_.fetch_add(1, std::memory_order_acq_rel);
+						try {
+							workers_.emplace_back([this, index] { worker_loop(index); });
+						}
+						catch (...) {
+							spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
+							throw;
+						}
+						current_workers_.fetch_add(1, std::memory_order_acq_rel);
+					}
+				}
+				catch (...) {
+					worker_target_.store(current_workers_.load(std::memory_order_acquire),
+						std::memory_order_release);
+					throw;
+				}
+				return;
+			}
+			worker_target_.store(requested, std::memory_order_release);
+			const std::ptrdiff_t wake_batch = static_cast<std::ptrdiff_t>(current - requested) + 1;
+			while (live_workers() > requested) {
+				wake_.release(wake_batch);
+				std::this_thread::yield();
+			}
+			while (workers_.size() > requested) {
+				if (workers_.back().joinable()) {
+					workers_.back().join();
+				}
+				workers_.pop_back();
+			}
+			current_workers_.store(requested, std::memory_order_release);
 		}
 
 		void request_stop() noexcept {
@@ -1267,7 +1481,7 @@ export namespace common {
 				completed_.notify_all();
 				sleeping_workers_.notify_all();
 
-				wake_.release(static_cast<std::ptrdiff_t>(workers_.size()));
+				wake_.release(static_cast<std::ptrdiff_t>(current_workers_.load(std::memory_order_acquire)));
 				drain_cancel();
 			}
 		}
@@ -1299,6 +1513,10 @@ export namespace common {
 
 		mpmc_queue<task_type> queue_;
 		std::counting_semaphore<> wake_{ 0 };
+		std::atomic<std::size_t> worker_target_{ 0 };
+		std::atomic<std::size_t> spawned_total_{ 0 };
+		std::atomic<std::size_t> exited_total_{ 0 };
+		std::atomic<std::size_t> current_workers_{ 0 };
 		std::atomic<bool> stop_{ false };
 		std::atomic<bool> accepting_{ true };
 		std::atomic<bool> shutdown_lock_{ false };
@@ -1640,7 +1858,7 @@ void test_pool_default_resource() {
 void test_thread_pool_basic() {
 	aver::verify(common::thread_pool::default_thread_count() >= 1, "默认线程数至少 1");
 	common::thread_pool pool(2);
-	aver::verify(pool.thread_count() == 2, "线程池按参数创建 2 个工作线程");
+	aver::verify(pool.thread_count == 2, "线程池按参数创建 2 个工作线程");
 
 	auto sum_future = pool.submit([](int a, int b) { return a + b; }, 20, 22);
 	aver::verify(sum_future.get() == 42, "submit 支持参数并返回结果");
@@ -1657,6 +1875,76 @@ void test_thread_pool_basic() {
 	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::stop_pool,
 		"默认异常策略为 stop_pool");
 	aver::verify(!pool.stop_requested(), "正常运行时未请求停止");
+}
+
+// @brief 线程数配置视图：读取、扩容、缩容、写拦截、变更回调与非法写入。
+void test_thread_pool_thread_count_property() {
+	common::thread_pool pool(2);
+	aver::verify(pool.thread_count == 2, "thread_count 初始值等于构造线程数");
+	aver::verify(static_cast<std::size_t>(pool.thread_count) == 2, "thread_count 可转换为 size_t");
+	aver::verify(pool.snapshot().thread_count == 2, "快照线程数与配置一致");
+
+	std::size_t changed_value = 0;
+	pool.thread_count.ChangedInvolve([&changed_value](const std::size_t& value) {
+		changed_value = value;
+		});
+
+	pool.thread_count = 4;
+	aver::verify(pool.thread_count == 4, "写入 thread_count=4 后读取为 4");
+	aver::verify(pool.snapshot().thread_count == 4, "扩容后快照线程数为 4");
+	aver::verify(changed_value == 4, "扩容触发 ChangedInvolve 回调");
+
+	std::atomic<int> active{ 0 };
+	std::atomic<int> peak{ 0 };
+	std::vector<std::future<void>> futures;
+	for (int i = 0; i < 4; ++i) {
+		futures.push_back(pool.submit([&active, &peak] {
+			const int now = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+			int old = peak.load(std::memory_order_acquire);
+			while (now > old && !peak.compare_exchange_weak(old, now, std::memory_order_acq_rel)) {}
+			for (int spin = 0; spin < 200000 && active.load(std::memory_order_acquire) < 4; ++spin) {
+				std::this_thread::yield();
+			}
+			active.fetch_sub(1, std::memory_order_acq_rel);
+			}));
+	}
+	for (auto& f : futures) {
+		f.wait();
+	}
+	pool.wait_for_idle();
+	aver::verify(peak.load(std::memory_order_acquire) == 4, "扩容后 4 个任务可同时在 4 个线程并行");
+
+	pool.thread_count = 1;
+	aver::verify(pool.thread_count == 1, "缩容到 1 后读取为 1");
+	aver::verify(pool.snapshot().thread_count == 1, "缩容后快照线程数为 1");
+	aver::verify(pool.submit([] { return 11; }).get() == 11, "缩容后仍可提交执行任务");
+
+	pool.thread_count.SetWriteInterceptor([](const std::size_t& value) { return value > 3; });
+	pool.thread_count = 100;
+	aver::verify(pool.thread_count == 1, "写拦截器否决超过上限的写入");
+	pool.thread_count = 3;
+	aver::verify(pool.thread_count == 3, "写拦截器放行合法写入");
+	aver::verify(pool.thread_count.HasWriteInterceptor(), "写拦截器已注册");
+
+	bool rejected_zero = false;
+	try {
+		pool.thread_count = 0;
+	}
+	catch (const std::invalid_argument&) {
+		rejected_zero = true;
+	}
+	aver::verify(rejected_zero, "写入 0 抛出 invalid_argument");
+	aver::verify(pool.thread_count == 3, "非法写入不改变线程数");
+
+	pool.shutdown();
+	bool rejected_after_shutdown = false;
+	try {
+		pool.thread_count = 2;
+	}
+	catch (const std::runtime_error&) {
+		rejected_after_shutdown = true;
+	}
+	aver::verify(rejected_after_shutdown, "关闭后写入 thread_count 抛出 runtime_error");
 }
 
 // @brief 线程池并发任务：多线程求和与已完成计数一致。
@@ -1832,6 +2120,7 @@ void run() {
 	test_queue_multithread_stress();
 	test_queue_produce_consume_concurrent();
 	test_thread_pool_basic();
+	test_thread_pool_thread_count_property();
 	test_thread_pool_parallel_tasks();
 	test_thread_pool_exception_continue();
 	test_thread_pool_exception_stop();

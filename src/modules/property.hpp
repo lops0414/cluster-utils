@@ -702,9 +702,6 @@ export namespace common {
 	template <class>
 	inline constexpr bool always_false_v = false;
 
-	template <class T, bool = std::is_lvalue_reference_v<T>>
-	class Property;
-
 	// @brief 默认相等比较：要求 T 支持 operator==。
 	template <class T>
 	struct DefaultEqual {
@@ -2021,115 +2018,6 @@ export namespace common {
 		std::atomic<ChangedRegistry*> changed_{ nullptr };
 		ColdPtr cold_{};
 	};
-
-	namespace detail {
-		struct PropertyAccess;
-	}
-
-	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调。
-	template <class T>
-	class Property<T&, true> {
-	public:
-		using Getter = std::function<T()>;
-		using Setter = std::function<void(const T&)>;
-		using WriteInterceptor = std::function<bool(const T&)>;
-		using ChangedCallback = std::function<void(const T&)>;
-
-		friend struct detail::PropertyAccess;
-
-		Property() = default;
-		// @brief 构造只读 getter 视图。
-		explicit Property(Getter getter)
-			: getter_(std::move(getter)) {
-		}
-		// @brief 构造 getter + setter 可写视图。
-		Property(Getter getter, Setter setter)
-			: getter_(std::move(getter)), setter_(std::move(setter)) {
-		}
-
-		Property(const Property&) = delete;
-		Property& operator=(const Property&) = delete;
-		Property(Property&&) = default;
-		Property& operator=(Property&&) = default;
-
-		// @brief 经写拦截器后调用 setter 并触发变更回调。
-		template <typename U>
-			requires (!std::same_as<std::remove_cvref_t<U>, Property>) && std::constructible_from<T, U>
-		Property& operator=(U&& value) {
-			T typed(std::forward<U>(value));
-			if (interceptor_ && interceptor_(typed)) {
-				return *this;
-			}
-			if (setter_) {
-				setter_(typed);
-			}
-			if (changed_) {
-				changed_(typed);
-			}
-			return *this;
-		}
-
-		void ChangedInvolve(ChangedCallback callback) {
-			changed_ = std::move(callback);
-		}
-
-		void SetWriteInterceptor(WriteInterceptor interceptor) {
-			interceptor_ = std::move(interceptor);
-		}
-
-		[[nodiscard]] bool HasWriteInterceptor() const {
-			return static_cast<bool>(interceptor_);
-		}
-
-		operator T() const {
-			return getter_ ? getter_() : T{};
-		}
-
-	private:
-		Getter getter_;
-		Setter setter_;
-		WriteInterceptor interceptor_;
-		ChangedCallback changed_;
-	};
-
-	namespace detail {
-		struct PropertyAccess {
-			template <typename T>
-			static typename Property<T&>::Setter Writer(const Property<T&>& property) {
-				return property.setter_;
-			}
-
-			template <typename T>
-			static typename Property<T&>::Getter Reader(const Property<T&>& property) {
-				return property.getter_;
-			}
-
-			template <typename T>
-			static bool Writable(const Property<T&>& property) {
-				return static_cast<bool>(property.setter_);
-			}
-		};
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator==(const Property<T&>& lhs, const T& rhs) {
-		return static_cast<T>(lhs) == rhs;
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator==(const T& lhs, const Property<T&>& rhs) {
-		return lhs == static_cast<T>(rhs);
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator!=(const Property<T&>& lhs, const T& rhs) {
-		return !(lhs == rhs);
-	}
-
-	template <class T>
-	[[nodiscard]] bool operator!=(const T& lhs, const Property<T&>& rhs) {
-		return !(lhs == rhs);
-	}
 
 	template <ValueType T>
 	[[nodiscard]] bool operator==(const Property<T>& lhs, const T& rhs) {
