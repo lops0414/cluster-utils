@@ -6,6 +6,7 @@
 //   2) 多写者同时写同一个 Property 时，写者令牌 CAS 的争用代价。
 // ============================================================================
 import std;
+import utils.concurrency;
 import utils.property;
 
 #include "bench_util.hpp"
@@ -131,28 +132,28 @@ Result run_writers(int writers, int millis, bool sameProperty) {
 
 int main() {
 	bu::init_console();
-	std::printf("### 组 R1：1 写者 + N 读者（Property<wstring>，43 字符，200ms）\n");
-	std::printf("%-6s %14s %14s %10s %12s\n", "读者数", "写/秒", "读/秒(总)", "空读次数", "空读率");
+	std::cout << std::format("### 组 R1：1 写者 + N 读者（Property<wstring>，43 字符，200ms）\n");
+	std::cout << std::format("{:<6} {:14} {:14} {:10} {:12}\n", "读者数", "写/秒", "读/秒(总)", "空读次数", "空读率");
 	for (int readers : { 1, 2, 4, 8 }) {
 		const Result r = run_readers(readers, 200);
-		std::printf("%-6d %14.0f %14.0f %10llu %11.3f%%\n", readers,
+		std::cout << std::format("{:<6} {:14.0} {:14.0} {:10} {:11.3}%\n", readers,
 			r.writes / r.sec, r.reads / r.sec,
 			static_cast<unsigned long long>(r.emptyReads),
 			r.reads ? 100.0 * double(r.emptyReads) / double(r.reads) : 0.0);
 	}
 
-	std::printf("\n### 组 R2：N 写者写同一个 vs 各自独立的 Property<int>（200ms，总写/秒）\n");
-	std::printf("%-8s %18s %18s %10s\n", "写者数", "争用同一属性", "各自独立", "衰减");
+	std::cout << std::format("\n### 组 R2：N 写者写同一个 vs 各自独立的 Property<int>（200ms，总写/秒）\n");
+	std::cout << std::format("{:<8} {:18} {:18} {:10}\n", "写者数", "争用同一属性", "各自独立", "衰减");
 	for (int writers : { 1, 2, 4, 8 }) {
 		const Result same = run_writers(writers, 200, true);
 		const Result own = run_writers(writers, 200, false);
 		const double a = same.writes / same.sec;
 		const double b = own.writes / own.sec;
-		std::printf("%-8d %18.0f %18.0f %9.1f%%\n", writers, a, b, b > 0 ? 100.0 * (1.0 - a / b) : 0.0);
-		std::printf("        （same: %.1f ns/写, own: %.1f ns/写）\n", same.sec / double(same.writes) * 1e9, own.sec / double(own.writes) * 1e9);
+		std::cout << std::format("{:<8} {:18.0} {:18.0} {:9.1}%\n", writers, a, b, b > 0 ? 100.0 * (1.0 - a / b) : 0.0);
+		std::cout << std::format("        （same: {:.1} ns/写, own: {:.1} ns/写）\n", same.sec / double(same.writes) * 1e9, own.sec / double(own.writes) * 1e9);
 	}
 
-	std::printf("\n### 组 R3：帧循环（跨线程写 → 宿主 CommitPending + Drain，每帧 1 次）\n");
+	std::cout << std::format("\n### 组 R3：帧循环（跨线程写 → 宿主 CommitPending + Drain，每帧 1 次）\n");
 	{
 		static TestHost host;
 		PropertyChangeQueue queue;
@@ -187,13 +188,11 @@ int main() {
 		producer.join();
 
 		const double sec = std::chrono::duration<double>(t1 - t0).count();
-		std::printf("每帧成本 = %.1f ns（CommitPending+Drain），生产者写了 %llu 次，实际提交 %llu 帧，丢弃 %llu 次中间值\n",
-			sec / kFrames * 1e9,
+		std::cout << std::format("每帧成本 = {:.1} ns（CommitPending+Drain），生产者写了 {} 次，实际提交 {} 帧，丢弃 {} 次中间值\n", sec / kFrames * 1e9,
 			static_cast<unsigned long long>(written.load()),
 			static_cast<unsigned long long>(commits),
 			static_cast<unsigned long long>(written.load() - commits));
-		std::printf("（生产者是另一个线程 → 走 foreign 分支，RequestFrame 被调用 %llu 次；"
-			"宿主线程每帧 CommitPending 一次，把中间值合并成一次提交）\n",
+		std::cout << std::format("（生产者是另一个线程 → 走 foreign 分支，RequestFrame 被调用 {} 次；", "宿主线程每帧 CommitPending 一次，把中间值合并成一次提交）\n",
 			static_cast<unsigned long long>(host.frames.load()));
 	}
 	return 0;

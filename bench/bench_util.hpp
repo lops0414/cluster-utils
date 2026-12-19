@@ -6,8 +6,6 @@
 // ============================================================================
 #pragma once
 
-#include <cstdio>   // setvbuf / stdout（`import std;` 不带 C 的全局流对象）
-
 #if defined(_WIN32)
 #define NOMINMAX   // 否则 std::max/std::min 会被 windows.h 的宏吃掉
 #include <windows.h>
@@ -76,10 +74,10 @@ namespace bu {
 		}
 
 		void print() const {
-			std::printf("\n=== %s ===\n", title_);
-			std::printf("%-56s %9s %10s  %s\n", "case", "ns/op", "Mops/s", "note");
+			std::cout << std::format("\n=== {} ===\n", title_);
+			std::cout << std::format("{:<56} {:9} {:10}  {}\n", "case", "ns/op", "Mops/s", "note");
 			for (const row& r : rows_) {
-				std::printf("%-56s %9.3f %10.1f  %s\n", r.name.c_str(), r.value.ns, r.value.mops(), r.note.c_str());
+				std::cout << std::format("{:<56} {:9.3} {:10.1}  {}\n", r.name.c_str(), r.value.ns, r.value.mops(), r.note.c_str());
 			}
 		}
 
@@ -101,8 +99,8 @@ namespace bu {
 #if defined(_WIN32)
 		::SetConsoleOutputCP(CP_UTF8);
 #endif
-		// 实时看到进度：压测跑到一半卡住时，缓冲会把线索全吃掉。
-		std::setvbuf(stdout, nullptr, _IONBF, 0);
+		// 不碰 C 的 stdout：import std 不提供它，且 include <cstdio> 会触发
+		// GCC 15 的 std 模块 ICE（c++/124477）。表格按轮次打印，退出时统一 flush。
 	}
 
 }  // namespace bu

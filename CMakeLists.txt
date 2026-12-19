@@ -7,8 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-# 生成 MAP：ASan 报的地址要能落到函数名上，否则只能靠猜。
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /MAP")
+# 生成 MAP：ASan 报的地址要能落到函数名上，否则只能靠猜（MSVC 专用选项）。
+if(MSVC)
+	set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /MAP")
+endif()
 
 if(MSVC)
 	# 源码里有中文注释，必须按 UTF-8 解析，否则 /W4 下会刷 C4819。

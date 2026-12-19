@@ -1004,7 +1004,9 @@ export namespace common {
 
 			BlockBatch batch;
 			batch.count = static_cast<std::uint32_t>(kLocalCapacity);
-			std::memcpy(batch.items, cache.items[cls], sizeof(void*) * kLocalCapacity);
+			// 纯模块写法：std::copy_n 是模板，不走 C 函数声明（GCC 15 的
+			// std 模块 bug c++/124477 会让 std::memcpy 在优化阶段 ICE）。
+			std::copy_n(cache.items[cls], kLocalCapacity, batch.items);
 			cache.counts[cls] = 0;
 			// 当前块就地留在缓存；整批旧块入队，入队失败时逐块释放，避免泄漏传入块。
 			cache.items[cls][cache.counts[cls]++] = block;

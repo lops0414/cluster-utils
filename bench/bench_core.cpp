@@ -3,6 +3,8 @@
 //  每个用例都保证「条件成立」，不会触发 aver::verify 终止。
 // ============================================================================
 import std;
+import utils.aver;
+import utils.concurrency;
 import utils.property;
 
 #include "bench_util.hpp"
@@ -43,15 +45,15 @@ constexpr std::size_t kCtorIters = 300000;
 
 int main() {
 	bu::init_console();
-	std::printf("=== 组 0：对象布局（这决定了 cache 压力）===\n");
-	std::printf("sizeof(Property<int>)            = %4zu B   alignof=%zu\n", sizeof(Property<int>), alignof(Property<int>));
-	std::printf("sizeof(Property<double>)         = %4zu B\n", sizeof(Property<double>));
-	std::printf("sizeof(Property<Big/64B>)        = %4zu B\n", sizeof(Property<Big>));
-	std::printf("sizeof(Property<std::wstring>)   = %4zu B\n", sizeof(Property<std::wstring>));
-	std::printf("sizeof(Property<std::wstring&>)  = %4zu B  (视图，两个 std::function)\n", sizeof(Property<std::wstring&>));
-	std::printf("sizeof(PropertyChangeQueue)      = %4zu B  (2048 槽)\n", sizeof(PropertyChangeQueue));
-	std::printf("sizeof(LifetimeToken)            = %4zu B\n", sizeof(LifetimeToken));
-	std::printf("sizeof(Connection)               = %4zu B\n", sizeof(Connection));
+	std::cout << std::format("=== 组 0：对象布局（这决定了 cache 压力）===\n");
+	std::cout << std::format("sizeof(Property<int>)            = {:4} B   alignof={}\n", sizeof(Property<int>), alignof(Property<int>));
+	std::cout << std::format("sizeof(Property<double>)         = {:4} B\n", sizeof(Property<double>));
+	std::cout << std::format("sizeof(Property<Big/64B>)        = {:4} B\n", sizeof(Property<Big>));
+	std::cout << std::format("sizeof(Property<std::wstring>)   = {:4} B\n", sizeof(Property<std::wstring>));
+	std::cout << std::format("sizeof(Property<std::wstring&>)  = {:4} B  (视图，两个 std::function)\n", sizeof(Property<std::wstring&>));
+	std::cout << std::format("sizeof(PropertyChangeQueue)      = {:4} B  (2048 槽)\n", sizeof(PropertyChangeQueue));
+	std::cout << std::format("sizeof(LifetimeToken)            = {:4} B\n", sizeof(LifetimeToken));
+	std::cout << std::format("sizeof(Connection)               = {:4} B\n", sizeof(Connection));
 
 	// ---------------------------------------------------------------- 构造
 	{
@@ -455,7 +457,7 @@ int main() {
 		t.print();
 	}
 
-	std::printf("\n=== 组 7：订阅槽堆分配计数 ===\n");
+	std::cout << std::format("\n=== 组 7：订阅槽堆分配计数 ===\n");
 	{
 		const auto before = Property<int>::ChangedSlotHeapAllocations();
 		{
@@ -463,13 +465,11 @@ int main() {
 			std::vector<Connection> subs;
 			for (int k = 0; k < 8; ++k) subs.push_back(p.OnChanged([](const int&) {}));
 			const auto after8 = Property<int>::ChangedSlotHeapAllocations();
-			std::printf("注册 8 个订阅者后新增堆分配 = %llu （期望 0：全在内联槽）\n",
-				static_cast<unsigned long long>(after8 - before));
+			std::cout << std::format("注册 8 个订阅者后新增堆分配 = {} （期望 0：全在内联槽）\n", static_cast<unsigned long long>(after8 - before));
 			subs.push_back(p.OnChanged([](const int&) {}));
 			const auto after9 = Property<int>::ChangedSlotHeapAllocations();
-			std::printf("第 9 个订阅者新增堆分配     = %llu （期望 1：溢出链节点）\n",
-				static_cast<unsigned long long>(after9 - after8));
-			std::printf("ChangedSubscriberCount()    = %zu\n", p.ChangedSubscriberCount());
+			std::cout << std::format("第 9 个订阅者新增堆分配     = {} （期望 1：溢出链节点）\n", static_cast<unsigned long long>(after9 - after8));
+			std::cout << std::format("ChangedSubscriberCount()    = {}\n", p.ChangedSubscriberCount());
 			keep(p.ChangedSubscriberCount());
 		}
 	}

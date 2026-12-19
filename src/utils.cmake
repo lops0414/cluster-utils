@@ -46,9 +46,11 @@ set(_utils_modules_sources
 	"${_utils_modules_dir}/modules/timer.hpp"
 	"${_utils_modules_dir}/modules/lazy.hpp"
 )
+set(_utils_src_loc_fallback "${_utils_modules_dir}/compat/gcc_src_loc_fallback.cpp")
 # 接口单元沿用 .hpp 后缀：CMake 默认扩展名表把它当“头文件”而不调度编译，
 # 必须显式声明为 CXX 源，再放进 CXX_MODULES 文件集。
 set_source_files_properties(${_utils_modules_sources} PROPERTIES LANGUAGE CXX)
+set_source_files_properties("${_utils_src_loc_fallback}" PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(utils_modules STATIC)
 target_sources(utils_modules
@@ -58,6 +60,8 @@ target_sources(utils_modules
 				"${_utils_modules_dir}/modules"
 			FILES
 				${_utils_modules_sources}
+	PRIVATE
+		"${_utils_src_loc_fallback}"
 )
 target_compile_features(utils_modules PUBLIC cxx_std_23)
 
@@ -78,7 +82,22 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 		# Clang 内联 ldaxp/stlxp，多链一份无副作用。
 		target_link_libraries(utils_modules PUBLIC atomic)
 	endif()
+
+	# GCC <= 15 的 c++/118904：模块内联函数中的 source_location::current()
+	# 会留下未定义的 .Lsrc_loc<N> 局部符号。把一段范围统一映射到后备对象；
+	# 公开的 source_location 默认参数和模块内部断言写法均保持不变。
+	if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND UNIX AND NOT APPLE)
+		set(_utils_src_loc_defsyms "-Wl,-u,__utils_src_loc_fallback")
+		foreach(_utils_src_loc_index RANGE 1 1024)
+			list(APPEND _utils_src_loc_defsyms
+				"-Wl,--defsym=.Lsrc_loc${_utils_src_loc_index}=__utils_src_loc_fallback")
+		endforeach()
+		target_link_options(utils_modules INTERFACE ${_utils_src_loc_defsyms})
+		unset(_utils_src_loc_defsyms)
+		unset(_utils_src_loc_index)
+	endif()
 endif()
 
 unset(_utils_modules_dir)
 unset(_utils_modules_sources)
+unset(_utils_src_loc_fallback)

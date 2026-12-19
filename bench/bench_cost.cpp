@@ -9,6 +9,7 @@
 //  但同一台机器上「优化前 / 优化后」是同一条测量路径，可以比。
 // ============================================================================
 import std;
+import utils.concurrency;
 import utils.property;
 
 #include "bench_util.hpp"
@@ -34,12 +35,12 @@ std::wstring Payload43(wchar_t head) {
 }
 
 void layout_section() {
-	std::printf("\n=== C0：对象体积（拿体积换的那部分代价）===\n");
-	std::printf("%-52s %10s\n", "sizeof", "bytes");
-	std::printf("%-52s %10zu\n", "Property<int>", sizeof(Property<int>));
-	std::printf("%-52s %10zu\n", "Property<std::wstring>", sizeof(Property<std::wstring>));
-	std::printf("%-52s %10zu\n", "Property<std::wstring&>（视图）", sizeof(Property<std::wstring&>));
-	std::printf("%-52s %10zu\n", "PropertyChangeQueue（2048 槽）", sizeof(PropertyChangeQueue));
+	std::cout << std::format("\n=== C0：对象体积（拿体积换的那部分代价）===\n");
+	std::cout << std::format("{:<52} {:10}\n", "sizeof", "bytes");
+	std::cout << std::format("{:<52} {:10}\n", "Property<int>", sizeof(Property<int>));
+	std::cout << std::format("{:<52} {:10}\n", "Property<std::wstring>", sizeof(Property<std::wstring>));
+	std::cout << std::format("{:<52} {:10}\n", "Property<std::wstring&>（视图）", sizeof(Property<std::wstring&>));
+	std::cout << std::format("{:<52} {:10}\n", "PropertyChangeQueue（2048 槽）", sizeof(PropertyChangeQueue));
 }
 
 void write_section() {
@@ -204,9 +205,8 @@ void subscribe_section() {
 
 	for (int count : { 1, 2, 4, 8, 16 }) {
 		static std::vector<bu::sample> unused;
-		char name[96];
-		std::snprintf(name, sizeof name, "注册 %d 个订阅者（一次性）", count);
-		t.add(name, timeit(N, 5, [count](std::size_t n) {
+		const std::string name = std::format("注册 {} 个订阅者（一次性）", count);
+		t.add(name.c_str(), timeit(N, 5, [count](std::size_t n) {
 			for (std::size_t r = 0; r < n; ++r) {
 				Property<int> p(0);
 				std::vector<Connection> subs;
@@ -350,8 +350,7 @@ void queue_section() {
 
 		const double sec = std::chrono::duration<double>(t1 - t0).count();
 		const double total = static_cast<double>(accepted.load());
-		std::printf("\nMPSC %d 生产者：%.3f M Post/s（%.1f ns/成功入队），尝试 %llu 次，派发 %llu 次\n",
-			kProducers, total / sec / 1e6, sec / std::max(total, 1.0) * 1e9,
+		std::cout << std::format("\nMPSC {} 生产者：{:.3} M Post/s（{:.1} ns/成功入队），尝试 {} 次，派发 {} 次\n", kProducers, total / sec / 1e6, sec / std::max(total, 1.0) * 1e9,
 			static_cast<unsigned long long>(attempts.load()),
 			static_cast<unsigned long long>(dispatched));
 		keep(dispatched);
@@ -362,7 +361,7 @@ void queue_section() {
 
 int main() {
 	bu::init_console();
-	std::printf("### bench_cost —— 「代价」基线（MSVC 19.52 / C++23 modules / Release）\n");
+	std::cout << std::format("### bench_cost —— 「代价」基线（MSVC 19.52 / C++23 modules / Release）\n");
 
 	layout_section();
 	write_section();

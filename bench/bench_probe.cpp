@@ -9,15 +9,38 @@
 //  不做跨平台比较。
 // ============================================================================
 import std;
+import utils.concurrency;
 import utils.property;
 
 #include "bench_util.hpp"
 
 // 16 字节 CAS：判断"能不能把取指针和加计数合成一条原子操作"要用到它。
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64) || defined(_M_ARM64EC))
 extern "C" unsigned char _InterlockedCompareExchange128(
 	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
 	long long* comparandResult);
 #pragma intrinsic(_InterlockedCompareExchange128)
+
+inline bool wide_cas(volatile long long* dst, long long high, long long low,
+	long long* cmp) noexcept {
+	return _InterlockedCompareExchange128(dst, high, low, cmp) != 0;
+}
+#else
+inline bool wide_cas(volatile long long* dst, long long high, long long low,
+	long long* cmp) noexcept {
+	using raw = __int128;
+	const auto make_raw = [](long long lo, long long hi) noexcept -> raw {
+		return (static_cast<raw>(static_cast<unsigned long long>(hi)) << 64)
+			| static_cast<unsigned long long>(lo);
+	};
+	const raw expected = make_raw(cmp[0], cmp[1]);
+	const raw desired = make_raw(low, high);
+	// 与 atomic16 的 GCC 通道一致：x86-64 上内联为 cmpxchg16b，避免落到
+	// __atomic_compare_exchange_16 的 libatomic 调用。
+	return __sync_bool_compare_and_swap(
+		reinterpret_cast<volatile raw*>(dst), expected, desired);
+}
+#endif
 
 using bu::keep;
 using bu::table;
@@ -320,9 +343,8 @@ int main() {
 		using common::Property;
 		constexpr std::size_t M = 400000;
 		for (int subscribers : { 1, 4, 8 }) {
-			char name[96];
-			std::snprintf(name, sizeof name, "%d 订阅者：写一次（含派发）", subscribers);
-			t.add(name, timeit(M, 5, [subscribers](std::size_t n) {
+			const std::string name = std::format("{} 订阅者：写一次（含派发）", subscribers);
+			t.add(name.c_str(), timeit(M, 5, [subscribers](std::size_t n) {
 				Property<int> probe(0);
 				std::vector<common::Connection> connections;
 				connections.reserve(static_cast<std::size_t>(subscribers));
@@ -379,8 +401,7 @@ int main() {
 			}
 		}));
 
-		std::printf("\n[P5] 池未命中次数 = %llu（0 表示节点池确实在复用）\n",
-			static_cast<unsigned long long>(misses));
+		std::cout << std::format("\n[P5] 池未命中次数 = {}（0 表示节点池确实在复用）\n", static_cast<unsigned long long>(misses));
 		keep(fixed->value.size());
 	}
 
@@ -545,9 +566,9 @@ int main() {
 				static_cast<long long>(wide.meta) };
 			const long long desiredLow = static_cast<long long>(reinterpret_cast<std::uintptr_t>(node));
 			const long long desiredHigh = static_cast<long long>(wide.meta + 1);
-			return _InterlockedCompareExchange128(
+			return wide_cas(
 				reinterpret_cast<volatile long long*>(&wide),
-				desiredHigh, desiredLow, expected) != 0;
+				desiredHigh, desiredLow, expected);
 		};
 		auto releaseWide = [](Node* node) noexcept {
 			long long expected[2] = {
@@ -555,9 +576,9 @@ int main() {
 				static_cast<long long>(wide.meta) };
 			const long long desiredLow = static_cast<long long>(reinterpret_cast<std::uintptr_t>(node));
 			const long long desiredHigh = static_cast<long long>(wide.meta - 1);
-			return _InterlockedCompareExchange128(
+			return wide_cas(
 				reinterpret_cast<volatile long long*>(&wide),
-				desiredHigh, desiredLow, expected) != 0;
+				desiredHigh, desiredLow, expected);
 		};
 		claim.add("B 16B CAS 认领 + 16B CAS 归还", timeit(M, 7, [&](std::size_t n) {
 			std::size_t hit = 0;
@@ -595,7 +616,7 @@ int main() {
 				long long expected[2] = {
 					static_cast<long long>(reinterpret_cast<std::uintptr_t>(wide.ptr)),
 					static_cast<long long>(wide.meta) };
-				_InterlockedCompareExchange128(
+				wide_cas(
 					reinterpret_cast<volatile long long*>(&wide),
 					expected[1], expected[0], expected);
 			}

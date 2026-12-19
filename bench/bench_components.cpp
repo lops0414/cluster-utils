@@ -35,9 +35,9 @@ std::wstring Payload43(wchar_t first) {
 }
 
 void property_section() {
-	std::printf("\n=== property：布局 ===\n");
-	std::printf("sizeof(Property<int>)          = %zu B\n", sizeof(Property<int>));
-	std::printf("sizeof(Property<std::wstring>) = %zu B\n", sizeof(Property<std::wstring>));
+	std::cout << std::format("\n=== property：布局 ===\n");
+	std::cout << std::format("sizeof(Property<int>)          = {} B\n", sizeof(Property<int>));
+	std::cout << std::format("sizeof(Property<std::wstring>) = {} B\n", sizeof(Property<std::wstring>));
 
 	constexpr std::size_t N = 400000;
 	bu::table t("property：核心操作");
@@ -119,9 +119,8 @@ void property_section() {
 }
 
 void concurrency_section() {
-	std::printf("\n=== concurrency：后端 ===\n");
-	std::printf("atomic16 backend = %s, is_lock_free = %d\n",
-		mpmc_stats::atomic_backend(), int(mpmc_queue<int>::is_lock_free()));
+	std::cout << std::format("\n=== concurrency：后端 ===\n");
+	std::cout << std::format("atomic16 backend = {}, is_lock_free = {}\n", mpmc_stats::atomic_backend(), int(mpmc_queue<int>::is_lock_free()));
 
 	bu::table t("concurrency：单线程原语");
 
@@ -201,9 +200,8 @@ void concurrency_section() {
 		stop.store(true, std::memory_order_relaxed);
 		for (auto& th : threads) { th.join(); }
 		const double sec = std::chrono::duration<double>(window).count();
-		std::printf("\n=== concurrency：4 生产者 / 4 消费者（400 ms 窗口）===\n");
-		std::printf("push = %.2f M ops/s, pop = %.2f M ops/s（统计到 %llu push / %llu pop）\n",
-			double(pushes.load()) / sec / 1e6, double(pops.load()) / sec / 1e6,
+		std::cout << std::format("\n=== concurrency：4 生产者 / 4 消费者（400 ms 窗口）===\n");
+		std::cout << std::format("push = {:.2} M ops/s, pop = {:.2} M ops/s（统计到 {} push / {} pop）\n", double(pushes.load()) / sec / 1e6, double(pops.load()) / sec / 1e6,
 			static_cast<unsigned long long>(pushes.load()),
 			static_cast<unsigned long long>(pops.load()));
 	}
@@ -271,7 +269,7 @@ void timer_section() {
 	t.print();
 
 	// 触发延迟与周期抖动：真实 wait 一个超时任务。
-	std::printf("\n=== timer：触发延迟与周期稳定性 ===\n");
+	std::cout << std::format("\n=== timer：触发延迟与周期稳定性 ===\n");
 	{
 		constexpr auto delay = std::chrono::milliseconds(30);
 		std::atomic<bu::Clock::time_point> fired{};
@@ -284,7 +282,7 @@ void timer_section() {
 		}, delay);
 		while (!done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
 		const double late_us = std::chrono::duration<double, std::micro>(fired.load() - tp).count();
-		std::printf("setTimeout(30 ms) 实际触发相对目标 : %+.1f us\n", late_us);
+		std::cout << std::format("setTimeout(30 ms) 实际触发相对目标 : {:+.1} us\n", late_us);
 		(void)handle;
 	}
 
@@ -313,8 +311,7 @@ void timer_section() {
 		if (!intervals.empty()) {
 			double sum = 0.0, lo = 1e18, hi = 0.0;
 			for (double v : intervals) { sum += v; lo = std::min(lo, v); hi = std::max(hi, v); }
-			std::printf("setInterval(5 ms)，20 次触发间隔 : min %.0f us / mean %.0f us / max %.0f us\n",
-				lo, sum / intervals.size(), hi);
+			std::cout << std::format("setInterval(5 ms)，20 次触发间隔 : min {:.0} us / mean {:.0} us / max {:.0} us\n", lo, sum / intervals.size(), hi);
 		}
 	}
 }
@@ -323,7 +320,7 @@ void timer_section() {
 
 int main() {
 	bu::init_console();
-	std::printf("=== cluster-utils 组件性能基准（排除 aver::verify）===\n");
+	std::cout << std::format("=== cluster-utils 组件性能基准（排除 aver::verify）===\n");
 	property_section();
 	concurrency_section();
 	console_section();
