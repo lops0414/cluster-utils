@@ -10,11 +10,12 @@
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
 | `utils.concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`，以及跨平台 16 字节原子封装 `atomic16` |
+| `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象、扁平 stop 传播与完成计数 |
 | `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>` / `Property<T&>`：值或引用视图、订阅派发、生命周期令牌、帧合并与不可变快照跨线程读 |
 | `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
 | `utils.timer` | `src/modules/timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
 
-模块依赖：`utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`。
+模块依赖：`utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
 
 ## 快速开始
 

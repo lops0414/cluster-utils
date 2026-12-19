@@ -1260,6 +1260,25 @@ export namespace common {
 			return future;
 		}
 
+		// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
+		[[nodiscard]] bool try_run_one() noexcept {
+			if (stop_.load(std::memory_order_acquire)) {
+				return false;
+			}
+			auto popped = queue_.pop();
+			if (!popped) {
+				return false;
+			}
+			dequeued_.fetch_add(1, std::memory_order_relaxed);
+			execute_assist(std::move(*popped));
+			return true;
+		}
+
+		// @brief 返回当前工作线程所属线程池；主线程或非 worker 线程返回 nullptr。
+		[[nodiscard]] static thread_pool* current() noexcept {
+			return current_pool_;
+		}
+
 		// @brief 停止接收新任务并关闭工作线程。
 		void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
 			lock_structure();
@@ -1367,7 +1386,23 @@ export namespace common {
 			completed_.notify_all();
 		}
 
+		// @brief 与 execute 相同地记账，但异常时绝不触发 stop_pool（协助路径专用）。
+		void execute_assist(task_type&& t) noexcept {
+			try {
+				t();
+			}
+			catch (...) {
+				exceptions_.fetch_add(1, std::memory_order_relaxed);
+				completed_.fetch_add(1, std::memory_order_release);
+				completed_.notify_all();
+				return;
+			}
+			completed_.fetch_add(1, std::memory_order_release);
+			completed_.notify_all();
+		}
+
 		void worker_loop(std::size_t id) noexcept {
+			current_pool_ = this;
 			bool woke = false;
 			for (;;) {
 				if (retire_requested(id)) break;
@@ -1530,7 +1565,11 @@ export namespace common {
 		std::atomic<std::uint64_t> stolen_{ 0 };
 		std::atomic<std::uint64_t> exceptions_{ 0 };
 		std::atomic<std::uint64_t> cancelled_{ 0 };
+
+		static thread_local thread_pool* current_pool_;
 	};
+
+	inline thread_local thread_pool* thread_pool::current_pool_ = nullptr;
 
 	static_assert(!std::copy_constructible<thread_pool>);
 	static_assert(!std::is_move_constructible_v<thread_pool>);
