@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
 | `utils.primitives` | `src/modules/primitives.hpp` | 底层并发原语：双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、跨平台 16 字节原子封装 `atomic16`（MSVC x64/ARM64 intrinsic、GCC `__sync`、AArch64 `__atomic`、`std::atomic_ref` 兜底）、队列后端与节点统计 `mpmc_stats` |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | 共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`；`thread_count` 直接使用 `common::Property<std::size_t&>` 响应式属性；自动向任务注入 `std::stop_token`，支持池级 `request_stop()` 与单任务 `submit_cancellable()` 协作取消；`submit` 返回 future，`enqueue` 仅接受返回 `void` 的任务且约束为 `requires void_task<F>`）；选择性再导出 `utils.primitives` 的 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | 共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`；`thread_count` 直接使用 `common::Property<std::size_t&>` 响应式属性；自动向任务注入 `std::stop_token`，支持池级 `request_stop()` 与单任务 `enqueue_cancellable()` 协作取消；`enqueue` 返回 future（原 `submit`），`enqueue_detach` 仅接受返回 `void` 的任务（原 `post`/`enqueue`）且约束为 `requires void_task<F>`）；选择性再导出 `utils.primitives` 的 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` |
 | `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 内嵌单原子状态字 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象（`submit_work(std::move_only_function<void()>)`）、扁平 stop 传播与完成计数 |
 | `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>`：订阅派发、生命周期令牌、帧合并与不可变快照跨线程读；引用视图 `Property<T&>` 与主模板一并导出（`thread_pool::thread_count` 直接使用），派发队列类型保留为模块内部实现 |
 | `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄；打印 / 溢写 / 回放三个后台循环直接跑在 `common::thread_pool` 上，经注入的 `std::stop_token` 协作退出 |
@@ -76,8 +76,8 @@ target_link_libraries(app PRIVATE utils_modules)
 
 ```cpp
 auto pool = std::make_shared<common::thread_pool>(2);
-auto fut = pool->submit([pool] {                 // 闭包直接捕获 shared_ptr 也安全
-    return pool->submit([] { return 21; }).get() * 2;
+auto fut = pool->enqueue([pool] {                 // 闭包直接捕获 shared_ptr 也安全
+    return pool->enqueue([] { return 21; }).get() * 2;
 });
 pool.reset();                                    // 闭包持有最后一份引用也可放手
 // fut.get() == 42；若最后一份 shared_ptr 在池自身 worker 上释放，句柄析构只发出
@@ -97,7 +97,7 @@ pool.reset();                                    // 闭包持有最后一份引�
 common::thread_pool pool(2);
 
 // 1) 任务把 std::stop_token 作为首参（其余参数照常透传），自动注入池级令牌
-auto fut = pool.submit([](std::stop_token st, int n) {
+auto fut = pool.enqueue([](std::stop_token st, int n) {
     while (!st.stop_requested()) { /* 分片工作... */ }
     return n;
 }, 100);
@@ -105,7 +105,7 @@ pool.request_stop();      // 拒绝新任务、取消排队任务、触发所有
 fut.get();                // 协作退出后正常返回
 
 // 2) 单任务取消：返回 future + cancel_handle，仅触发该任务的令牌
-auto [f2, cancel] = pool.submit_cancellable([](std::stop_token st) {
+auto [f2, cancel] = pool.enqueue_cancellable([](std::stop_token st) {
     while (!st.stop_requested()) { /* ... */ }
     return 7;
 });
@@ -113,8 +113,8 @@ cancel.request_stop();    // 其它任务不受影响；池级 request_stop()/sh
 ```
 
 - 池级：`request_stop()`（不阻塞，配合 `wait_for_idle()` 等待任务结束）、`get_stop_token()`、`shutdown(cancel_pending)` 都会触发运行中任务的令牌；`shutdown(drain_pending)` 先等任务自然完成再停止。
-- 单任务：`submit_cancellable()` 返回 `std::pair<std::future<R>, cancel_handle>`；`cancel_handle::request_stop()/stop_requested()/get_stop_token()` 只影响该任务，且与池级 `stop_token` 联动（回调随任务存活自动解绑）。
-- 无结果投递接口为 `enqueue`（原 `post`，避开 C++ 新标准预备关键字），以 `requires void_task<F>` 约束任务返回类型必须为 `void`（支持无参或 `std::stop_token` 首参形式），并同样注入池级令牌。
+- 单任务：`enqueue_cancellable()` 返回 `std::pair<std::future<R>, cancel_handle>`；`cancel_handle::request_stop()/stop_requested()/get_stop_token()` 只影响该任务，且与池级 `stop_token` 联动（回调随任务存活自动解绑）。
+- 接口命名：`enqueue`（原 `submit`）返回 future；`enqueue_cancellable`（原 `submit_cancellable`）返回 future + 取消句柄；`enqueue_detach`（原 `post`/`enqueue`，避开 C++ 新标准预备关键字）投递无结果任务，以 `requires void_task<F>` 约束任务返回类型必须为 `void`（支持无参或 `std::stop_token` 首参形式），并同样注入池级令牌。
 - 调度双路径：worker 在等待中被唤醒时先走 `pop_tail()` 窃取，活跃循环中走 `pop()` 推出；两条路径分别计入 `snapshot().stolen` 与 `snapshot().dequeued`，均有回归测试覆盖。
 - 协作语义：已开始执行的任务感知令牌后自行退出并正常产出结果；仍在队列中就被 `request_stop()` / `shutdown(cancel_pending)` 取消的任务，其 future 报 `broken_promise`。
 

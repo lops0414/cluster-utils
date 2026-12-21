@@ -10,7 +10,7 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
 | `utils.primitives` | `src/modules/primitives.hpp` | Low-level concurrency primitives: two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback), and queue backend/node stats `mpmc_stats` |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property; `submit` returns a future while `enqueue` accepts only `void`-returning tasks via `requires void_task<F>`; injects `std::stop_token` into tasks, with pool-wide `request_stop()` and per-task `submit_cancellable()` cooperative cancellation); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property; `enqueue` returns a future (formerly `submit`) while `enqueue_detach` accepts only `void`-returning tasks (formerly `post`/`enqueue`) via `requires void_task<F>`; injects `std::stop_token` into tasks, with pool-wide `request_stop()` and per-task `enqueue_cancellable()` cooperative cancellation); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; the reference view `Property<T&>` is exported together with the primary template (used directly by `thread_pool::thread_count`), while dispatch-queue types remain module-internal |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles; the print / spill / replay loops run on `common::thread_pool` and exit cooperatively via injected `std::stop_token` |
@@ -76,8 +76,8 @@ Add `"dependencies": ["utils"]` to `vcpkg.json`, point `vcpkg-configuration.json
 
 ```cpp
 auto pool = std::make_shared<common::thread_pool>(2);
-auto fut = pool->submit([pool] {                 // capturing shared_ptr in the closure is safe
-    return pool->submit([] { return 21; }).get() * 2;
+auto fut = pool->enqueue([pool] {                 // capturing shared_ptr in the closure is safe
+    return pool->enqueue([] { return 21; }).get() * 2;
 });
 pool.reset();                                    // the closure may now hold the last reference
 // fut.get() == 42; if the last shared_ptr is released on one of the pool's own workers,
@@ -97,7 +97,7 @@ pool.reset();                                    // the closure may now hold the
 common::thread_pool pool(2);
 
 // 1) Task takes std::stop_token as its first parameter (other parameters pass through)
-auto fut = pool.submit([](std::stop_token st, int n) {
+auto fut = pool.enqueue([](std::stop_token st, int n) {
     while (!st.stop_requested()) { /* chunked work... */ }
     return n;
 }, 100);
@@ -105,7 +105,7 @@ pool.request_stop();      // reject new tasks, cancel queued ones, trigger stop_
 fut.get();                // returns normally after cooperative exit
 
 // 2) Per-task cancellation: returns future + cancel_handle, triggers only that task
-auto [f2, cancel] = pool.submit_cancellable([](std::stop_token st) {
+auto [f2, cancel] = pool.enqueue_cancellable([](std::stop_token st) {
     while (!st.stop_requested()) { /* ... */ }
     return 7;
 });
@@ -113,8 +113,8 @@ cancel.request_stop();    // other tasks are unaffected; pool request_stop()/shu
 ```
 
 - Pool-wide: `request_stop()` (non-blocking; pair with `wait_for_idle()`), `get_stop_token()` and `shutdown(cancel_pending)` all trigger running tasks' tokens; `shutdown(drain_pending)` waits for natural completion first.
-- Per-task: `submit_cancellable()` returns `std::pair<std::future<R>, cancel_handle>`; `cancel_handle::request_stop()/stop_requested()/get_stop_token()` only affects that task and is linked to the pool-level `stop_token` (the link auto-unbinds when the task finishes).
-- The void-result submission API is `enqueue` (formerly `post`, avoiding the reserved upcoming C++ keyword), constrained by `requires void_task<F>` so the task must return `void` (both plain and `std::stop_token`-first forms), and it injects the pool-level token as well.
+- Per-task: `enqueue_cancellable()` returns `std::pair<std::future<R>, cancel_handle>`; `cancel_handle::request_stop()/stop_requested()/get_stop_token()` only affects that task and is linked to the pool-level `stop_token` (the link auto-unbinds when the task finishes).
+- Naming: `enqueue` (formerly `submit`) returns a future; `enqueue_cancellable` (formerly `submit_cancellable`) returns a future plus a cancel handle; `enqueue_detach` (formerly `post`/`enqueue`, avoiding the reserved upcoming C++ keyword) posts a void-result task, constrained by `requires void_task<F>` so the task must return `void` (both plain and `std::stop_token`-first forms), and injects the pool-level token as well.
 - Dual scheduling paths: a worker waking from wait first steals via `pop_tail()`, while the active loop dequeues via `pop()`; the two paths are accounted in `snapshot().stolen` and `snapshot().dequeued`, and both are covered by regression tests.
 - Cooperative semantics: a task that has started observes the token and exits with a normal result; a task cancelled while still queued by `request_stop()` / `shutdown(cancel_pending)` reports `broken_promise` on its future.
 

@@ -586,9 +586,9 @@ namespace utils {
 		void start_threads() {
 			auto self = shared_from_this();
 			crew_ = std::make_shared<common::thread_pool>(3);
-			crew_->enqueue([self](std::stop_token stop) { self->print_loop(stop); });
-			crew_->enqueue([self](std::stop_token stop) { self->spill_loop(stop); });
-			crew_->enqueue([self](std::stop_token stop) { self->replay_loop(stop); });
+			crew_->enqueue_detach([self](std::stop_token stop) { self->print_loop(stop); });
+			crew_->enqueue_detach([self](std::stop_token stop) { self->spill_loop(stop); });
+			crew_->enqueue_detach([self](std::stop_token stop) { self->replay_loop(stop); });
 		}
 
 		void on_thread_exit() {

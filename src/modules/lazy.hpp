@@ -32,7 +32,7 @@ namespace common {
 				if (pool.stop_requested()) {
 					return false;
 				}
-				pool.enqueue(std::move(work));
+				pool.enqueue_detach(std::move(work));
 				return true;
 			}
 			catch (...) {
@@ -3939,7 +3939,7 @@ void test_exception_safety() {
 	}
 	aver::verify(threw, "异常结果被缓存并重抛");
 	aver::verify(!pool.stop_requested(), "回调异常不触发 exception_policy::stop_pool");
-	aver::verify(pool.submit([] { return 9; }).get() == 9, "异常后线程池仍可提交任务");
+	aver::verify(pool.enqueue([] { return 9; }).get() == 9, "异常后线程池仍可提交任务");
 	pool.wait_for_idle();
 	const auto stats = pool.snapshot();
 	aver::verify(stats.submitted == stats.completed, "异常后 wait_for_idle 无泄漏任务");
@@ -3962,7 +3962,7 @@ void test_exception_safety() {
 
 	common::thread_pool single(1, common::thread_pool::exception_policy::stop_pool);
 	std::atomic<bool> caught_inside{ false };
-	auto outer = single.submit([&] {
+	auto outer = single.enqueue([&] {
 		std::vector<int> nested{ 1, 2, 3 };
 		auto nested_task = common::for_each(nested, [](int value) {
 			if (value == 2) {
@@ -3980,7 +3980,7 @@ void test_exception_safety() {
 	aver::verify(caught_inside.load(), "worker 内嵌套 get 抛异常被捕获");
 	aver::verify(!single.stop_requested(), "嵌套异常不触发 stop_pool");
 	single.wait_for_idle();
-	aver::verify(single.submit([] { return 1; }).get() == 1, "单线程池嵌套异常后仍可用");
+	aver::verify(single.enqueue([] { return 1; }).get() == 1, "单线程池嵌套异常后仍可用");
 	single.wait_for_idle();
 	const auto single_stats = single.snapshot();
 	aver::verify(single_stats.submitted == single_stats.completed, "单线程池无任务泄漏");
@@ -3991,7 +3991,7 @@ void test_worker_assist_and_deadlock() {
 	aver::verify(common::thread_pool::current() == nullptr, "主线程 current() 为 nullptr");
 	{
 		common::thread_pool pool(1);
-		auto current_ok = pool.submit([&pool] {
+		auto current_ok = pool.enqueue([&pool] {
 			return common::thread_pool::current() == &pool;
 		});
 		aver::verify(current_ok.get(), "worker 内 current() 返回所属线程池");
@@ -3999,7 +3999,7 @@ void test_worker_assist_and_deadlock() {
 
 		std::atomic<bool> release{ false };
 		std::atomic<bool> blocker_started{ false };
-		auto blocker = pool.submit([&release, &blocker_started] {
+		auto blocker = pool.enqueue([&release, &blocker_started] {
 			blocker_started.store(true, std::memory_order_release);
 			while (!release.load(std::memory_order_acquire)) {
 				std::this_thread::yield();
@@ -4009,7 +4009,7 @@ void test_worker_assist_and_deadlock() {
 			std::this_thread::yield();
 		}
 		std::atomic<bool> second_ran{ false };
-		auto second = pool.submit([&second_ran] {
+		auto second = pool.enqueue([&second_ran] {
 			second_ran.store(true, std::memory_order_release);
 			return 42;
 		});
@@ -4036,7 +4036,7 @@ void test_worker_assist_and_deadlock() {
 		std::atomic<long long> sum{ 0 };
 		std::atomic<bool> finished{ false };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &sum, &finished] {
-			auto outer = pool->submit([raw_pool, &sum] {
+			auto outer = pool->enqueue([raw_pool, &sum] {
 				std::vector<int> data{ 1, 2, 3, 4, 5 };
 				auto nested = common::for_each(data, [&sum](int value) {
 					sum.fetch_add(value);
@@ -4061,7 +4061,7 @@ void test_worker_assist_and_deadlock() {
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &results] {
 			std::vector<std::future<int>> futures;
 			for (int t = 0; t < 4; ++t) {
-				futures.push_back(pool->submit([raw_pool, t, &results] {
+				futures.push_back(pool->enqueue([raw_pool, t, &results] {
 					std::vector<int> data{ 1, 2, 3, 4 };
 					std::atomic<int> local{ 0 };
 					auto nested = common::for_each(data, [&local](int value) {
@@ -4089,7 +4089,7 @@ void test_worker_assist_and_deadlock() {
 		auto* raw_pool = pool.get();
 		std::atomic<long long> total{ 0 };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &total] {
-			auto outer = pool->submit([raw_pool, &total] {
+			auto outer = pool->enqueue([raw_pool, &total] {
 				std::vector<int> outer_data{ 1, 2, 3, 4 };
 				auto outer_task = common::for_each(outer_data, [raw_pool, &total](int value) {
 					std::vector<int> inner_data{ value, value * 2 };
@@ -4111,7 +4111,7 @@ void test_worker_assist_and_deadlock() {
 		aver::verify(stats.submitted == stats.completed, "场景 C：无泄漏任务");
 	}
 
-	// D. 嵌套与普通 submit 混杂
+	// D. 嵌套与普通 enqueue 混杂
 	{
 		auto pool = std::make_shared<common::thread_pool>(2);
 		auto* raw_pool = pool.get();
@@ -4119,7 +4119,7 @@ void test_worker_assist_and_deadlock() {
 		std::atomic<int> normal_done{ 0 };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000),
 			[pool, raw_pool, &nested_done, &normal_done] {
-				auto nested_future = pool->submit([raw_pool, &nested_done] {
+				auto nested_future = pool->enqueue([raw_pool, &nested_done] {
 					std::vector<int> data(64, 1);
 					auto nested = common::for_each(data, [&nested_done](int) {
 						nested_done.fetch_add(1);
@@ -4129,7 +4129,7 @@ void test_worker_assist_and_deadlock() {
 				std::thread submitter([raw_pool, &normal_done] {
 					std::vector<std::future<int>> ordinary;
 					for (int i = 0; i < 50; ++i) {
-						ordinary.push_back(raw_pool->submit([&normal_done, i] {
+						ordinary.push_back(raw_pool->enqueue([&normal_done, i] {
 							normal_done.fetch_add(1);
 							return i;
 						}));
@@ -4143,7 +4143,7 @@ void test_worker_assist_and_deadlock() {
 				submitter.join();
 				nested_future.get();
 			});
-		aver::verify(ok, "场景 D：嵌套与普通 submit 混杂无死锁");
+		aver::verify(ok, "场景 D：嵌套与普通 enqueue 混杂无死锁");
 		aver::verify(nested_done.load() == 64, "场景 D：嵌套任务完成");
 		aver::verify(normal_done.load() == 50, "场景 D：普通任务全部完成");
 		pool->wait_for_idle();
@@ -4167,8 +4167,8 @@ void test_worker_assist_and_deadlock() {
 		auto pool = std::make_shared<common::thread_pool>(2);
 		auto* raw = pool.get();
 		release_probe probe{ pool, &released };
-		auto future = raw->submit([probe = std::move(probe), &started, &proceed]() mutable {
-			auto inner = probe.holder->submit([] { return 21; });
+		auto future = raw->enqueue([probe = std::move(probe), &started, &proceed]() mutable {
+			auto inner = probe.holder->enqueue([] { return 21; });
 			started.store(true, std::memory_order_release);
 			while (!proceed.load(std::memory_order_acquire)) {
 				std::this_thread::yield();
@@ -4499,7 +4499,7 @@ void test_schedule_from_and_transfer() {
 	std::atomic<int> nested_value{ 0 };
 	const bool nested_ok = run_with_timeout_ms(std::chrono::milliseconds(5000),
 		[&single, &nested_value] {
-			auto future = single.submit([&single, &nested_value] {
+			auto future = single.enqueue([&single, &nested_value] {
 				auto inner = common::lazy_task<int>([] { return 11; });
 				nested_value = common::transfer(inner, single).get();
 			});
@@ -4523,7 +4523,7 @@ void test_schedule_from_and_transfer() {
 	aver::verify(common::start_on(cross_task, other_executor), "跨池唤醒测试任务启动成功");
 	started_other.acquire();
 	const bool cross_ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [&] {
-		auto waiter = single_waiter.submit([&] {
+		auto waiter = single_waiter.enqueue([&] {
 			entered_wait.release();
 			cross_value.store(cross_task.get(), std::memory_order_release);
 		});

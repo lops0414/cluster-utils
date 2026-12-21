@@ -228,8 +228,8 @@ void concurrency_section() {
 	{
 		thread_pool pool;
 		constexpr std::size_t N = 20000;
-		t.add("thread_pool submit + wait_for_idle（空任务/个）", timeit(N, 5, [&](std::size_t n) {
-			for (std::size_t i = 0; i < n; ++i) { [[maybe_unused]] auto submitted = pool.submit([] {}); }
+		t.add("thread_pool enqueue + wait_for_idle（空任务/个）", timeit(N, 5, [&](std::size_t n) {
+			for (std::size_t i = 0; i < n; ++i) { [[maybe_unused]] auto submitted = pool.enqueue([] {}); }
 			pool.wait_for_idle();
 		}), "硬件线程数");
 	}
