@@ -16,7 +16,7 @@ namespace common {
 	export template <class T, bool = std::is_lvalue_reference_v<T>>
 	class Property;
 
-	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调（如 thread_pool::thread_count）。
+	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调（如 async::thread_pool::thread_count）。
 	template <class T>
 	class Property<T&, true> {
 	public:

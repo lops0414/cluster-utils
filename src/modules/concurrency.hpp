@@ -14,6 +14,14 @@ namespace common {
 	export using ::common::mpmc_queue;
 	export using ::common::mpmc_pool_resource;
 
+}
+
+// @brief 异步执行设施：线程池与其调度约束。
+namespace async {
+
+	using common::Property;
+	using common::mpmc_queue;
+
 	namespace thread_pool_detail {
 
 		// @brief 64 字节 SBO 的 move-only 类型擦除任务。
@@ -906,8 +914,8 @@ namespace concurrency {
 
 // @brief 线程池基础：线程数、enqueue 返回值与参数、空任务、快照统计。
 void test_thread_pool_basic() {
-	aver::verify(common::thread_pool::default_thread_count() >= 1, "默认线程数至少 1");
-	common::thread_pool pool(2);
+	aver::verify(async::thread_pool::default_thread_count() >= 1, "默认线程数至少 1");
+	async::thread_pool pool(2);
 	aver::verify(pool.thread_count == 2, "线程池按参数创建 2 个工作线程");
 
 	auto sum_future = pool.enqueue([](int a, int b) { return a + b; }, 20, 22);
@@ -922,14 +930,14 @@ void test_thread_pool_basic() {
 	aver::verify(stats.submitted == 2 && stats.completed == 2, "快照 submitted/completed 精确");
 	aver::verify(stats.thread_count == 2, "快照 thread_count 等于构造线程数");
 	aver::verify(stats.dequeued + stats.stolen == 2, "任务通过 pop()/pop_tail() 两条路径之一执行");
-	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::stop_pool,
+	aver::verify(pool.get_exception_policy() == async::thread_pool::exception_policy::stop_pool,
 		"默认异常策略为 stop_pool");
 	aver::verify(!pool.stop_requested(), "正常运行时未请求停止");
 }
 
 // @brief 线程数配置视图：读取、扩容、缩容、写拦截、变更回调与非法写入。
 void test_thread_pool_thread_count_property() {
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	aver::verify(pool.thread_count == 2, "thread_count 初始值等于构造线程数");
 	aver::verify(static_cast<std::size_t>(pool.thread_count) == 2, "thread_count 可转换为 size_t");
 	aver::verify(pool.snapshot().thread_count == 2, "快照线程数与配置一致");
@@ -999,7 +1007,7 @@ void test_thread_pool_thread_count_property() {
 
 // @brief 线程池并发任务：多线程求和与已完成计数一致。
 void test_thread_pool_parallel_tasks() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	constexpr int task_count = 200;
 	std::atomic<long long> sum{ 0 };
 	std::vector<std::future<void>> futures;
@@ -1020,7 +1028,7 @@ void test_thread_pool_parallel_tasks() {
 
 // @brief 异常策略 continue_：异常经 future 传播，线程池继续接受任务。
 void test_thread_pool_exception_continue() {
-	common::thread_pool pool(2, common::thread_pool::exception_policy::continue_);
+	async::thread_pool pool(2, async::thread_pool::exception_policy::continue_);
 	auto bad = pool.enqueue([]() -> int { throw std::runtime_error("boom"); });
 	bool caught = false;
 	try {
@@ -1035,14 +1043,14 @@ void test_thread_pool_exception_continue() {
 	pool.wait_for_idle();
 	const auto stats = pool.snapshot();
 	aver::verify(stats.exceptions == 1, "异常计数为 1");
-	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::continue_,
+	aver::verify(pool.get_exception_policy() == async::thread_pool::exception_policy::continue_,
 		"异常策略为 continue_");
 	aver::verify(!pool.stop_requested(), "continue_ 不触发停止");
 }
 
 // @brief 异常策略 stop_pool：异常触发停止请求。
 void test_thread_pool_exception_stop() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	auto bad = pool.enqueue([]() -> int { throw std::runtime_error("stop"); });
 	bool caught = false;
 	try {
@@ -1059,7 +1067,7 @@ void test_thread_pool_exception_stop() {
 
 // @brief shutdown(cancel_pending)：丢弃未执行任务并使 future 成 broken_promise。
 void test_thread_pool_shutdown_cancel_pending() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	std::atomic<bool> started{ false };
 	std::atomic<bool> release{ false };
 	auto blocker = pool.enqueue([&started, &release] {
@@ -1078,7 +1086,7 @@ void test_thread_pool_shutdown_cancel_pending() {
 	std::atomic<bool> closer_started{ false };
 	std::thread closer([&pool, &closer_started] {
 		closer_started.store(true, std::memory_order_release);
-		pool.shutdown(common::thread_pool::shutdown_policy::cancel_pending);
+		pool.shutdown(async::thread_pool::shutdown_policy::cancel_pending);
 		});
 	while (!closer_started.load(std::memory_order_acquire)) {
 		std::this_thread::yield();
@@ -1112,7 +1120,7 @@ void test_thread_pool_shutdown_cancel_pending() {
 
 // @brief shutdown(drain_pending)：已入队任务全部执行完再退出。
 void test_thread_pool_shutdown_drain_pending() {
-	common::thread_pool pool(3);
+	async::thread_pool pool(3);
 	constexpr int task_count = 60;
 	std::atomic<int> done{ 0 };
 	std::vector<std::future<int>> futures;
@@ -1124,7 +1132,7 @@ void test_thread_pool_shutdown_drain_pending() {
 			return i;
 			}));
 	}
-	pool.shutdown(common::thread_pool::shutdown_policy::drain_pending);
+	pool.shutdown(async::thread_pool::shutdown_policy::drain_pending);
 	aver::verify(done.load() == task_count, "drain_pending 执行全部已入队任务");
 	for (int i = 0; i < task_count; ++i) {
 		aver::verify(futures[static_cast<std::size_t>(i)].get() == i, "drain_pending 结果完整");
@@ -1137,7 +1145,7 @@ void test_thread_pool_shutdown_drain_pending() {
 void test_thread_pool_raii_node_reclaim() {
 	const long live_before = common::mpmc_stats::live_nodes();
 	{
-		common::thread_pool pool(2);
+		async::thread_pool pool(2);
 		std::vector<std::future<void>> futures;
 		for (int i = 0; i < 64; ++i) {
 			futures.push_back(pool.enqueue([] {}));
@@ -1157,7 +1165,7 @@ void test_thread_pool_raii_node_reclaim() {
 
 // @brief 任务可接受 std::stop_token 首参时自动注入（enqueue / enqueue_detach）。
 void test_thread_pool_stop_token_injection() {
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	auto value = pool.enqueue([](std::stop_token st, int a, int b) {
 		return (st.stop_possible() && !st.stop_requested() ? 100 : 0) + a + b;
 		}, 20, 22);
@@ -1183,7 +1191,7 @@ void test_thread_pool_stop_token_injection() {
 
 // @brief 池级 request_stop：触发在跑任务的 stop_token，取消排队任务。
 void test_thread_pool_request_stop_cooperative() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	const std::stop_token pool_token = pool.get_stop_token();
 	aver::verify(pool_token.stop_possible() && !pool_token.stop_requested(), "池级 stop_token 初始未停止");
 
@@ -1221,7 +1229,7 @@ void test_thread_pool_request_stop_cooperative() {
 
 // @brief shutdown(cancel_pending) 触发在跑任务的 stop_token，使其协作退出而不是被无限等待。
 void test_thread_pool_shutdown_cancels_running() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	std::atomic<bool> started{ false };
 	std::atomic<bool> aborted{ false };
 	auto running = pool.enqueue([&started, &aborted](std::stop_token st) -> int {
@@ -1235,7 +1243,7 @@ void test_thread_pool_shutdown_cancels_running() {
 	while (!started.load(std::memory_order_acquire)) {
 		std::this_thread::yield();
 	}
-	pool.shutdown(common::thread_pool::shutdown_policy::cancel_pending);
+	pool.shutdown(async::thread_pool::shutdown_policy::cancel_pending);
 	aver::verify(aborted.load(std::memory_order_acquire), "shutdown(cancel_pending) 中断了正在执行的任务");
 	aver::verify(running.get() == 42, "协作退出的在跑任务结果完整传播");
 	const auto stats = pool.snapshot();
@@ -1244,7 +1252,7 @@ void test_thread_pool_shutdown_cancels_running() {
 
 // @brief enqueue_cancellable：单个任务的取消句柄互不影响，且池级停止联动传播。
 void test_thread_pool_cancel_individual() {
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	std::atomic<bool> started{ false };
 	auto [running, handle] = pool.enqueue_cancellable([&started](std::stop_token st) -> int {
 		started.store(true, std::memory_order_release);
@@ -1301,12 +1309,12 @@ void test_thread_pool_enqueue_detach_void_only() {
 	struct nonvoid_plain { int operator()() const { return 1; } };
 	struct void_stop { void operator()(std::stop_token) const {} };
 	struct nonvoid_stop { int operator()(std::stop_token) const { return 1; } };
-	static_assert(common::thread_pool_detail::void_task<void_plain>, "void 任务应满足 enqueue_detach 约束");
-	static_assert(!common::thread_pool_detail::void_task<nonvoid_plain>, "返回 int 的任务不得进入 enqueue_detach");
-	static_assert(common::thread_pool_detail::void_task<void_stop>, "带 stop_token 的 void 任务满足约束");
-	static_assert(!common::thread_pool_detail::void_task<nonvoid_stop>, "带 stop_token 的非 void 任务不得进入 enqueue_detach");
+	static_assert(async::thread_pool_detail::void_task<void_plain>, "void 任务应满足 enqueue_detach 约束");
+	static_assert(!async::thread_pool_detail::void_task<nonvoid_plain>, "返回 int 的任务不得进入 enqueue_detach");
+	static_assert(async::thread_pool_detail::void_task<void_stop>, "带 stop_token 的 void 任务满足约束");
+	static_assert(!async::thread_pool_detail::void_task<nonvoid_stop>, "带 stop_token 的非 void 任务不得进入 enqueue_detach");
 
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	std::atomic<int> ran{ 0 };
 	pool.enqueue_detach([&ran] { ran.fetch_add(1, std::memory_order_relaxed); });
 	pool.enqueue_detach([&ran](std::stop_token st) {
@@ -1318,7 +1326,7 @@ void test_thread_pool_enqueue_detach_void_only() {
 
 // @brief 活跃循环路径：阻塞任务结束后，后续任务走 FIFO 的 pop() 推出。
 void test_thread_pool_active_loop_pop_path() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	pool.wait_until_workers_sleeping();
 	std::atomic<bool> started{ false };
 	std::atomic<bool> release{ false };
@@ -1343,7 +1351,7 @@ void test_thread_pool_active_loop_pop_path() {
 
 // @brief 等待唤醒路径：休眠 worker 被新任务唤醒后首步走 pop_tail() 窃取。
 void test_thread_pool_wake_steal_path() {
-	common::thread_pool pool(1);
+	async::thread_pool pool(1);
 	pool.wait_until_workers_sleeping();
 	auto value = pool.enqueue([] { return 9; });
 	aver::verify(value.get() == 9, "休眠 worker 唤醒后执行任务");
@@ -1373,3 +1381,4 @@ export void run() {
 
 } // namespace concurrency
 } // namespace Test
+

@@ -13,7 +13,7 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property; `enqueue` returns a future (formerly `submit`) while `enqueue_detach` accepts only `void`-returning tasks (formerly `post`/`enqueue`) via `requires void_task<F>`; injects `std::stop_token` into tasks, with pool-wide `request_stop()` and per-task `enqueue_cancellable()` cooperative cancellation); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; the reference view `Property<T&>` is exported together with the primary template (used directly by `thread_pool::thread_count`), while dispatch-queue types remain module-internal |
-| `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles; the print / spill / replay loops run on `common::thread_pool` and exit cooperatively via injected `std::stop_token` |
+| `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles; the print / spill / replay loops run on `async::thread_pool` and exit cooperatively via injected `std::stop_token` |
 | `utils.timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
 
 Dependency chain: `utils.aver ← utils.primitives ← utils.property ← utils.concurrency`; `utils.console` depends on `utils.property` / `utils.concurrency` / `utils.aver`, `utils.timer` depends on `utils.console`, and `utils.lazy` depends on `utils.concurrency` and `utils.aver`.
@@ -75,7 +75,7 @@ Add `"dependencies": ["utils"]` to `vcpkg.json`, point `vcpkg-configuration.json
 `thread_pool` separates a thin handle from a reference-counted `core`. With `shared_ptr<thread_pool>` you no longer need to hand-manage the pool's lifetime inside task closures:
 
 ```cpp
-auto pool = std::make_shared<common::thread_pool>(2);
+auto pool = std::make_shared<async::thread_pool>(2);
 auto fut = pool->enqueue([pool] {                 // capturing shared_ptr in the closure is safe
     return pool->enqueue([] { return 21; }).get() * 2;
 });
@@ -94,7 +94,7 @@ pool.reset();                                    // the closure may now hold the
 `shutdown(cancel_pending)` / `request_stop()` only drop queued tasks; a running task must exit cooperatively. `thread_pool` injects a real `std::stop_token`:
 
 ```cpp
-common::thread_pool pool(2);
+async::thread_pool pool(2);
 
 // 1) Task takes std::stop_token as its first parameter (other parameters pass through)
 auto fut = pool.enqueue([](std::stop_token st, int n) {

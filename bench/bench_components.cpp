@@ -9,6 +9,7 @@ import utils.timer;
 
 #include "bench_util.hpp"
 
+using namespace async;
 using namespace common;
 using bu::keep;
 using bu::timeit;

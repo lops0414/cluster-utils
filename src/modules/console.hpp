@@ -549,7 +549,7 @@ namespace utils {
 					if (crew_ptr) {
 						if constexpr (sync_exit) {
 							// 后台循环协作退出后回收 worker，最后做一次兜底 flush。
-							crew_ptr->shutdown(common::thread_pool::shutdown_policy::cancel_pending);
+							crew_ptr->shutdown(async::thread_pool::shutdown_policy::cancel_pending);
 							ptr->on_thread_exit();
 						}
 					}
@@ -585,7 +585,7 @@ namespace utils {
 
 		void start_threads() {
 			auto self = shared_from_this();
-			crew_ = std::make_shared<common::thread_pool>(3);
+			crew_ = std::make_shared<async::thread_pool>(3);
 			crew_->enqueue_detach([self](std::stop_token stop) { self->print_loop(stop); });
 			crew_->enqueue_detach([self](std::stop_token stop) { self->spill_loop(stop); });
 			crew_->enqueue_detach([self](std::stop_token stop) { self->replay_loop(stop); });
@@ -1052,7 +1052,7 @@ namespace utils {
 		common::mpmc_queue<LogRecord> hot_queue, replay_queue;
 		utils::lock_free_pid pid_controller;
 		std::atomic<int> work_available{ 0 }, spill_needed{ 0 }, replay_needed{ 0 };
-		std::shared_ptr<common::thread_pool> crew_;
+		std::shared_ptr<async::thread_pool> crew_;
 		std::vector<LogRecord> batch;
 
 		std::atomic<std::uint64_t> file_write_pos{ 0 }, committed_write_pos{ 0 }, file_read_pos{ 0 };

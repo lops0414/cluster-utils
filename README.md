@@ -13,7 +13,7 @@
 | `utils.concurrency` | `src/modules/concurrency.hpp` | 共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`；`thread_count` 直接使用 `common::Property<std::size_t&>` 响应式属性；自动向任务注入 `std::stop_token`，支持池级 `request_stop()` 与单任务 `enqueue_cancellable()` 协作取消；`enqueue` 返回 future（原 `submit`），`enqueue_detach` 仅接受返回 `void` 的任务（原 `post`/`enqueue`）且约束为 `requires void_task<F>`）；选择性再导出 `utils.primitives` 的 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` |
 | `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 内嵌单原子状态字 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象（`submit_work(std::move_only_function<void()>)`）、扁平 stop 传播与完成计数 |
 | `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>`：订阅派发、生命周期令牌、帧合并与不可变快照跨线程读；引用视图 `Property<T&>` 与主模板一并导出（`thread_pool::thread_count` 直接使用），派发队列类型保留为模块内部实现 |
-| `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄；打印 / 溢写 / 回放三个后台循环直接跑在 `common::thread_pool` 上，经注入的 `std::stop_token` 协作退出 |
+| `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄；打印 / 溢写 / 回放三个后台循环直接跑在 `async::thread_pool` 上，经注入的 `std::stop_token` 协作退出 |
 | `utils.timer` | `src/modules/timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
 
 模块依赖：`utils.aver ← utils.primitives ← utils.property ← utils.concurrency`；`utils.console` 依赖 `utils.property` / `utils.concurrency` / `utils.aver`，`utils.timer` 依赖 `utils.console`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
@@ -75,7 +75,7 @@ target_link_libraries(app PRIVATE utils_modules)
 `thread_pool` 采用「薄句柄 + 引用计数 `core`」结构，使用 `shared_ptr<thread_pool>` 时无需再手工避免“任务闭包持有池自身引用”的陷阱：
 
 ```cpp
-auto pool = std::make_shared<common::thread_pool>(2);
+auto pool = std::make_shared<async::thread_pool>(2);
 auto fut = pool->enqueue([pool] {                 // 闭包直接捕获 shared_ptr 也安全
     return pool->enqueue([] { return 21; }).get() * 2;
 });
@@ -94,7 +94,7 @@ pool.reset();                                    // 闭包持有最后一份引�
 `shutdown(cancel_pending)` / `request_stop()` 只丢弃队列中未执行的任务，正在执行的任务必须协作退出。`thread_pool` 直接注入 `std::stop_token`：
 
 ```cpp
-common::thread_pool pool(2);
+async::thread_pool pool(2);
 
 // 1) 任务把 std::stop_token 作为首参（其余参数照常透传），自动注入池级令牌
 auto fut = pool.enqueue([](std::stop_token st, int n) {

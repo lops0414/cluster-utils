@@ -1,4 +1,4 @@
-// @brief utils.lazy —— 基于 thread_pool 的惰性并行求值：lazy_task、adaptors、when_all/when_any。
+// @brief utils.lazy —— 基于 async::thread_pool 的惰性并行求值：lazy_task、adaptors、when_all/when_any。
 export module utils.lazy;
 
 import std;
@@ -11,7 +11,7 @@ namespace common {
 
 	// @brief executor 抽象特征：支持成员函数约定或 executor_traits 特化。
 	// 约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
-	// try_run_one() / stop_requested()；thread_pool 已内置特化。
+	// try_run_one() / stop_requested()；async::thread_pool 已内置特化。
 	export template <typename E>
 	struct executor_traits {
 		static std::size_t worker_count(E& e) noexcept { return e.worker_count(); }
@@ -22,12 +22,12 @@ namespace common {
 	};
 
 	template <>
-	struct executor_traits<thread_pool> {
-		static std::size_t worker_count(thread_pool& pool) noexcept {
+	struct executor_traits<async::thread_pool> {
+		static std::size_t worker_count(async::thread_pool& pool) noexcept {
 			return pool.snapshot().thread_count;
 		}
 
-		static bool submit(thread_pool& pool, std::move_only_function<void()> work) noexcept {
+		static bool submit(async::thread_pool& pool, std::move_only_function<void()> work) noexcept {
 			try {
 				if (pool.stop_requested()) {
 					return false;
@@ -40,15 +40,15 @@ namespace common {
 			}
 		}
 
-		static bool is_worker_of(const thread_pool& pool) noexcept {
-			return thread_pool::current() == &pool;
+		static bool is_worker_of(const async::thread_pool& pool) noexcept {
+			return async::thread_pool::current() == &pool;
 		}
 
-		static bool try_run_one(thread_pool& pool) noexcept {
+		static bool try_run_one(async::thread_pool& pool) noexcept {
 			return pool.try_run_one();
 		}
 
-		static bool stop_requested(const thread_pool& pool) noexcept {
+		static bool stop_requested(const async::thread_pool& pool) noexcept {
 			return pool.stop_requested();
 		}
 	};
@@ -534,7 +534,7 @@ namespace common {
 		struct sync_context {
 			std::atomic<sync_post_node*> pending{ nullptr };
 			std::atomic<std::uint64_t> progress{ 0 };
-			thread_pool* owner_pool{ nullptr };
+			async::thread_pool* owner_pool{ nullptr };
 			// 引用计数：初值 1 代表 get() 的栈上所有者；每个持有 sync_ctx 的协程帧、
 			// 挂起等待节点所属帧及域内延迟投递动作为其增加引用，最后使用方释放。
 			// get() 返回前等待计数归 1，确保没有任何其他线程仍会触碰栈上的上下文。
@@ -1417,7 +1417,7 @@ namespace common {
 				if (state.is_done()) {
 					return;
 				}
-				thread_pool* pool = thread_pool::current();
+				async::thread_pool* pool = async::thread_pool::current();
 				if (pool && pool->try_run_one()) {
 					continue;
 				}
@@ -1735,7 +1735,7 @@ namespace common {
 			}
 			if (state.handle) {
 				detail::sync_context local_context;
-				local_context.owner_pool = thread_pool::current();
+				local_context.owner_pool = async::thread_pool::current();
 				detail::sync_context* const previous_context = detail::active_sync_context;
 				detail::active_sync_context = &local_context;
 				local_context.add_ref();
@@ -1857,7 +1857,7 @@ namespace common {
 			}
 			if (state.handle) {
 				detail::sync_context local_context;
-				local_context.owner_pool = thread_pool::current();
+				local_context.owner_pool = async::thread_pool::current();
 				detail::sync_context* const previous_context = detail::active_sync_context;
 				detail::active_sync_context = &local_context;
 				local_context.add_ref();
@@ -2145,17 +2145,17 @@ namespace common {
 
 		// @brief 组合子使用的线程池：worker 内复用当前池，否则使用共享默认池。
 		// 默认池至少 2 个 worker，避免 when_any 等组合子退化为单线程串行。
-		inline thread_pool& default_combinator_pool() {
+		inline async::thread_pool& default_combinator_pool() {
 			auto min_workers = []() -> std::size_t {
 				const unsigned hc = std::thread::hardware_concurrency();
 				return hc < 2 ? std::size_t{ 2 } : static_cast<std::size_t>(hc);
 			};
-			static thread_pool pool(min_workers());
+			static async::thread_pool pool(min_workers());
 			return pool;
 		}
 
-		inline thread_pool& combinator_pool() {
-			if (thread_pool* current = thread_pool::current()) {
+		inline async::thread_pool& combinator_pool() {
+			if (async::thread_pool* current = async::thread_pool::current()) {
 				return *current;
 			}
 			return default_combinator_pool();
@@ -2856,7 +2856,7 @@ namespace common {
 			auto boxes = std::make_shared<Boxes>();
 			std::optional<Tuple> holder{ std::move(children) };
 			scope_exit release_children{ [&holder]() noexcept { holder.reset(); } };
-			thread_pool& pool = combinator_pool();
+			async::thread_pool& pool = combinator_pool();
 			std::apply([&pool](auto&... child) {
 				(submit_task_async(pool, child), ...);
 			}, *holder);
@@ -2954,7 +2954,7 @@ namespace common {
 		}
 
 		template <typename Result, typename Shared, typename StopInfo, typename Tuple, std::size_t... Is>
-		void spawn_when_any_watchers(thread_pool& pool, Tuple& children,
+		void spawn_when_any_watchers(async::thread_pool& pool, Tuple& children,
 			const std::shared_ptr<Shared>& shared,
 			const std::shared_ptr<lazy_state<void>>& gate_state,
 			const std::shared_ptr<StopInfo>& stop_info,
@@ -2975,7 +2975,7 @@ namespace common {
 			gate_state->word.store(lazy_state<void>::kRunning, std::memory_order_release);
 			lazy_task<void> gate = wrap_state<void>(gate_state);
 
-			thread_pool& pool = combinator_pool();
+			async::thread_pool& pool = combinator_pool();
 			std::optional<Tuple> holder{ std::move(children) };
 			scope_exit release_children{ [&holder]() noexcept { holder.reset(); } };
 			spawn_when_any_watchers<Result>(pool, *holder, shared, gate_state, stop_info,
@@ -3184,7 +3184,7 @@ namespace common {
 	// @brief bulk（未指定 executor）：使用当前 worker 池或默认线程池。
 	export template <typename T, typename Fn>
 	[[nodiscard]] lazy_task<T> bulk(lazy_task<T> upstream, std::size_t count, Fn&& fn) {
-		return detail::make_bulk<T, thread_pool, std::decay_t<Fn>>(
+		return detail::make_bulk<T, async::thread_pool, std::decay_t<Fn>>(
 			std::move(upstream), count, std::forward<Fn>(fn), detail::combinator_pool());
 	}
 
@@ -3426,7 +3426,7 @@ void test_adaptors_basic() {
 	aver::verify(calls.load() == 0, "for_each 构造不执行回调");
 	aver::verify(values[0] == 1, "for_each 构造不修改元素");
 
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	auto bound = std::move(adaptor) | pool;
 	aver::verify(calls.load() == 0, "operator| 绑定时不执行回调");
 	aver::verify(values[0] == 1, "operator| 绑定时不修改元素");
@@ -3486,7 +3486,7 @@ void test_adaptors_basic() {
 
 // @brief input-only 迭代器：istream_iterator / istreambuf_iterator 在 get() 时物化。
 void test_adaptors_input_only() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 
 	std::istringstream numbers("1 2 3 4 5 6 7 8");
 	std::ranges::subrange int_range{ std::istream_iterator<int>(numbers), std::istream_iterator<int>() };
@@ -3522,7 +3522,7 @@ void test_adaptors_input_only() {
 
 // @brief all/any 短路、stop_token 贯穿与抢占式中断。
 void test_short_circuit_and_stop_token() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 
 	std::vector<int> all_data(4000, 1);
 	all_data[0] = 0;
@@ -3574,7 +3574,7 @@ void test_short_circuit_and_stop_token() {
 	std::atomic<bool> observed_stop{ false };
 	std::atomic<int> visits{ 0 };
 	std::atomic<bool> stop_requested_ok{ false };
-	common::thread_pool stop_pool(4);
+	async::thread_pool stop_pool(4);
 	auto stoppable = common::for_each(preempt_data, [&](int, std::stop_token token) {
 		visits.fetch_add(1, std::memory_order_relaxed);
 		started.store(true, std::memory_order_release);
@@ -3610,7 +3610,7 @@ void test_short_circuit_and_stop_token() {
 
 // @brief exactly-once 与并发 get 缓存。
 void test_exactly_once_and_shared_get() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	constexpr int n = 10000;
 	std::vector<int> values(static_cast<std::size_t>(n));
 	for (int i = 0; i < n; ++i) {
@@ -3749,7 +3749,7 @@ void test_when_all() {
 	}
 	aver::verify(got_first, "when_all 按参数顺序重抛第一个异常");
 
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	std::vector<int> stop_data{ 1, 2, 3 };
 	auto stop_a = common::for_each(stop_data, [](int, std::stop_token) {}) | pool;
 	auto stop_b = common::for_each(stop_data, [](int) {}) | pool;
@@ -3887,7 +3887,7 @@ void test_when_any() {
 	}
 	aver::verify(caught, "when_any 异常结果缓存");
 
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	std::vector<int> loser_data(128, 1);
 	std::atomic<int> loser_calls{ 0 };
 	auto loser = common::for_each(loser_data, [&loser_calls](int, std::stop_token token) {
@@ -3915,7 +3915,7 @@ void test_when_any() {
 
 // @brief 异常安全：用户回调异常不触发 stop_pool，池仍可用。
 void test_exception_safety() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	std::vector<int> data{ 1, 2, 3, 4, 5 };
 	auto task = common::for_each(data, [](int value) {
 		if (value == 3) {
@@ -3944,7 +3944,7 @@ void test_exception_safety() {
 	const auto stats = pool.snapshot();
 	aver::verify(stats.submitted == stats.completed, "异常后 wait_for_idle 无泄漏任务");
 
-	common::thread_pool predicate_pool(4);
+	async::thread_pool predicate_pool(4);
 	auto bad_all = common::all(data, [](int value) -> bool {
 		if (value == 2) {
 			throw std::logic_error("pred fail");
@@ -3960,7 +3960,7 @@ void test_exception_safety() {
 	}
 	aver::verify(pred_threw && !predicate_pool.stop_requested(), "谓词异常传播且不停止线程池");
 
-	common::thread_pool single(1, common::thread_pool::exception_policy::stop_pool);
+	async::thread_pool single(1, async::thread_pool::exception_policy::stop_pool);
 	std::atomic<bool> caught_inside{ false };
 	auto outer = single.enqueue([&] {
 		std::vector<int> nested{ 1, 2, 3 };
@@ -3986,16 +3986,16 @@ void test_exception_safety() {
 	aver::verify(single_stats.submitted == single_stats.completed, "单线程池无任务泄漏");
 }
 
-// @brief thread_pool::current()、try_run_one() 与 worker-assist 死锁回归四个场景。
+// @brief async::thread_pool::current()、try_run_one() 与 worker-assist 死锁回归四个场景。
 void test_worker_assist_and_deadlock() {
-	aver::verify(common::thread_pool::current() == nullptr, "主线程 current() 为 nullptr");
+	aver::verify(async::thread_pool::current() == nullptr, "主线程 current() 为 nullptr");
 	{
-		common::thread_pool pool(1);
+		async::thread_pool pool(1);
 		auto current_ok = pool.enqueue([&pool] {
-			return common::thread_pool::current() == &pool;
+			return async::thread_pool::current() == &pool;
 		});
 		aver::verify(current_ok.get(), "worker 内 current() 返回所属线程池");
-		aver::verify(common::thread_pool::current() == nullptr, "主线程 current() 仍为 nullptr");
+		aver::verify(async::thread_pool::current() == nullptr, "主线程 current() 仍为 nullptr");
 
 		std::atomic<bool> release{ false };
 		std::atomic<bool> blocker_started{ false };
@@ -4029,9 +4029,9 @@ void test_worker_assist_and_deadlock() {
 
 	// A. 1-worker 嵌套 get
 	{
-		auto pool = std::make_shared<common::thread_pool>(1);
+		auto pool = std::make_shared<async::thread_pool>(1);
 		// 任务闭包只捕获裸指针（省一次 shared_ptr 引用计数）；即使闭包捕获 shared_ptr
-		// 并持有最后一份引用，thread_pool 也已能在自身 worker 上安全析构（见场景 E）。
+		// 并持有最后一份引用，async::thread_pool 也已能在自身 worker 上安全析构（见场景 E）。
 		auto* raw_pool = pool.get();
 		std::atomic<long long> sum{ 0 };
 		std::atomic<bool> finished{ false };
@@ -4055,7 +4055,7 @@ void test_worker_assist_and_deadlock() {
 
 	// B. 4 worker 同时嵌套
 	{
-		auto pool = std::make_shared<common::thread_pool>(4);
+		auto pool = std::make_shared<async::thread_pool>(4);
 		auto* raw_pool = pool.get();
 		std::atomic<int> results{ 0 };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &results] {
@@ -4085,7 +4085,7 @@ void test_worker_assist_and_deadlock() {
 
 	// C. 嵌套深度 2
 	{
-		auto pool = std::make_shared<common::thread_pool>(1);
+		auto pool = std::make_shared<async::thread_pool>(1);
 		auto* raw_pool = pool.get();
 		std::atomic<long long> total{ 0 };
 		const bool ok = run_with_timeout_ms(std::chrono::milliseconds(5000), [pool, raw_pool, &total] {
@@ -4113,7 +4113,7 @@ void test_worker_assist_and_deadlock() {
 
 	// D. 嵌套与普通 enqueue 混杂
 	{
-		auto pool = std::make_shared<common::thread_pool>(2);
+		auto pool = std::make_shared<async::thread_pool>(2);
 		auto* raw_pool = pool.get();
 		std::atomic<int> nested_done{ 0 };
 		std::atomic<int> normal_done{ 0 };
@@ -4154,7 +4154,7 @@ void test_worker_assist_and_deadlock() {
 	// E. 任务闭包捕获 shared_ptr 且持有最后一份引用：句柄在池自身 worker 上析构也必须安全
 	{
 		struct release_probe {
-			std::shared_ptr<common::thread_pool> holder;
+			std::shared_ptr<async::thread_pool> holder;
 			std::atomic<bool>* released;
 			~release_probe() {
 				holder.reset();  // 在 task 对象析构线程（此处为池自身 worker）释放最后一份 shared_ptr
@@ -4164,7 +4164,7 @@ void test_worker_assist_and_deadlock() {
 		std::atomic<bool> started{ false };
 		std::atomic<bool> proceed{ false };
 		std::atomic<bool> released{ false };
-		auto pool = std::make_shared<common::thread_pool>(2);
+		auto pool = std::make_shared<async::thread_pool>(2);
 		auto* raw = pool.get();
 		release_probe probe{ pool, &released };
 		auto future = raw->enqueue([probe = std::move(probe), &started, &proceed]() mutable {
@@ -4180,7 +4180,7 @@ void test_worker_assist_and_deadlock() {
 			std::this_thread::yield();
 		}
 		proceed.store(true, std::memory_order_release);
-		aver::verify(future.get() == 42, "场景 E：闭包自持 thread_pool 并嵌套提交结果正确");
+		aver::verify(future.get() == 42, "场景 E：闭包自持 async::thread_pool 并嵌套提交结果正确");
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 		while (!released.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
 			std::this_thread::yield();
@@ -4191,7 +4191,7 @@ void test_worker_assist_and_deadlock() {
 
 // @brief 组合嵌套：when_all(when_any(a, b), c) 与 then 链。
 void test_composition_nested() {
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	std::atomic<int> adaptor_calls{ 0 };
 	std::vector<int> data{ 1, 2, 3 };
 	auto a = common::for_each(data, [&adaptor_calls](int) {
@@ -4365,9 +4365,9 @@ inline await_test_coro<int> await_one_plus(common::lazy_task<int> task, int incr
 	co_return value + increment;
 }
 
-// @brief executor 抽象特征：thread_pool 兼容、自定义 executor 成员约定、for_each/all/any 泛化。
+// @brief executor 抽象特征：async::thread_pool 兼容、自定义 executor 成员约定、for_each/all/any 泛化。
 void test_executor_abstraction() {
-	static_assert(common::executor<common::thread_pool>, "thread_pool 满足 executor");
+	static_assert(common::executor<async::thread_pool>, "async::thread_pool 满足 executor");
 	static_assert(common::executor<inline_test_executor>, "自定义 executor 满足 executor");
 
 	inline_test_executor exec;
@@ -4442,7 +4442,7 @@ void test_schedule_from_and_transfer() {
 	aver::verify(schedule_late.get_stop_token().stop_requested(),
 		"schedule_from 构造后上游 request_stop 仍传播到下游 token");
 
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	const std::size_t main_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
 	std::atomic<std::size_t> worker_hash{ 0 };
 	std::atomic<int> transfer_runs{ 0 };
@@ -4495,7 +4495,7 @@ void test_schedule_from_and_transfer() {
 		"transfer 构造后上游 request_stop 仍传播到下游 token");
 
 	// 单 worker 池内嵌套 transfer：等待时协助执行队列任务，不发生死锁。
-	common::thread_pool single(1);
+	async::thread_pool single(1);
 	std::atomic<int> nested_value{ 0 };
 	const bool nested_ok = run_with_timeout_ms(std::chrono::milliseconds(5000),
 		[&single, &nested_value] {
@@ -4509,8 +4509,8 @@ void test_schedule_from_and_transfer() {
 	aver::verify(nested_value.load() == 11, "单 worker 池内嵌套 transfer 结果正确");
 
 	// 单 worker 池的 worker 在 get() 内等待另一个池完成的任务：跨池续体必须能唤醒等待者。
-	common::thread_pool single_waiter(1);
-	common::thread_pool other_executor(2);
+	async::thread_pool single_waiter(1);
+	async::thread_pool other_executor(2);
 	std::atomic<bool> release_other{ false };
 	std::atomic<int> cross_value{ 0 };
 	std::binary_semaphore started_other{ 0 };
@@ -4659,7 +4659,7 @@ void test_split_and_bulk() {
 	aver::verify(runs.load() == 1, "split 并发求值只执行一次");
 	aver::verify(shared.get() == 42, "split 共享缓存结果");
 
-	common::thread_pool pool(4);
+	async::thread_pool pool(4);
 	std::atomic<int> upstream_runs{ 0 };
 	std::atomic<std::uint64_t> bulk_calls{ 0 };
 	std::atomic<std::uint64_t> sum{ 0 };
@@ -4733,7 +4733,7 @@ void test_co_await_async() {
 	aver::verify(once_runs.load() == 1 && inline_thread_hash.load() == main_hash,
 		"co_await 空闲任务在当前线程对称转移执行且只执行一次");
 
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	std::binary_semaphore gate{ 0 };
 	std::atomic<bool> started{ false };
 	auto slow = common::lazy_task<int>([&gate, &started] {
@@ -4777,8 +4777,8 @@ void test_co_await_async() {
 
 // @brief 跨 pool then 链：then 的 Fn 始终在 get() 调用线程按链式顺序执行。
 void test_cross_pool_then_order() {
-	common::thread_pool pool_a(2);
-	common::thread_pool pool_b(2);
+	async::thread_pool pool_a(2);
+	async::thread_pool pool_b(2);
 	const std::thread::id main_id = std::this_thread::get_id();
 	std::vector<int> values;
 	std::vector<std::thread::id> callback_threads;
@@ -4840,7 +4840,7 @@ void test_cross_pool_then_order() {
 
 // @brief fan-out 多等待者：运行中任务的多个 co_await 异步挂起不阻塞线程；then 下游 stop 隔离。
 void test_fanout_waiters_and_stop_isolation() {
-	common::thread_pool pool(2);
+	async::thread_pool pool(2);
 	std::binary_semaphore gate{ 0 };
 	std::atomic<bool> started{ false };
 	auto shared = common::lazy_task<int>([&gate, &started] {
