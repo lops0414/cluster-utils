@@ -10,10 +10,10 @@ A zero-dependency family of C++23 infrastructure modules: async console, cross-t
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
 | `utils.primitives` | `src/modules/primitives.hpp` | Low-level concurrency primitives: two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback), and queue backend/node stats `mpmc_stats` |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property; injects `std::stop_token` into tasks, with pool-wide `request_stop()` and per-task `submit_cancellable()` cooperative cancellation); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
 | `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; the reference view `Property<T&>` is exported together with the primary template (used directly by `thread_pool::thread_count`), while dispatch-queue types remain module-internal |
-| `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
+| `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles; the print / spill / replay loops run on `common::thread_pool` and exit cooperatively via injected `std::stop_token` |
 | `utils.timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
 
 Dependency chain: `utils.aver ← utils.primitives ← utils.property ← utils.concurrency`; `utils.console` depends on `utils.property` / `utils.concurrency` / `utils.aver`, `utils.timer` depends on `utils.console`, and `utils.lazy` depends on `utils.concurrency` and `utils.aver`.
@@ -88,6 +88,34 @@ pool.reset();                                    // the closure may now hold the
 - Releasing the last reference on a non-worker thread still joins synchronously; releasing it on a worker switches to asynchronous reclamation (the handle destructor returns immediately and the last exiting worker joins the others and frees `core`).
 - With a single worker, synchronously waiting for a nested task inside a task still needs the worker-assist path `common::for_each(...) | *raw_pool` (otherwise it is a logical deadlock); hot closures may capture a raw `thread_pool*` to save one reference-count pair.
 - Mechanism and verification: [docs/THREAD-POOL-LIFETIME-2026-12-19.pdf](docs/THREAD-POOL-LIFETIME-2026-12-19.pdf) ([HTML](docs/THREAD-POOL-LIFETIME-2026-12-19.html), Chinese).
+
+## Cooperative Cancellation in thread_pool
+
+`shutdown(cancel_pending)` / `request_stop()` only drop queued tasks; a running task must exit cooperatively. `thread_pool` injects a real `std::stop_token`:
+
+```cpp
+common::thread_pool pool(2);
+
+// 1) Task takes std::stop_token as its first parameter (other parameters pass through)
+auto fut = pool.submit([](std::stop_token st, int n) {
+    while (!st.stop_requested()) { /* chunked work... */ }
+    return n;
+}, 100);
+pool.request_stop();      // reject new tasks, cancel queued ones, trigger stop_token of running tasks
+fut.get();                // returns normally after cooperative exit
+
+// 2) Per-task cancellation: returns future + cancel_handle, triggers only that task
+auto [f2, cancel] = pool.submit_cancellable([](std::stop_token st) {
+    while (!st.stop_requested()) { /* ... */ }
+    return 7;
+});
+cancel.request_stop();    // other tasks are unaffected; pool request_stop()/shutdown() also propagates
+```
+
+- Pool-wide: `request_stop()` (non-blocking; pair with `wait_for_idle()`), `get_stop_token()` and `shutdown(cancel_pending)` all trigger running tasks' tokens; `shutdown(drain_pending)` waits for natural completion first.
+- Per-task: `submit_cancellable()` returns `std::pair<std::future<R>, cancel_handle>`; `cancel_handle::request_stop()/stop_requested()/get_stop_token()` only affects that task and is linked to the pool-level `stop_token` (the link auto-unbinds when the task finishes).
+- Tasks that do not accept `std::stop_token` keep their original call semantics (`submit` / `post` support both forms); `post` injects the pool-level token as well.
+- Cooperative semantics: a task that has started observes the token and exits with a normal result; a task cancelled while still queued by `request_stop()` / `shutdown(cancel_pending)` reports `broken_promise` on its future.
 
 ## Build and Test
 

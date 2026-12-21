@@ -3,6 +3,7 @@
 ## 不要重复造轮子
 
 - 模块里已有的类型、设施必须直接复用，禁止在其它模块另造功能重叠的副本：例如 `thread_pool::thread_count` 必须直接使用 `common::Property<std::size_t&>`，不得再造 `thread_count_view` 之类的自定义视图。
+- 后台线程/工作循环一律基于 `common::thread_pool`（任务可接受注入的 `std::stop_token` 协作退出），不得自造线程组、退出闩或自管 `std::thread`（如 `console` 曾用的 `last_puller` 已删除并迁移到 `thread_pool`）。
 - 需要底层能力（`mpmc_queue`、`atomic16`、`Property` 等）时直接 `import` 提供该能力的模块；缺能力就扩展原模块，而不是复制实现。
 - 发现重复轮子时先收敛为唯一实现，再迁移全部调用点，最后删除旧副本。
 

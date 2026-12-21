@@ -64,82 +64,6 @@ namespace utils {
 		while (auto item = queue.pop()) batch.push_back(std::move(*item));
 	}
 
-	// @brief 后台工作线程组：全部线程退出前执行最后一次 pull。
-	class last_puller : public std::enable_shared_from_this<last_puller> {
-	public:
-		using StopFunc = std::function<bool()>;
-		using WorkFunc = std::function<void(const StopFunc&)>;
-		using PullFunc = std::function<void()>;
-
-		static std::shared_ptr<last_puller> create(
-			std::vector<WorkFunc> workers,
-			PullFunc puller = nullptr
-		) {
-			auto p = std::shared_ptr<last_puller>(
-				new last_puller(static_cast<std::ptrdiff_t>(workers.size()))
-			);
-			p->start(std::move(workers), std::move(puller));
-			return p;
-		}
-
-		void request_stop() {
-			bool expected = false;
-			if (stop_.compare_exchange_strong(
-				expected, true, std::memory_order_acq_rel
-			)) {
-				for (auto& t : threads_) {
-					if (t.joinable()) t.detach();
-				}
-			}
-		}
-
-		~last_puller() { request_stop(); }
-		bool is_stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
-		void wait_for_exit() noexcept { exit_latch_.wait(); }
-
-	private:
-		explicit last_puller(std::ptrdiff_t thread_count) : exit_latch_(thread_count) {}
-
-		struct exit_guard {
-			last_puller* self;
-			~exit_guard() noexcept {
-				if (self->running_count_.fetch_sub(1, std::memory_order_acq_rel) == 1
-					&& self->puller_) {
-					try {
-						self->puller_();
-					}
-					catch (...) {
-
-					}
-				}
-				self->exit_latch_.count_down();
-			}
-		};
-
-		void start(std::vector<WorkFunc> workers, PullFunc puller) {
-			running_count_.store(
-				static_cast<int>(workers.size()),
-				std::memory_order_release
-			);
-			puller_ = std::move(puller);
-			auto self = shared_from_this();
-
-			for (auto& w : workers) {
-				threads_.emplace_back([self, w = std::move(w)]() {
-					exit_guard guard{ self.get() };
-					StopFunc stop = [self]() { return self->is_stop_requested(); };
-					w(stop);
-					});
-			}
-		}
-
-		std::latch exit_latch_;
-		std::atomic<bool> stop_{ false };
-		std::atomic<int> running_count_{ 0 };
-		std::vector<std::thread> threads_;
-		PullFunc puller_;
-	};
-
 	// @brief 协程日志的同步状态节点（可侵入复用）。
 	struct log_sync_state {
 		std::atomic<void*> coro_handle{ nullptr };
@@ -624,7 +548,9 @@ namespace utils {
 					ptr->stop_daemon();
 					if (crew_ptr) {
 						if constexpr (sync_exit) {
-							crew_ptr->wait_for_exit();
+							// 三个后台循环已协作退出后回收 worker，最后再做一次兜底 flush。
+							crew_ptr->shutdown(common::thread_pool::shutdown_policy::cancel_pending);
+							ptr->on_thread_exit();
 						}
 					}
 				}
@@ -646,10 +572,8 @@ namespace utils {
 	private:
 
 		void stop_daemon() {
-			stop_requested_.store(true, std::memory_order_release);
 			if (crew_) {
 				crew_->request_stop();
-				crew_.reset();
 			}
 			spill_needed.store(1, std::memory_order_release);
 			spill_needed.notify_all();
@@ -661,19 +585,16 @@ namespace utils {
 
 		void start_threads() {
 			auto self = shared_from_this();
-			crew_ = last_puller::create({
-				[self](const std::function<bool()>& stop) { self->print_loop(stop); },
-				[self](const std::function<bool()>& stop) { self->spill_loop(stop); },
-				[self](const std::function<bool()>& stop) { self->replay_loop(stop); }
-				}, [self]() { self->on_thread_exit(); });
+			crew_ = std::make_shared<common::thread_pool>(3);
+			crew_->post([self](std::stop_token stop) { self->print_loop(stop); });
+			crew_->post([self](std::stop_token stop) { self->spill_loop(stop); });
+			crew_->post([self](std::stop_token stop) { self->replay_loop(stop); });
 		}
 
 		void on_thread_exit() {
 			force_flush_remaining();
 			std::remove(spill_filename.c_str());
 		}
-
-		bool is_stopped() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
 
 		void update_watermarks_from_budget(std::uint64_t budget_bytes) {
 			std::uint64_t critical = budget_bytes,
@@ -774,14 +695,14 @@ namespace utils {
 		bool has_spilled_data() const { return file_read_pos.load(std::memory_order_acquire) < committed_write_pos.load(std::memory_order_acquire); }
 		bool has_printable_work() const { return !replay_queue.empty() || (!hot_queue.empty() && !has_spilled_data() && !is_spilling.load(std::memory_order_acquire)); }
 
-		void print_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void print_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				work_available.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
 				while (true) {
-					if (stop()) break;
-					bool printed = drain_and_print(stop);
+					if (stop.stop_requested()) break;
+					bool printed = drain_and_print();
 
 					if (allocated_memory.load(std::memory_order_acquire) < low_watermark.load(std::memory_order_acquire)) {
 						int expected = 0;
@@ -801,25 +722,25 @@ namespace utils {
 			}
 		}
 
-		void spill_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void spill_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				spill_needed.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
 				while (hot_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
-					if (stop()) break;
+					if (stop.stop_requested()) break;
 					spill_batch();
 				}
 				spill_needed.store(0, std::memory_order_release);
 			}
 		}
 
-		void replay_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void replay_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				replay_needed.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
-				while (has_spilled_data() && !stop()) {
+				while (has_spilled_data() && !stop.stop_requested()) {
 					if (replay_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
 						std::this_thread::sleep_for(std::chrono::milliseconds(5));
 						continue;
@@ -1091,7 +1012,7 @@ namespace utils {
 			if (!ordered_batch.empty()) output_records(ordered_batch);
 		}
 
-		bool drain_and_print([[maybe_unused]] const std::function<bool()>& stop) {
+		bool drain_and_print() {
 			std::size_t consumer_chunk_size = 256, total_backlog = hot_queue.size() + replay_queue.size();
 			if (total_backlog > 2000) {
 				consumer_chunk_size = std::clamp(total_backlog / 8, std::size_t(256), std::size_t(1024));
@@ -1131,7 +1052,7 @@ namespace utils {
 		common::mpmc_queue<LogRecord> hot_queue, replay_queue;
 		utils::lock_free_pid pid_controller;
 		std::atomic<int> work_available{ 0 }, spill_needed{ 0 }, replay_needed{ 0 };
-		std::shared_ptr<last_puller> crew_;
+		std::shared_ptr<common::thread_pool> crew_;
 		std::vector<LogRecord> batch;
 
 		std::atomic<std::uint64_t> file_write_pos{ 0 }, committed_write_pos{ 0 }, file_read_pos{ 0 };
@@ -1148,7 +1069,7 @@ namespace utils {
 
 		std::atomic<PrefixFunc> prefix_func_{ nullptr };
 		std::atomic<PostPrintFunc> post_print_func_{ nullptr };
-		std::atomic<bool> print_source_location_{ false }, stop_requested_{ false }, is_spilling{ false };
+		std::atomic<bool> print_source_location_{ false }, is_spilling{ false };
 		std::deque<std::optional<LogRecord>> reorder_deque;
 		std::uint64_t next_print_seq{ 0 };
 	};
