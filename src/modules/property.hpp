@@ -4,7 +4,7 @@ export module utils.property;
 import std;
 
 import utils.aver;
-import utils.concurrency;
+import utils.primitives;
 
 namespace common {
 
@@ -12,11 +12,11 @@ namespace common {
 		struct PropertyAccess;
 	}
 
-	// @brief 属性模板主声明：引用视图形态在 utils.concurrency 中不再导出，值形态在下方定义。
+	// @brief 属性模板主声明：引用视图形态与值形态都在本模块定义并随主模板导出。
 	export template <class T, bool = std::is_lvalue_reference_v<T>>
 	class Property;
 
-	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调（模块内部使用）。
+	// @brief 引用视图形态：包装 getter/setter，可带写拦截与变更回调（如 thread_pool::thread_count）。
 	template <class T>
 	class Property<T&, true> {
 	public:
@@ -100,22 +100,22 @@ namespace common {
 		};
 	}
 
-	template <class T>
+	export template <class T>
 	[[nodiscard]] bool operator==(const Property<T&>& lhs, const T& rhs) {
 		return static_cast<T>(lhs) == rhs;
 	}
 
-	template <class T>
+	export template <class T>
 	[[nodiscard]] bool operator==(const T& lhs, const Property<T&>& rhs) {
 		return lhs == static_cast<T>(rhs);
 	}
 
-	template <class T>
+	export template <class T>
 	[[nodiscard]] bool operator!=(const Property<T&>& lhs, const T& rhs) {
 		return !(lhs == rhs);
 	}
 
-	template <class T>
+	export template <class T>
 	[[nodiscard]] bool operator!=(const T& lhs, const Property<T&>& rhs) {
 		return !(lhs == rhs);
 	}

@@ -48,8 +48,9 @@ set(CMAKE_CXX_MODULE_STD ON)
 set(_utils_modules_dir "${CMAKE_CURRENT_LIST_DIR}")
 set(_utils_modules_sources
 	"${_utils_modules_dir}/modules/aver.hpp"
-	"${_utils_modules_dir}/modules/concurrency.hpp"
+	"${_utils_modules_dir}/modules/primitives.hpp"
 	"${_utils_modules_dir}/modules/property.hpp"
+	"${_utils_modules_dir}/modules/concurrency.hpp"
 	"${_utils_modules_dir}/modules/console.hpp"
 	"${_utils_modules_dir}/modules/timer.hpp"
 	"${_utils_modules_dir}/modules/lazy.hpp"

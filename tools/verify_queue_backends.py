@@ -2,7 +2,7 @@
 """tools/verify_queue_backends.py —— 队列 16 字节 CAS 的三条通道验证。
 
 本机（Windows + MSVC）只能验证 MSVC 通道。这个脚本给有 g++ / clang++ 的机器用：
-它**从 src/modules/concurrency.hpp 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
+它**从 src/modules/primitives.hpp 里直接把 mpmc_queue 抠出来**编译，不是另抄一份，
 所以验证的永远是真身，不会出现"测试文件跟实现漂移"。
 
 每个编译器四个用例：
@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = ROOT / "src" / "modules" / "concurrency.hpp"
+MODULE = ROOT / "src" / "modules" / "primitives.hpp"
 OUT_DIR = ROOT / "build" / "queue-backends"
 
 # 每个家族按"最新到最旧"探测；Ubuntu 上装的是 g++-16 / clang++-21 这种带版本号的名字
@@ -106,11 +106,11 @@ int main() {
 def extract_queue_source() -> str:
     """把 mpmc_queue 那一段（含 queue_detail / mpmc_stats / 双端 / pop_chunk）从模块里抠出来。
 
-    以 `export namespace common {` 与 `class mpmc_pool_resource` 为结构边界，
+    以 `namespace common {` 与 `class mpmc_pool_resource` 为结构边界，
     队列后面的 PMR 内存池与线程池不属于 16B CAS 验证范围。
     """
     text = MODULE.read_text(encoding="utf-8")
-    ns = text.index("export namespace common {")
+    ns = text.index("namespace common {")
     start = text.index("{", ns) + 1
     pool_pos = text.index("class mpmc_pool_resource", start)
     end = text.rfind("\n", start, pool_pos) + 1
@@ -120,6 +120,8 @@ def extract_queue_source() -> str:
             break
         end = prev_start
     body = text[start:end].rstrip()
+    # 模块接口里的 export 关键字在普通头文件 TU 中非法，去掉再喂给独立编译。
+    body = re.sub(r"(?m)^(\s*)export\s+", r"\1", body)
     if "class mpmc_queue" not in body or "pop_tail" not in body:
         raise SystemExit("[verify] 抽取失败：没找到 mpmc_queue / pop_tail")
     if "thread_pool" in body or "mpmc_pool_resource" in body:

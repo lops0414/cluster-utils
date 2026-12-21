@@ -1,7 +1,8 @@
 import std;
 import utils.aver;
-import utils.concurrency;
+import utils.primitives;
 import utils.property;
+import utils.concurrency;
 import utils.console;
 import utils.timer;
 import utils.lazy;
@@ -9,8 +10,9 @@ import utils.lazy;
 int main() {
 	try {
 		Test::aver_test::run();
-		Test::concurrency::run();
+		Test::primitives::run();
 		Test::property::run();
+		Test::concurrency::run();
 		Test::console::run();
 		Test::timer::run();
 		Test::lazy::run();

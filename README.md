@@ -2,22 +2,23 @@
 
 **中文** | [English](README.en.md)
 
-一组零第三方依赖的 C++23 基础设施模块：异步控制台、跨线程响应式属性、无锁并发容器、线程定时器、协程并行求值与断言设施。六个模块接口单元都以 `utils.*` 命名，通过 CMake 打包给宿主项目直接 `import`。
+一组零第三方依赖的 C++23 基础设施模块：异步控制台、跨线程响应式属性、无锁并发容器、线程定时器、协程并行求值与断言设施。七个模块接口单元都以 `utils.*` 命名，通过 CMake 打包给宿主项目直接 `import`。
 
 ## 模块一览
 
 | 模块 | 文件 | 作用 |
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | 断言设施 `aver::verify`：支持编译期常量求值与运行期校验，失败路径冷化 |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | 双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`）、跨平台 16 字节原子封装 `atomic16`（MSVC x64/ARM64 intrinsic、GCC `__sync`、AArch64 `__atomic`、`std::atomic_ref` 兜底） |
+| `utils.primitives` | `src/modules/primitives.hpp` | 底层并发原语：双端无锁 MPMC 队列 `mpmc_queue`（`pop` FIFO / `pop_tail` LIFO 窃取）、基于它的 PMR 内存池 `mpmc_pool_resource`、跨平台 16 字节原子封装 `atomic16`（MSVC x64/ARM64 intrinsic、GCC `__sync`、AArch64 `__atomic`、`std::atomic_ref` 兜底）、队列后端与节点统计 `mpmc_stats` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | 共享任务队列线程池 `thread_pool`（薄句柄 + 引用计数 `core`，任务闭包可安全持有 `shared_ptr<thread_pool>`；`thread_count` 直接使用 `common::Property<std::size_t&>` 响应式属性）；选择性再导出 `utils.primitives` 的 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` |
 | `utils.lazy` | `src/modules/lazy.hpp` | 基于 `thread_pool` 的惰性并行求值：`lazy_task`（堆上协程帧 + 内嵌单原子状态字 + 对称转移 `then` 链 + 异步 `co_await` / `start_on`）、`schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`、`split` / `bulk`、`for_each` / `all` / `any` adaptor、`when_all` / `when_any` / `when_any_index`、`executor_traits` 自定义执行器抽象（`submit_work(std::move_only_function<void()>)`）、扁平 stop 传播与完成计数 |
-| `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>`：订阅派发、生命周期令牌、帧合并与不可变快照跨线程读；引用视图与派发队列类型保留为模块内部实现 |
+| `utils.property` | `src/modules/property.hpp` | 跨线程响应式属性 `Property<T>`：订阅派发、生命周期令牌、帧合并与不可变快照跨线程读；引用视图 `Property<T&>` 与主模板一并导出（`thread_pool::thread_count` 直接使用），派发队列类型保留为模块内部实现 |
 | `utils.console` | `src/modules/console.hpp` | 异步格式化控制台：`log` / `log_future` / `log_format` / `usage`、热队列批量打印、超预算溢写回放、可等待的协程日志句柄 |
 | `utils.timer` | `src/modules/timer.hpp` | 线程级定时器 `ThreadTimer`：一次性超时与周期任务、统一句柄 `TimerHandle`、`clearTimeout` / `clearInterval` 区分类型、Windows 线程调优自动还原 |
 
-模块依赖：`utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
+模块依赖：`utils.aver ← utils.primitives ← utils.property ← utils.concurrency`；`utils.console` 依赖 `utils.property` / `utils.concurrency` / `utils.aver`，`utils.timer` 依赖 `utils.console`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
 
-导出面：`utils.concurrency` 只导出 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `thread_pool`，`utils.property` 只导出 `Property`；其余模块只导出上表列出的公开类型与函数。`Test::<module>::run()` 是统一测试入口；压测程序作为 `utils.property` 的实现单元编译，以便访问内部测量点而不扩大对外导出面。
+导出面：`utils.primitives` 导出 `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `mpmc_stats`；`utils.concurrency` 只导出 `atomic16` / `mpmc_queue` / `mpmc_pool_resource`（自 `utils.primitives` 选择性再导出）与 `thread_pool`；`utils.property` 只导出 `Property`（含引用视图特化与比较运算符）；其余模块只导出上表列出的公开类型与函数。`thread_pool::thread_count` 直接是 `common::Property<std::size_t&>`——`utils.property` 需要 `mpmc_queue` / `atomic16`，因此底层原语下沉到 `utils.primitives`，避免 `utils.concurrency` 与 `utils.property` 形成模块循环依赖。`Test::<module>::run()` 是统一测试入口；压测程序作为 `utils.property` 的实现单元编译，以便访问内部测量点而不扩大对外导出面。
 
 ## 快速开始
 
@@ -35,6 +36,7 @@ target_link_libraries(app PRIVATE utils_modules)
 
 ```cpp
 import utils.aver;
+import utils.primitives;
 import utils.concurrency;
 import utils.lazy;
 import utils.property;
@@ -42,7 +44,7 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把六个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主，并在配置期拒绝 GCC 15 及以下（其模块 bug c++/118904 无法干净链接）。
+`src/utils.cmake` 负责：开启 `CMAKE_CXX_MODULE_STD`；把七个 `.hpp` 接口单元显式声明为 CXX 源并放入 `FILE_SET CXX_MODULES`；把 16 字节 CAS 的硬依赖（`MPMC_REQUIRE_LOCK_FREE`、x86-64 上的 `-mcx16`、AArch64 GCC 的 `atomic` 链接、MSVC `/utf-8` 与 `/DEFAULTLIB:msvcrt`）通过 `PUBLIC` / `INTERFACE` 传播给宿主，并在配置期拒绝 GCC 15 及以下（其模块 bug c++/118904 无法干净链接）。
 
 环境要求：64 位目标（x86-64 / ARM64）、CMake 4.5+、C++23 模块支持（MSVC 19.52+、GCC 16+、Clang 21+ 均已实测）。GCC 必须用 16 及以上：GCC 15 的 `source_location::current()` 模块 bug（c++/118904）会留下未定义符号，无法干净链接。
 
@@ -101,7 +103,7 @@ Windows 下也可用 `python tools/build.py [--config Release|RelWithDebInfo|Deb
 
 可执行目标：
 
-- `modules_test`：唯一测试入口，运行六个模块内置测试集（`Test::aver_test::run`、`concurrency::run`、`property::run`、`console::run`、`timer::run`、`lazy::run`），断言统一使用 `aver::verify`；各模块测试集位于对应 `src/modules/*.hpp` 末尾。
+- `modules_test`：唯一测试入口，运行七个模块内置测试集（`Test::aver_test::run`、`primitives::run`、`property::run`、`concurrency::run`、`console::run`、`timer::run`、`lazy::run`），断言统一使用 `aver::verify`；各模块测试集位于对应 `src/modules/*.hpp` 末尾。
 - `bench_core` / `bench_race` / `bench_cost` / `bench_probe`：property 性能基准与代价基线。
 - `bench_components`：property / concurrency / console / timer 组件性能基准（不含 `aver::verify`）。
 
@@ -109,7 +111,7 @@ Windows 下也可用 `python tools/build.py [--config Release|RelWithDebInfo|Deb
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/modules/*.hpp` | 六个模块接口单元及内置测试集 |
+| `src/modules/*.hpp` | 七个模块接口单元及内置测试集 |
 | `src/utils.cmake` | 宿主可 `include()` 的模块构建入口 |
 | `test/modules_test.cpp` | 统一测试入口 |
 | `bench/` | 基准与探针程序 |

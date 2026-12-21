@@ -2,22 +2,23 @@
 
 [中文](README.md) | **English**
 
-A zero-dependency family of C++23 infrastructure modules: async console, cross-thread reactive properties, lock-free concurrent containers, thread-level timers, coroutine-based lazy parallel evaluation, and an assertion facility. The six module interface units are all named `utils.*` and are packaged via CMake so host projects can `import` them directly.
+A zero-dependency family of C++23 infrastructure modules: async console, cross-thread reactive properties, lock-free concurrent containers, thread-level timers, coroutine-based lazy parallel evaluation, and an assertion facility. The seven module interface units are all named `utils.*` and are packaged via CMake so host projects can `import` them directly.
 
 ## Modules
 
 | Module | File | Purpose |
 | --- | --- | --- |
 | `utils.aver` | `src/modules/aver.hpp` | Assertion facility `aver::verify`: compile-time and runtime checks, with a cold failure path |
-| `utils.concurrency` | `src/modules/concurrency.hpp` | Two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`), and cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback) |
+| `utils.primitives` | `src/modules/primitives.hpp` | Low-level concurrency primitives: two-ended lock-free MPMC queue `mpmc_queue` (`pop` FIFO / `pop_tail` LIFO steal), PMR memory pool `mpmc_pool_resource` built on it, cross-platform 16-byte atomic wrapper `atomic16` (MSVC x64/ARM64 intrinsic, GCC `__sync`, AArch64 `__atomic`, `std::atomic_ref` fallback), and queue backend/node stats `mpmc_stats` |
+| `utils.concurrency` | `src/modules/concurrency.hpp` | Shared-queue `thread_pool` (thin handle + ref-counted `core`; safe for task closures to hold `shared_ptr<thread_pool>`; `thread_count` is a `common::Property<std::size_t&>` reactive property); selectively re-exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` from `utils.primitives` |
 | `utils.lazy` | `src/modules/lazy.hpp` | Lazy parallel evaluation on `thread_pool`: `lazy_task` (heap coroutine frames + embedded single-atomic state word + symmetric-transfer `then` chains + async `co_await` / `start_on`), `schedule_from` / `transfer` / `let_value` / `let_error` / `let_stopped`, `split` / `bulk`, `for_each` / `all` / `any` adaptors, `when_all` / `when_any` / `when_any_index`, `executor_traits` executor abstraction (`submit_work(std::move_only_function<void()>)`), flat stop propagation and completion counters |
-| `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; reference views and dispatch-queue types remain module-internal |
+| `utils.property` | `src/modules/property.hpp` | Cross-thread reactive property `Property<T>`: subscription dispatch, lifetime tokens, frame coalescing, immutable-snapshot cross-thread reads; the reference view `Property<T&>` is exported together with the primary template (used directly by `thread_pool::thread_count`), while dispatch-queue types remain module-internal |
 | `utils.console` | `src/modules/console.hpp` | Async formatted console: `log` / `log_future` / `log_format` / `usage`, batch printing from a hot queue, over-budget spill and replay, awaitable coroutine log handles |
 | `utils.timer` | `src/modules/timer.hpp` | Thread-level timer `ThreadTimer`: one-shot timeout and interval tasks, unified `TimerHandle`, type-checked `clearTimeout` / `clearInterval`, restored-by-RAII Windows thread tuning |
 
-Dependency chain: `utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer`; `utils.lazy` depends on `utils.concurrency` and `utils.aver`.
+Dependency chain: `utils.aver ← utils.primitives ← utils.property ← utils.concurrency`; `utils.console` depends on `utils.property` / `utils.concurrency` / `utils.aver`, `utils.timer` depends on `utils.console`, and `utils.lazy` depends on `utils.concurrency` and `utils.aver`.
 
-Export surface: `utils.concurrency` exports only `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `thread_pool`, and `utils.property` exports only `Property`; other modules export only the public types and functions listed above. `Test::<module>::run()` is the unified test entry point, while the benchmarks compile as implementation units of `utils.property` so they can reach internal measurement points without widening the public export surface.
+Export surface: `utils.primitives` exports `atomic16` / `mpmc_queue` / `mpmc_pool_resource` / `mpmc_stats`; `utils.concurrency` exports only `atomic16` / `mpmc_queue` / `mpmc_pool_resource` (selectively re-exported from `utils.primitives`) and `thread_pool`; `utils.property` exports only `Property` (including the reference-view specialization and comparison operators); other modules export only the public types and functions listed above. `thread_pool::thread_count` is directly a `common::Property<std::size_t&>` — because `utils.property` needs `mpmc_queue` / `atomic16`, the low-level primitives live in `utils.primitives` so that `utils.concurrency` and `utils.property` never form a module dependency cycle. `Test::<module>::run()` is the unified test entry point, while the benchmarks compile as implementation units of `utils.property` so they can reach internal measurement points without widening the public export surface.
 
 ## Quick Start
 
@@ -35,6 +36,7 @@ Then in `main.cpp`:
 
 ```cpp
 import utils.aver;
+import utils.primitives;
 import utils.concurrency;
 import utils.lazy;
 import utils.property;
@@ -42,7 +44,7 @@ import utils.console;
 import utils.timer;
 ```
 
-`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the six `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`, and rejects GCC 15 or older at configure time (its module bug c++/118904 cannot link cleanly).
+`src/utils.cmake` enables `CMAKE_CXX_MODULE_STD`, marks the seven `.hpp` interface units as CXX sources inside `FILE_SET CXX_MODULES`, propagates the 16-byte CAS hard requirements (`MPMC_REQUIRE_LOCK_FREE`, `-mcx16` on x86-64, `atomic` link on AArch64 GCC, MSVC `/utf-8` and `/DEFAULTLIB:msvcrt`) to the host via `PUBLIC` / `INTERFACE`, and rejects GCC 15 or older at configure time (its module bug c++/118904 cannot link cleanly).
 
 Requirements: 64-bit target (x86-64 / ARM64), CMake 4.5+, C++23 module support (tested with MSVC 19.52+, GCC 16+, Clang 21+). GCC 16+ is mandatory: GCC 15's module `source_location::current()` bug (c++/118904) leaves undefined symbols and cannot link cleanly.
 
@@ -101,7 +103,7 @@ On Windows, `python tools/build.py [--config Release|RelWithDebInfo|Debug] [--as
 
 Targets:
 
-- `modules_test`: the only test entry; runs the built-in suites of all six modules (`Test::aver_test::run`, `concurrency::run`, `property::run`, `console::run`, `timer::run`, `lazy::run`). Assertions use `aver::verify`; each suite lives at the end of its `src/modules/*.hpp`.
+- `modules_test`: the only test entry; runs the built-in suites of all seven modules (`Test::aver_test::run`, `primitives::run`, `property::run`, `concurrency::run`, `console::run`, `timer::run`, `lazy::run`). Assertions use `aver::verify`; each suite lives at the end of its `src/modules/*.hpp`.
 - `bench_core` / `bench_race` / `bench_cost` / `bench_probe`: property benchmarks and cost baselines.
 - `bench_components`: component benchmark for property / concurrency / console / timer (excluding `aver::verify`).
 
@@ -109,7 +111,7 @@ Targets:
 
 | Path | Description |
 | --- | --- |
-| `src/modules/*.hpp` | Six module interface units with built-in test suites |
+| `src/modules/*.hpp` | Seven module interface units with built-in test suites |
 | `src/utils.cmake` | Host-includable module build entry |
 | `test/modules_test.cpp` | Unified test entry |
 | `bench/` | Benchmark and probe programs |
