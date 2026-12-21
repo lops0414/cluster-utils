@@ -244,12 +244,10 @@ void churn_section() {
 	auto dispatch_cost = [](int churn) {
 		Property<int> p(0);
 		for (int k = 0; k < churn; ++k) {
-			auto c = p.OnChanged([](const int&) {});
-			(void)c;
+			[[maybe_unused]] auto c = p.OnChanged([](const int&) {});
 		}
 		int hits = 0;
-		auto live = p.OnChanged([&hits](const int&) { ++hits; });
-		(void)live;
+		[[maybe_unused]] auto live = p.OnChanged([&hits](const int&) { ++hits; });
 		return timeit(N, 5, [&](std::size_t n) {
 			for (std::size_t i = 0; i < n; ++i) { p = int(i * 2 + 1); }
 			keep(hits);
@@ -294,8 +292,7 @@ void queue_section() {
 	t.add("Post 1 条 + Drain 1 条", timeit(N, 5, [](std::size_t n) {
 		Property<int> p(0);
 		int hits = 0;
-		auto c = p.OnChanged([&hits](const int&) { ++hits; });
-		(void)c;
+		[[maybe_unused]] auto c = p.OnChanged([&hits](const int&) { ++hits; });
 		for (std::size_t i = 0; i < n; ++i) {
 			p = int(i * 2 + 1);
 			queue.Drain();

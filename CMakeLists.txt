@@ -21,7 +21,8 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-#  模块库：六个接口单元（utils.aver ← utils.concurrency ← utils.property ← utils.console ← utils.timer；utils.lazy 依赖 utils.concurrency 与 utils.aver）
+#  模块库：七个接口单元（utils.aver ← utils.primitives ← utils.property ← utils.concurrency；
+#  utils.console 依赖 property/concurrency/aver，utils.timer 依赖 console，utils.lazy 依赖 concurrency/aver）
 #  统一由 src/utils.cmake 引入：外部项目可直接 include() 同一份配置，
 #  它会设置 CMAKE_CXX_MODULE_STD、把 .hpp 显式声明为 CXX 源，并把
 #  -mcx16 / MPMC_REQUIRE_LOCK_FREE / msvcrt 这些强依赖选项传给宿主。
@@ -45,7 +46,7 @@ add_executable(bench_probe bench/bench_probe.cpp)
 target_link_libraries(bench_probe PRIVATE utils_modules)
 
 # ---------------------------------------------------------------------------
-#  测试（唯一入口：六个模块内置测试集 Test::<module>::run()）
+#  测试（唯一入口：七个模块内置测试集 Test::<module>::run()）
 # ---------------------------------------------------------------------------
 # 组件性能基准：property / concurrency / console / timer（不含 aver）。
 add_executable(bench_components bench/bench_components.cpp)

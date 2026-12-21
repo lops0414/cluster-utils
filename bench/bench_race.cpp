@@ -164,8 +164,7 @@ extern "C++" int main() {
 		p.AttachHost(&host);
 
 		int hits = 0;
-		auto sub = p.OnChanged([&hits](const int&) { ++hits; });
-		(void)sub;
+		[[maybe_unused]] auto sub = p.OnChanged([&hits](const int&) { ++hits; });
 
 		std::atomic<bool> stop{ false };
 		std::atomic<std::uint64_t> written{ 0 };

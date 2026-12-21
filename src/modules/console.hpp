@@ -548,7 +548,7 @@ namespace utils {
 					ptr->stop_daemon();
 					if (crew_ptr) {
 						if constexpr (sync_exit) {
-							// 三个后台循环已协作退出后回收 worker，最后再做一次兜底 flush。
+							// 后台循环协作退出后回收 worker，最后做一次兜底 flush。
 							crew_ptr->shutdown(common::thread_pool::shutdown_policy::cancel_pending);
 							ptr->on_thread_exit();
 						}
@@ -1127,7 +1127,7 @@ namespace utils {
 
 	inline log_future log_coro_empty(std::ostream* os, std::source_location loc) {
 		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		(void)async_print_access::enqueue(
+		async_print_access::enqueue(
 			async_print::get(), os, loc, "",
 			sync_state_ptr(promise->state));
 		co_await log_awaiter{ sync_state_ptr(promise->state) };
@@ -1136,7 +1136,7 @@ namespace utils {
 	template <typename... Args>
 	log_future log_coro(std::ostream* os, log_format fl, Args&&... args) {
 		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		(void)async_print_access::enqueue(
+		async_print_access::enqueue(
 			async_print::get(), os, fl.loc,
 			vformat_to(fl.fmt, std::forward<Args>(args)...),
 			sync_state_ptr(promise->state));

@@ -9,9 +9,9 @@ namespace common {
 	export template <typename T>
 	class lazy_task;
 
-	// @brief executor 抽象特征：自定义 executor 提供同名成员函数，或特化 executor_traits。
-	//   约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
-	//   try_run_one() / stop_requested()。thread_pool 已内置特化。
+	// @brief executor 抽象特征：支持成员函数约定或 executor_traits 特化。
+	// 约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
+	// try_run_one() / stop_requested()；thread_pool 已内置特化。
 	export template <typename E>
 	struct executor_traits {
 		static std::size_t worker_count(E& e) noexcept { return e.worker_count(); }
@@ -180,8 +180,8 @@ namespace common {
 			}
 		}
 
-		// @brief worker 任务循环：动态抢 chunk，按 chunk 级计数；被抢占时跳过 work 但仍计数。
-		//   active_tasks 的生命周期由任务提交侧的 dispatch_active_holder 负责（执行/取消/拒绝各一次）。
+		// @brief worker 任务循环：动态抢 chunk 并按 chunk 计数。
+		// 被抢占时跳过 work 但仍计数；active_tasks 生命周期由 dispatch_active_holder 负责。
 		template <typename Work>
 		void dispatch_worker_body(std::shared_ptr<dispatch_context<Work>> ctx) noexcept {
 			for (;;) {
@@ -197,8 +197,8 @@ namespace common {
 			}
 		}
 
-		// @brief 分派任务存活计数：无论任务被执行、因执行器关闭被取消，还是被拒绝，
-		//   都恰好一次递减 active_tasks，避免被取消的任务让 dispatch 永久等待。
+		// @brief 分派任务存活计数：执行、取消或拒绝时恰好递减一次 active_tasks。
+		// 避免被取消的任务让 dispatch 永久等待。
 		template <typename Work>
 		struct dispatch_active_holder {
 			std::shared_ptr<dispatch_context<Work>> ctx;
@@ -396,9 +396,9 @@ namespace common {
 			}
 		}
 
-		// @brief 扁平 stop 控制：请求时直接作用于所有叶 source，避免随嵌套增长的递归转发链。
-		//   叶 source → 本 control token 的 stop_callback 也由 control 持有，
-		//   保证组合器临时对象析构后运行期 stop 传播不断链。
+		// @brief 扁平 stop 控制：请求直接作用于所有叶 source，转发深度恒为 1。
+		// 叶 source → 本 control token 的 stop_callback 也由 control 持有，
+		// 保证组合器临时对象析构后运行期 stop 传播不断链。
 		struct stop_control {
 			using stop_link = std::unique_ptr<std::stop_callback<std::move_only_function<void()>>>;
 
@@ -482,8 +482,8 @@ namespace common {
 		template <typename U>
 		lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> state);
 
-		// @brief 延迟动作侵入式节点：排队项全部内嵌在协程 promise / waiter 节点中，
-		//   延迟队列只保存头尾指针，恢复/投递/销毁/释放路径 100% 零堆分配且 noexcept。
+		// @brief 延迟动作侵入式节点：排队项内嵌在协程 promise / waiter 节点中。
+		// 延迟队列只保存头尾指针，恢复/投递/销毁/释放路径零堆分配且 noexcept。
 		struct deferred_resume_action {
 			deferred_resume_action* next{ nullptr };
 			std::coroutine_handle<> handle{};
@@ -519,8 +519,8 @@ namespace common {
 
 		struct sync_context;
 
-		// @brief 同步驱动上下文：保证同步 get() 链上的 then / 协调续体回到调用线程恢复。
-		//   无锁 MPSC 侵入式栈（节点内嵌于 promise / waiter）+ atomic::wait 唤醒；不分配堆内存。
+		// @brief 同步驱动上下文：让 get() 链上的续体回到调用线程恢复。
+		// 无锁 MPSC 侵入式栈（节点内嵌于 promise / waiter）+ atomic::wait 唤醒，不分配堆内存。
 		struct sync_post_node {
 			sync_post_node* next{ nullptr };
 			std::coroutine_handle<> handle{};
@@ -628,8 +628,8 @@ namespace common {
 			}
 		};
 
-		// @brief 异步等待节点：内嵌于 lazy_awaiter / async_event awaiter（随协程帧存活），
-		//   使用单原子 phase 握手（0=注册中, 1=已挂起, 2=已认领），无需堆分配与阻塞等待。
+		// @brief 异步等待节点：内嵌于 lazy_awaiter / async_event awaiter。
+		// 单原子 phase 握手（0=注册中, 1=已挂起, 2=已认领），无需堆分配与阻塞等待。
 		struct async_waiter_node {
 			std::coroutine_handle<> handle{};
 			sync_context* context{ nullptr };
@@ -639,8 +639,8 @@ namespace common {
 			deferred_resume_action resume_action;
 		};
 
-		// @brief 协程挂起后执行的动作（恢复/投递/销毁/释放），避免在 await_suspend 内重入，
-		//   并通过 trampoline 循环迭代恢复，消除深链递归占栈。
+		// @brief 协程挂起后执行的动作（恢复/投递/销毁/释放）。
+		// 避免在 await_suspend 内重入，并通过 trampoline 循环迭代恢复消除深链递归占栈。
 
 		struct trampoline_coro {
 			struct promise_type {
@@ -696,8 +696,7 @@ namespace common {
 					release_head = action->next;
 					action->next = nullptr;
 					if (action->owner) {
-						std::shared_ptr<void> released = std::move(*action->owner);
-						(void)released;
+						action->owner->reset();
 						action->owner = nullptr;
 					}
 				}
@@ -835,8 +834,8 @@ namespace common {
 			}
 		}
 
-		// @brief 迭代销毁协程帧：析构共享状态时若持有根帧，压入队列由本线程循环销毁，
-		//   避免深链析构递归占栈；延迟排空期间仅入队，交由外层循环在释放阶段之后处理。
+		// @brief 迭代销毁协程帧：根帧压入队列由本线程循环销毁，避免深链析构递归占栈。
+		// 延迟排空期间仅入队，交由外层循环在释放阶段之后处理。
 		template <typename Promise>
 		inline void destroy_coroutine_iteratively(std::coroutine_handle<Promise> handle) noexcept {
 			if (!handle) {
@@ -892,8 +891,7 @@ namespace common {
 						std::shared_ptr<void>* owner = action->owner;
 						action->owner = nullptr;
 						if (owner) {
-							std::shared_ptr<void> released = std::move(*owner);
-							(void)released;
+							owner->reset();
 						}
 					}
 					continue;
@@ -958,8 +956,8 @@ namespace common {
 			handle.resume();
 		}
 
-		// @brief 恢复等待者链表：先读齐 next/handle/context 再交换 phase 认领；
-		//   prev==0 表示挂起方尚未完成 await_suspend，由其自行 return parent 继续，不阻塞等待。
+		// @brief 恢复等待者链表：读齐 next/handle/context 后交换 phase 认领。
+		// prev==0 表示挂起方尚未完成 await_suspend，由其自行继续，不阻塞等待。
 		inline void resume_waiter_nodes(async_waiter_node* list) noexcept {
 			while (list) {
 				async_waiter_node* next = list->next;
@@ -1227,8 +1225,7 @@ namespace common {
 			return coro_task_awaiter<T>{ task.handle };
 		}
 
-		// @brief 任务共享状态：单原子状态字（idle/running/带等待链的 running/done）
-		//   + 缓存结果/异常 + 根协程帧 + 扁平 stop 控制。
+		// @brief 任务共享状态：单原子状态字 + 缓存结果/异常 + 根帧 + stop 控制。
 		template <typename T>
 		struct lazy_state {
 			static constexpr std::uintptr_t kIdle = 0;
@@ -1408,8 +1405,8 @@ namespace common {
 			flush_deferred_actions();
 		}
 
-		// @brief 等待任务完成；若当前线程属于线程池，等待期间协助执行队列任务，避免 worker 空等。
-		//   use_context 为 true 时消费同步上下文队列中的跨线程续体，并在当前（调用）线程恢复它们。
+		// @brief 等待任务完成；线程池 worker 在等待期间协助执行队列任务。
+		// use_context 为 true 时先在当前线程消费同步上下文队列中的跨线程续体。
 		template <typename State>
 		void wait_state_done(State& state, bool use_context = false) noexcept {
 			for (;;) {
@@ -1452,8 +1449,7 @@ namespace common {
 			}
 		}
 
-		// @brief 等待同步上下文进入静默：get() 返回前消费完所有跨线程投递的续体，
-		//   并等待所有仍持有该栈上上下文引用的协程帧/延迟动作完成最后一次访问。
+		// @brief 等待同步上下文静默：消费完跨线程续体并等待所有引用方释放。
 		inline void wait_context_quiescent(sync_context& context) noexcept {
 			for (;;) {
 				context.drain();
@@ -1673,8 +1669,8 @@ namespace common {
 		lazy_task<std::invoke_result_t<Fn&>> make_then_task_void(lazy_task<void> upstream, Fn fn);
 	}
 
-	// @brief 惰性任务：首次 get() 求值并缓存结果；拷贝共享同一内部状态。
-	//   then 链使用堆上协程帧 + 对称转移，任意深度调用栈保持 O(1)。
+	// @brief 惰性任务：首次 get() 求值并缓存结果，拷贝共享同一内部状态。
+	// then 链使用堆上协程帧 + 对称转移，任意深度调用栈保持 O(1)。
 	export template <typename T>
 	class lazy_task {
 	public:
@@ -1955,7 +1951,7 @@ namespace common {
 		scope_exit(Fn) -> scope_exit<Fn>;
 
 		// @brief 非 void 上游 + 非 void 结果：co_await 对称转移，不递归 get()。
-		//   以 optional 持有上游，无论正常还是异常退出都立即释放，使深链构造/析构均为 O(1) 栈。
+		// 以 optional 持有上游并在退出时立即释放，使深链构造/析构均为 O(1) 栈。
 		template <typename T, typename U, typename Fn>
 		coro_task<U> make_then_coro(std::optional<lazy_task<T>> upstream, Fn fn) {
 			scope_exit reset_upstream{ [&upstream]() noexcept { upstream.reset(); } };
@@ -2037,8 +2033,8 @@ namespace common {
 			return lazy_task_factory::make<T>(std::forward<Body>(body), std::move(control));
 		}
 
-		// @brief 组合多个上游 stop_token：叶 source 扁平收集，请求链深度恒为 1。
-		//   反向回调链由 control 自身持有，不随 combiner 析构断链。
+		// @brief 组合多个上游 stop_token：扁平收集叶 source，请求链深度恒为 1。
+		// 反向回调链由 control 自身持有，不随 combiner 析构断链。
 		struct stop_combiner {
 			std::shared_ptr<stop_control> control{ std::make_shared<stop_control>() };
 
@@ -2147,8 +2143,8 @@ namespace common {
 			return std::tuple_cat(take_result(std::get<Is>(boxes))...);
 		}
 
-		// @brief 组合子使用的线程池：worker 内复用当前池，否则使用共享默认池（不再起裸 std::thread）。
-		//   默认池至少 2 个 worker，避免 when_any / 并发组合子退化为单线程串行。
+		// @brief 组合子使用的线程池：worker 内复用当前池，否则使用共享默认池。
+		// 默认池至少 2 个 worker，避免 when_any 等组合子退化为单线程串行。
 		inline thread_pool& default_combinator_pool() {
 			auto min_workers = []() -> std::size_t {
 				const unsigned hc = std::thread::hardware_concurrency();
@@ -2336,7 +2332,7 @@ namespace common {
 				link = std::make_unique<std::stop_callback<std::move_only_function<void()>>>(
 					outer_token, std::move_only_function<void()>([inner_ctrl]() noexcept {
 						try {
-							(void)inner_ctrl->request();
+							inner_ctrl->request();
 						}
 						catch (...) {
 						}
@@ -2716,8 +2712,8 @@ namespace common {
 				combiner->control);
 		}
 
-		// @brief 提交工作；executor 拒绝时在当前线程内联执行（避免丢失完成信号）。
-		//   用共享可调用保证被提交路径消费后仍可回退执行；move-only 可调用避免复制语义。
+		// @brief 提交工作；executor 拒绝时在当前线程内联执行。
+		// 共享可调用保证提交后仍可回退执行，move-only 可调用避免复制语义。
 		template <typename E>
 		void submit_work_or_run(E& exec, std::move_only_function<void()> job) noexcept {
 			using traits = executor_traits<std::remove_cvref_t<E>>;
@@ -2737,8 +2733,8 @@ namespace common {
 			run();
 		}
 
-		// @brief 一次性异步驱动 lazy_task 根协程：仅抢占 idle -> running 后 resume 一次，
-		//   不阻塞调用 worker；若协程挂起则等待完成回调恢复。
+		// @brief 一次性异步驱动 lazy_task 根协程：抢占 idle -> running 后 resume 一次。
+		// 不阻塞调用 worker；若协程挂起，由完成回调继续驱动。
 		template <typename T>
 		void resume_task_root_once(const std::shared_ptr<lazy_state<T>>& state) noexcept {
 			if (!state || !state->handle) {
@@ -2851,8 +2847,8 @@ namespace common {
 			co_return;
 		}
 
-		// @brief when_all 协程协调器：异步启动全部子任务，折叠串行 co_await 收集结果/异常，
-		//   完成后立即释放子任务与结果子命令帧。
+		// @brief when_all 协程协调器：异步启动子任务并折叠 co_await 收集结果/异常。
+		// 完成后立即释放子任务与结果子命令帧。
 		template <typename ResultType, typename... Tasks>
 		coro_task<ResultType> when_all_coro(std::tuple<Tasks...> children) {
 			using Tuple = std::tuple<Tasks...>;
@@ -2968,8 +2964,8 @@ namespace common {
 				...);
 		}
 
-		// @brief when_any 协程协调器：启动每个子任务的异步观察协程，co_await 无帧信号门。
-		//   子任务已按值拷贝给 watcher，启动后立即释放协调器中的 children 元组。
+		// @brief when_any 协程协调器：启动子任务观察协程并 co_await 无帧信号门。
+		// 子任务已按值拷贝给 watcher，启动后立即释放 children 元组。
 		template <typename Result, typename... Tasks>
 		coro_task<Result> when_any_coro(std::tuple<Tasks...> children,
 			std::shared_ptr<stop_combiner> stop_info) {
@@ -3073,8 +3069,8 @@ namespace common {
 		return detail::make_quantifier_task<false>(std::move(adaptor), exec);
 	}
 
-	// @brief 并行等待全部任务；全部完成后按参数顺序返回 tuple（跳过 void）或 void。
-	//   任一 task 抛异常不取消其他 task，全部完成后重抛第一个异常；stop_token 合并所有上游。
+	// @brief 并行等待全部任务，按参数顺序返回 tuple（跳过 void）或 void。
+	// 子任务异常不取消其他任务，全部完成后重抛第一个；stop_token 合并所有上游。
 	export template <typename... Tasks>
 	auto when_all(Tasks&&... tasks) {
 		static_assert(sizeof...(Tasks) > 0, "when_all: at least one task is required");
@@ -3089,8 +3085,8 @@ namespace common {
 		return detail::make_when_all_coro<result_type>(std::move(children), std::move(stop_info));
 	}
 
-	// @brief 首个完成任务即返回；混合结果用 variant<monostate, ...>（槽位 0 固定 monostate）。
-	//   首个完成后自动 request_stop 其余子任务；异常由首个完成者传播。
+	// @brief 首个任务完成即返回，混合结果用 variant<monostate, ...>。
+	// 首个完成后自动 request_stop 其余子任务，异常由首个完成者传播。
 	export template <typename... Tasks>
 	auto when_any(Tasks&&... tasks) {
 		static_assert(sizeof...(Tasks) > 0, "when_any: at least one task is required");
@@ -3204,7 +3200,7 @@ namespace common {
 						task.get();
 					}
 					else {
-						(void)task.get();
+						task.get();
 					}
 				}
 				catch (...) {
@@ -3360,7 +3356,7 @@ void test_lazy_task_then_and_exceptions() {
 	});
 	bool caught = false;
 	try {
-		(void)after_fail.get();
+		after_fail.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3368,7 +3364,7 @@ void test_lazy_task_then_and_exceptions() {
 	aver::verify(caught && then_calls.load() == 0, "上游异常时 then 的 Fn 不执行");
 	caught = false;
 	try {
-		(void)after_fail.get();
+		after_fail.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3381,7 +3377,7 @@ void test_lazy_task_then_and_exceptions() {
 	});
 	bool then_threw = false;
 	try {
-		(void)after_throw.get();
+		after_throw.get();
 	}
 	catch (const std::logic_error&) {
 		then_threw = true;
@@ -3389,7 +3385,7 @@ void test_lazy_task_then_and_exceptions() {
 	aver::verify(then_threw, "then 的 Fn 抛异常经 get 重抛");
 	bool thrown_again = false;
 	try {
-		(void)after_throw.get();
+		after_throw.get();
 	}
 	catch (const std::logic_error&) {
 		thrown_again = true;
@@ -3724,7 +3720,7 @@ void test_when_all() {
 	auto failing_all = common::when_all(bad, after_bad);
 	bool caught = false;
 	try {
-		(void)failing_all.get();
+		failing_all.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3732,7 +3728,7 @@ void test_when_all() {
 	aver::verify(caught && other_done.load() == 1, "when_all 异常不短路，等待全部完成并重抛");
 	caught = false;
 	try {
-		(void)failing_all.get();
+		failing_all.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3876,7 +3872,7 @@ void test_when_any() {
 	auto failing_any = common::when_any(boom, sleeper);
 	bool caught = false;
 	try {
-		(void)failing_any.get();
+		failing_any.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3884,7 +3880,7 @@ void test_when_any() {
 	aver::verify(caught, "when_any 首个完成任务抛异常时重抛");
 	caught = false;
 	try {
-		(void)failing_any.get();
+		failing_any.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -3957,7 +3953,7 @@ void test_exception_safety() {
 	}) | predicate_pool;
 	bool pred_threw = false;
 	try {
-		(void)bad_all.get();
+		bad_all.get();
 	}
 	catch (const std::logic_error&) {
 		pred_threw = true;
@@ -4241,7 +4237,7 @@ void test_deep_then_chain() {
 	}
 	bool caught = false;
 	try {
-		(void)throwing.get();
+		throwing.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -4411,7 +4407,7 @@ void test_schedule_from_and_transfer() {
 	auto delivered_fail = common::schedule_from(failing, inline_exec);
 	bool caught = false;
 	try {
-		(void)delivered_fail.get();
+		delivered_fail.get();
 	}
 	catch (const std::runtime_error& error) {
 		caught = std::string(error.what()) == "schedule_from upstream";
@@ -4424,7 +4420,7 @@ void test_schedule_from_and_transfer() {
 	auto rejected = common::schedule_from(common::lazy_task<int>([] { return 1; }), stopped_exec);
 	bool rejected_ok = false;
 	try {
-		(void)rejected.get();
+		rejected.get();
 	}
 	catch (const std::runtime_error&) {
 		rejected_ok = true;
@@ -4468,7 +4464,7 @@ void test_schedule_from_and_transfer() {
 	}), pool);
 	bool transfer_caught = false;
 	try {
-		(void)transfer_fail.get();
+		transfer_fail.get();
 	}
 	catch (const std::runtime_error& error) {
 		transfer_caught = std::string(error.what()) == "transfer upstream";
@@ -4478,7 +4474,7 @@ void test_schedule_from_and_transfer() {
 	auto transfer_rejected = common::transfer(common::lazy_task<int>([] { return 1; }), stopped_exec);
 	bool transfer_rejected_ok = false;
 	try {
-		(void)transfer_rejected.get();
+		transfer_rejected.get();
 	}
 	catch (const std::runtime_error&) {
 		transfer_rejected_ok = true;
@@ -4700,7 +4696,7 @@ void test_split_and_bulk() {
 			}
 		}, pool);
 	try {
-		(void)bad_bulk.get();
+		bad_bulk.get();
 	}
 	catch (const std::runtime_error& error) {
 		bulk_threw = std::string(error.what()) == "bulk boom";
@@ -4770,7 +4766,7 @@ void test_co_await_async() {
 	aver::verify(fail_coro.done(), "co_await 异常任务后父协程完成");
 	bool caught = false;
 	try {
-		(void)fail_coro.result();
+		fail_coro.result();
 	}
 	catch (const std::runtime_error& error) {
 		caught = std::string(error.what()) == "await boom";

@@ -441,8 +441,8 @@ extern "C++" int main() {
 		auto dispatch_cost = [](int churn) {
 			Property<int> p(0);
 			for (int k = 0; k < churn; ++k) {
-				auto c = p.OnChanged([](const int&) {});
-				(void)c;  // Connection 析构 → Disconnect，但槽位不回收
+				// Connection 析构 → Disconnect，但槽位不回收
+				[[maybe_unused]] auto c = p.OnChanged([](const int&) {});
 			}
 			int hits = 0;
 			auto live = p.OnChanged([&hits](const int&) { ++hits; });

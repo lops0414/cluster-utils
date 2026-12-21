@@ -143,7 +143,7 @@ namespace common {
 		struct task_cancel_state {
 			struct root_stop_link {
 				mutable std::stop_source source;
-				void operator()() const noexcept { (void)source.request_stop(); }
+				void operator()() const noexcept { source.request_stop(); }
 			};
 
 			std::stop_source source;
@@ -163,11 +163,10 @@ namespace common {
 	}
 
 	// @brief 基于共享 mpmc_queue 的线程池：推出/窃取双调度路径。
-	//   句柄与运行状态分离：worker 线程只捕获 core 的 shared_ptr，不依赖 thread_pool 句柄存活。
-	//   即使最后一个 shared_ptr<thread_pool> 在池自身 worker 上释放（例如任务闭包捕获了
-	//   shared_ptr<thread_pool>），~thread_pool() 也只发出停止信号并立即返回；core 由 worker
-	//   入口的 shared_ptr 保活，最后退出的 worker 在 ~core() 中回收其余线程（分离自身），
-	//   不会再出现"在自身 worker 上 join 自己"的 resource_deadlock_would_occur / terminate。
+	// 句柄与运行状态分离：worker 只捕获 core 的 shared_ptr，不依赖 thread_pool 句柄存活。
+	// 即使最后一个 shared_ptr<thread_pool> 在池自身 worker 上释放（如任务闭包捕获），
+	// ~thread_pool() 也只发出停止信号并立即返回；最后退出的 worker 在 ~core() 中回收其余线程，
+	// 避免在自身 worker 上 join 自己导致 resource_deadlock_would_occur。
 	export class thread_pool {
 	public:
 		using task_type = thread_pool_detail::task;
@@ -189,8 +188,8 @@ namespace common {
 			drain_pending,
 		};
 
-		// @brief 单任务取消句柄：request_stop() 触发该任务的 stop_token，任务协作退出；
-		//   池级 request_stop()/shutdown() 也会联动触发，且回调随任务存活自动解绑。
+		// @brief 单任务取消句柄：触发该任务的 stop_token，并随池级停止联动。
+		// 联动回调随任务存活自动解绑。
 		class cancel_handle {
 		public:
 			cancel_handle() noexcept = default;
@@ -292,15 +291,14 @@ namespace common {
 					std::forward<F>(f), std::forward<Args>(args)...);
 			}
 
-			// @brief 以指定停止令牌提交任务；keep_alive 用于让单任务取消状态的联动回调存活到任务结束。
+			// @brief 以指定停止令牌提交任务；keep_alive 用于让联动回调存活到任务结束。
 			template <typename F, typename... Args>
 				requires thread_pool_detail::any_invocable<F, Args...>
-			[[nodiscard]] auto submit_as(std::stop_token token, std::shared_ptr<void> keep_alive,
+			[[nodiscard]] auto submit_as([[maybe_unused]] std::stop_token token,
+				[[maybe_unused]] std::shared_ptr<void> keep_alive,
 				F&& f, Args&&... args)
 				-> std::future<thread_pool_detail::task_result_t<F, Args...>> {
 				using R = thread_pool_detail::task_result_t<F, Args...>;
-				(void)token;
-				(void)keep_alive;
 				if (!accepting_.load(std::memory_order_acquire)) {
 					throw std::runtime_error("thread_pool: submit() after shutdown");
 				}
@@ -313,7 +311,6 @@ namespace common {
 							p = std::move(promise),
 							token = std::move(token),
 							keep = std::move(keep_alive)]() mutable {
-								(void)keep;
 								try {
 									if constexpr (std::is_void_v<R>) {
 										std::invoke(std::move(call), token, std::move(captured)...);
@@ -327,6 +324,7 @@ namespace common {
 									p.set_exception(std::current_exception());
 									throw;
 								}
+								keep.reset();
 							});
 					}
 					else {
@@ -671,7 +669,7 @@ namespace common {
 			bool request_stop() noexcept {
 				accepting_.store(false, std::memory_order_release);
 				const bool was_stopped = stop_.exchange(true, std::memory_order_acq_rel);
-				(void)stop_source_.request_stop();
+				stop_source_.request_stop();
 				if (!was_stopped) {
 					stop_.notify_all();
 					completed_.notify_all();
@@ -836,8 +834,8 @@ namespace common {
 			return state == nullptr ? nullptr : state->owner_.load(std::memory_order_acquire);
 		}
 
-		// @brief 请求整池协作停止：拒绝新任务、取消排队任务、触发运行中任务的 stop_token；不阻塞等待。
-		//   任务通过注入的 stop_token（或 submit_cancellable 的句柄令牌）协作退出后，可用 wait_for_idle() 等待完成。
+		// @brief 请求整池协作停止：拒绝新任务、取消排队任务、触发在跑任务令牌，不阻塞等待。
+		// 任务通过注入的 stop_token 协作退出后，可用 wait_for_idle() 等待完成。
 		bool request_stop() noexcept {
 			return core_->request_stop();
 		}
@@ -1011,7 +1009,7 @@ void test_thread_pool_exception_continue() {
 	auto bad = pool.submit([]() -> int { throw std::runtime_error("boom"); });
 	bool caught = false;
 	try {
-		(void)bad.get();
+		bad.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -1033,7 +1031,7 @@ void test_thread_pool_exception_stop() {
 	auto bad = pool.submit([]() -> int { throw std::runtime_error("stop"); });
 	bool caught = false;
 	try {
-		(void)bad.get();
+		bad.get();
 	}
 	catch (const std::runtime_error&) {
 		caught = true;
@@ -1079,7 +1077,7 @@ void test_thread_pool_shutdown_cancel_pending() {
 	for (auto& f : pending) {
 		bool broken = false;
 		try {
-			(void)f.get();
+			f.get();
 		}
 		catch (const std::future_error& error) {
 			broken = error.code() == std::future_errc::broken_promise;
@@ -1088,7 +1086,7 @@ void test_thread_pool_shutdown_cancel_pending() {
 	}
 	bool submit_after_shutdown_threw = false;
 	try {
-		(void)pool.submit([] {});
+		[[maybe_unused]] auto rejected = pool.submit([] {});
 	}
 	catch (const std::runtime_error&) {
 		submit_after_shutdown_threw = true;
@@ -1195,7 +1193,7 @@ void test_thread_pool_request_stop_cooperative() {
 	aver::verify(running.get() == 7, "在跑任务通过 stop_token 协作退出并正常完成");
 	bool pending_broken = false;
 	try {
-		(void)pending.get();
+		pending.get();
 	}
 	catch (const std::future_error& error) {
 		pending_broken = error.code() == std::future_errc::broken_promise;

@@ -58,8 +58,8 @@ namespace common {
 		}
 	}
 
-	// @brief 16 字节原子的后端选择与平台原语：通道差异只在这里用一小段 #if 收口，
-	//   atomic16 本体用 if constexpr 分派。
+	// @brief 16 字节原子的后端选择与平台原语。
+	// 平台差异只在 #if 中收口，atomic16 本体用 if constexpr 分派。
 	namespace atomic16_detail {
 
 		enum class backend_kind {
@@ -95,7 +95,7 @@ namespace common {
 		// CAS 读回同一值，要求存储位于可写内存（value_ 为 mutable）。
 		inline raw128 msvc_load_raw(raw128& v) noexcept {
 			long long comparand[2]{ 0, 0 };
-			(void)::_InterlockedCompareExchange128(
+			::_InterlockedCompareExchange128(
 				reinterpret_cast<volatile long long*>(&v), 0, 0, comparand);
 			raw128 out{};
 			std::memcpy(&out, comparand, sizeof(out));
@@ -113,7 +113,7 @@ namespace common {
 			return exchanged;
 		}
 #else
-		// 占位：非 MSVC 通道的 if constexpr 分支不会被实例化，仅保证名字可查。
+		// 非 MSVC 后端占位：if constexpr 不会实例化，仅保证名字可查。
 		inline raw128 msvc_load_raw(raw128&) noexcept { return raw128{}; }
 		inline bool msvc_cas_raw(raw128&, raw128&, raw128) noexcept { return false; }
 #endif
@@ -141,22 +141,20 @@ namespace common {
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__SIZEOF_INT128__)
 		// AArch64 通道：__atomic_* 在 LSE 下生成 casp，基线 ARMv8 生成 ldaxp/stlxp 循环；
 		// 内存序直接取 std::memory_order 的枚举值（与 GCC/Clang 的 __ATOMIC_* 编号一致）。
-		inline raw128 builtin_load_raw(raw128& v, int order) noexcept {
+		inline raw128 builtin_load_raw(raw128& v, [[maybe_unused]] int order) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
 			// GCC AArch64：__atomic_load_n(16B) 会落到 libatomic 的 __atomic_load_16，
 			// 与 CAS 走的 helper/casp 通道不一致。这里用 CAS 读回同一值（同 MSVC / GCC x64）。
-			(void)order;
 			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
 			return __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
 #else
 			return __atomic_load_n(&v, order);
 #endif
 		}
-		inline void builtin_store_raw(raw128& v, raw128 desired, int order) noexcept {
+		inline void builtin_store_raw(raw128& v, raw128 desired, [[maybe_unused]] int order) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
 			// GCC AArch64：__atomic_store_n(16B) 同样落到 libatomic；走 CAS 循环保持
 			// load/store/CAS 三条操作共用同一条无锁 CAS 通道。
-			(void)order;
 			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
 			raw128 expected = __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
 			while (!__sync_bool_compare_and_swap(ptr, expected, desired)) {
@@ -234,16 +232,19 @@ namespace common {
 	}
 
 
-	// @brief 16 字节原子的统一跨平台封装：MSVC intrinsic / GCC __sync / AArch64 __atomic / std::atomic_ref
-	//   四条通道在编译期选定，方法体内只用 if constexpr 分派，不再按宏切整段类定义；
-	//   底层由 atomic16_detail 的 raw128（__int128 或 {long long lo, hi}）承载，T 与 raw128
-	//   之间用 std::bit_cast 互转。注意：CAS 读回式 load() 要求存储位于可写内存（不能是只读段）。
+	// @brief atomic16 的类型约束：16 字节、16 字节对齐且 trivially copyable。
 	export template <typename T>
-	class atomic16 {
-		static_assert(sizeof(T) == 16, "atomic16 只接受 16 字节类型");
-		static_assert(alignof(T) == 16, "atomic16 要求 16 字节对齐");
-		static_assert(std::is_trivially_copyable_v<T>, "atomic16 要求 trivially copyable");
+	concept atomic16_compatible =
+		sizeof(T) == 16 &&
+		alignof(T) == 16 &&
+		std::is_trivially_copyable_v<T>;
 
+	// @brief 16 字节原子的跨平台统一封装。
+	// 后端在编译期从 MSVC intrinsic / GCC __sync / AArch64 __atomic / std::atomic_ref 中选定，
+	// 方法体只用 if constexpr 分派；底层经 raw128 与 T 用 std::bit_cast 互转。
+	// 注意：CAS 读回式 load() 要求存储位于可写内存（不能是只读段）。
+	export template <atomic16_compatible T>
+	class atomic16 {
 		using kind = atomic16_detail::backend_kind;
 		using raw = atomic16_detail::raw128;
 
@@ -1101,6 +1102,8 @@ using namespace detail;
 
 // @brief atomic16 装载、存储、强/弱 CAS 与编译期无锁属性。
 void test_atomic16_basic() {
+	static_assert(common::atomic16_compatible<pair16>, "pair16 满足 atomic16 约束");
+	static_assert(!common::atomic16_compatible<int>, "int 不满足 atomic16 约束");
 	common::atomic16<pair16> atom{};
 	aver::verify(sizeof(pair16) == 16 && alignof(pair16) == 16, "pair16 尺寸与对齐");
 	static_assert(sizeof(common::atomic16<pair16>) == 16, "atomic16 尺寸保持 16 字节");

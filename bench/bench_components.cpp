@@ -108,10 +108,9 @@ void property_section() {
 	}
 	{
 		Property<int> p(0);
-		for (int k = 0; k < 512; ++k) { auto c = p.OnChanged([](const int&) {}); (void)c; }
+		for (int k = 0; k < 512; ++k) { [[maybe_unused]] auto c = p.OnChanged([](const int&) {}); }
 		int hits = 0;
-		auto live = p.OnChanged([&hits](const int&) { ++hits; });
-		(void)live;
+		[[maybe_unused]] auto live = p.OnChanged([&hits](const int&) { ++hits; });
 		t.add("churn=512 后派发 1 次", timeit(300000, 5, [&](std::size_t n) {
 			for (std::size_t i = 0; i < n; ++i) { p = int(i * 2 + 1); }
 			keep(hits);
@@ -230,7 +229,7 @@ void concurrency_section() {
 		thread_pool pool;
 		constexpr std::size_t N = 20000;
 		t.add("thread_pool submit + wait_for_idle（空任务/个）", timeit(N, 5, [&](std::size_t n) {
-			for (std::size_t i = 0; i < n; ++i) { (void)pool.submit([] {}); }
+			for (std::size_t i = 0; i < n; ++i) { [[maybe_unused]] auto submitted = pool.submit([] {}); }
 			pool.wait_for_idle();
 		}), "硬件线程数");
 	}
@@ -295,14 +294,13 @@ void timer_section() {
 		std::atomic<bool> done{ false };
 		auto t0 = bu::Clock::now();
 		auto tp = t0 + delay;
-		auto handle = timer.setTimeout([&] {
+		[[maybe_unused]] auto handle = timer.setTimeout([&] {
 			fired.store(bu::Clock::now(), std::memory_order_release);
 			done.store(true, std::memory_order_release);
 		}, delay);
 		while (!done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
 		const double late_us = std::chrono::duration<double, std::micro>(fired.load() - tp).count();
 		std::cout << std::format("setTimeout(30 ms) 实际触发相对目标 : {:+.1} us\n", late_us);
-		(void)handle;
 	}
 
 	{

@@ -1237,9 +1237,8 @@ namespace common {
 			if (node == nullptr) {
 				return;
 			}
-			// 归还节点前释放旧值占用的动态缓冲，避免大对象内存滞留。
-			T released = std::exchange(node->value, T{});
-			(void)released;
+			// 归还节点前释放旧值与动态缓冲，避免大对象内存滞留。
+			std::exchange(node->value, T{});
 			if (t_snapshotPoolDestroyed) {
 				g_snapshotNodesAlive<T>.fetch_sub(1, std::memory_order_relaxed);
 				delete node;
@@ -1529,7 +1528,7 @@ namespace common {
 		using WriteInterceptor = std::function<bool(const T&)>;
 		using Slot = std::conditional_t<kAtomicValueSlot<T>, AtomicValueSlot<T>, SnapshotValueSlot<T>>;
 
-		// 兼容旧调试计数：前 8 个订阅不增加堆分配计数，并不代表有内联槽或订阅上限。
+		// @brief 统计口径分界：前 8 个订阅计入 InlineChangedCount 且不记堆分配。
 		static constexpr std::size_t kInlineChangedSlots = 8;
 
 		Property() = default;
@@ -2865,13 +2864,12 @@ void test_changed_involve_and_touch() {
 	aver::verify(sync_hits == 1, "值未变化不触发 ChangedInvolve");
 
 	int dirty_hits = 0;
-	auto token = p.AddOnDirty([&dirty_hits] { ++dirty_hits; });
+	[[maybe_unused]] auto token = p.AddOnDirty([&dirty_hits] { ++dirty_hits; });
 	p.Touch();
 	aver::verify(dirty_hits == 1, "Touch 强制触发 onDirty");
-	(void)token;
 }
 
-// @brief 订阅：连接、断开、重复断开、Connection 比 Property 活得久。
+// @brief 订阅：连接、断开、重复断开的生命周期行为。
 void test_subscription_lifecycle() {
 	common::Property<int> p(0);
 	int hits = 0;
@@ -3231,7 +3229,7 @@ void test_concurrent_registry_creation() {
 			while (!go.load(std::memory_order_acquire)) {
 				std::this_thread::yield();
 			}
-			connections[index] = p.OnChanged([index](const int&) { (void)index; });
+			connections[index] = p.OnChanged([](const int&) {});
 		});
 	}
 	go.store(true, std::memory_order_release);
@@ -3343,7 +3341,7 @@ void test_cross_thread_commit_on_host() {
 		++hits;
 		last = value;
 	});
-	auto dirty_token = p.AddOnDirty([&dirty] { ++dirty; });
+	[[maybe_unused]] auto dirty_token = p.AddOnDirty([&dirty] { ++dirty; });
 	host.on_host_thread = false;
 	p = 9;
 	aver::verify(p.ForeignWriterSeen(), "跨线程写入置位 ForeignWriterSeen");
@@ -3358,7 +3356,6 @@ void test_cross_thread_commit_on_host() {
 	host.on_host_thread = true;
 	aver::verify(!p.CommitPending() && hits == 1 && dirty == 1,
 		"提交与已提交值相同的跨线程写入不再通知");
-	(void)dirty_token;
 }
 
 // @brief PropertyCallback 只接受 nothrow move constructible 的回调类型。

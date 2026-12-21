@@ -15,7 +15,7 @@ namespace bu {
 
 	using Clock = std::chrono::steady_clock;
 
-	// 防优化：把值汇进一个非原子的进程级累加器。放在循环外调用，不进入测量区。
+	// @brief 防优化汇点：把值累加到进程级非原子累加器，循环外调用。
 	inline std::uint64_t& Sink() noexcept {
 		static std::uint64_t sink = 0;
 		return sink;
@@ -34,7 +34,7 @@ namespace bu {
 		}
 	}
 
-	// 一次测量的结果：只保留「最好一次」的 ns/op（噪声最小）。
+	// @brief 一次测量结果：只保留最好一次的 ns/op。
 	struct sample {
 		double ns = 0.0;
 
@@ -43,8 +43,8 @@ namespace bu {
 		}
 	};
 
-	// timeit(iters, repeats, fn)：fn(std::size_t n) 把同一件事做 n 次。
-	// 一次预热 + repeats 次测量，取最小值。
+	// @brief 计时框架：fn(n) 做同一件事 n 次，取重复测量中的最小值。
+	// 一次预热 + repeats 次测量。
 	template <class Fn>
 	sample timeit(std::size_t iters, int repeats, Fn&& fn) {
 		const std::size_t warm = iters / 8 + 1;
@@ -64,7 +64,7 @@ namespace bu {
 		return sample{ best };
 	}
 
-	// 对齐打印一张表：`case  ns/op  Mops/s  note`
+	// @brief 对齐打印表格：`case  ns/op  Mops/s  note`。
 	class table {
 	public:
 		explicit table(const char* title) : title_(title) {}
@@ -82,8 +82,7 @@ namespace bu {
 		}
 
 	private:
-		// 名字存 std::string：调用点常用栈上的 char[96] 拼名字，
-		// 存裸指针会在 add 之后立刻悬垂（第一版就踩了，五行同名）。
+		// 名字存 std::string：调用点常用栈上缓冲区拼名字，存裸指针会悬垂。
 		struct row {
 			std::string name;
 			sample value;
@@ -94,13 +93,13 @@ namespace bu {
 		std::vector<row> rows_;
 	};
 
-	// Windows 控制台按 UTF-8 输出，中文列名不至于变问号。
+	// @brief 把 Windows 控制台切到 UTF-8，避免中文列名乱码。
 	inline void init_console() {
 #if defined(_WIN32)
 		::SetConsoleOutputCP(CP_UTF8);
 #endif
-		// 不碰 C 的 stdout：import std 不提供它，且 include <cstdio> 会触发
-		// GCC 15 的 std 模块 ICE（c++/124477）。表格按轮次打印，退出时统一 flush。
+		// 不碰 C 的 stdout：import std 不提供它，include <cstdio> 会触发
+		// GCC 15 的 std 模块 ICE（c++/124477）；表格按轮次打印，退出时统一 flush。
 	}
 
 }  // namespace bu

@@ -7,6 +7,17 @@
 - 需要底层能力（`mpmc_queue`、`atomic16`、`Property` 等）时直接 `import` 提供该能力的模块；缺能力就扩展原模块，而不是复制实现。
 - 发现重复轮子时先收敛为唯一实现，再迁移全部调用点，最后删除旧副本。
 
+## 注释规范
+
+- 实体说明（类型、成员、函数、枚举、测试入口）统一写 `// @brief 单行简短描述`：`@brief` 必须单行、简短、直接说明职责，禁止换行续写或把长段实现细节塞进 `@brief`。
+- 需要补充设计原因、约束或平台差异时，在 `@brief` 之后或就近代码处另起普通 `//` 注释；不要写与代码字面重复的冗余注释，也不要保留过时、残缺或与实现不一致的描述。
+- 测试函数同样用单行 `// @brief` 概括覆盖点，子场景说明用普通 `//` 注释。
+
+## 代码书写
+
+- 禁止用裸 `(void)expr;` 消音：无副作用返回值的调用直接调用；忽略 `[[nodiscard]]` 结果用 `[[maybe_unused]] auto name = ...;`；未使用参数标 `[[maybe_unused]]`；需靠析构即时释放的对象直接用 `reset()` 或作用域临时量。
+- 编译期类型约束优先用 `concept`（如 `atomic16_compatible`）写在模板参数约束上，不使用类内 `static_assert` 代替约束。
+
 ## 模块分层与依赖
 
 - 依赖方向单向、禁止成环：`utils.aver ← utils.primitives ← utils.property ← utils.concurrency`；`utils.console` 依赖 `utils.property` / `utils.concurrency` / `utils.aver`，`utils.timer` 依赖 `utils.console`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。

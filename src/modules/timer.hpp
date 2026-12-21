@@ -212,7 +212,7 @@ public:
 		const auto set_resolution = zw_set_timer_resolution();
 		if (set_resolution) {
 			ULONG current = 0;
-			(void)set_resolution(resolution_100ns_, FALSE, &current);
+			set_resolution(resolution_100ns_, FALSE, &current);
 		}
 	}
 
@@ -270,14 +270,14 @@ public:
 
 	~timer_tuning_guard() noexcept {
 		if (throttling_changed_) {
-			(void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+			SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
 				&old_throttling_, sizeof(old_throttling_));
 		}
 		if (priority_changed_) {
-			(void)SetThreadPriority(GetCurrentThread(), old_priority_);
+			SetThreadPriority(GetCurrentThread(), old_priority_);
 		}
 		if (affinity_changed_) {
-			(void)SetThreadAffinityMask(GetCurrentThread(), old_affinity_mask_);
+			SetThreadAffinityMask(GetCurrentThread(), old_affinity_mask_);
 		}
 	}
 
@@ -442,7 +442,7 @@ public:
 			});
 	}
 
-	// @brief 默认构造：使用默认初始化并关闭彩色日志。
+	// @brief 默认构造：空初始化回调，并关闭彩色日志。
 	ThreadTimer() : ThreadTimer([]() {}) { utils::log().cout_color = ""; }
 
 	~ThreadTimer() {
