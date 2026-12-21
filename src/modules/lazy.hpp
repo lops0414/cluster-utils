@@ -32,7 +32,7 @@ namespace common {
 				if (pool.stop_requested()) {
 					return false;
 				}
-				pool.post(std::move(work));
+				pool.enqueue(std::move(work));
 				return true;
 			}
 			catch (...) {

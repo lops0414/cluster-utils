@@ -17,6 +17,7 @@
 
 - 禁止用裸 `(void)expr;` 消音：无副作用返回值的调用直接调用；忽略 `[[nodiscard]]` 结果用 `[[maybe_unused]] auto name = ...;`；未使用参数标 `[[maybe_unused]]`；需靠析构即时释放的对象直接用 `reset()` 或作用域临时量。
 - 编译期类型约束优先用 `concept`（如 `atomic16_compatible`）写在模板参数约束上，不使用类内 `static_assert` 代替约束。
+- 无结果投递接口统一命名 `enqueue`（不再使用与 C++ 新标准预备关键字冲突的 `post`），并用 `requires void_task<F>` 强制任务返回类型为 `void`（支持可选 `std::stop_token` 首参）；调度双路径 `pop()` / `pop_tail()` 的计数需有独立回归测试。
 
 ## 模块分层与依赖
 

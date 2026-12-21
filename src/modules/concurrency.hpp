@@ -133,6 +133,21 @@ namespace common {
 		template <typename F, typename... Args>
 		concept any_invocable = plain_invocable<F, Args...> || stop_invocable<F, Args...>;
 
+		// @brief 无结果任务的返回类型约束：必须返回 void（可选 std::stop_token 首参）。
+		template <typename F>
+		concept void_stop_invocable = requires(F& f) {
+			{ std::invoke(f, std::declval<std::stop_token>()) } -> std::same_as<void>;
+		};
+
+		template <typename F>
+		concept void_plain_invocable = requires(F& f) {
+			{ std::invoke(f) } -> std::same_as<void>;
+		};
+
+		template <typename F>
+		concept void_task = void_stop_invocable<F>
+			|| (!stop_invocable<F> && void_plain_invocable<F>);
+
 		template <typename F, typename... Args>
 		using task_result_t = typename std::conditional_t<
 			stop_invocable<F, Args...>,
@@ -361,12 +376,12 @@ namespace common {
 				return future;
 			}
 
-			// @brief 投递无结果任务（不创建 future/promise），供执行器适配层使用。
+			// @brief 投递无结果任务（不创建 future/promise），任务必须返回 void。
 			template <typename F>
-				requires thread_pool_detail::any_invocable<F>
-			void post(F&& f) {
+				requires thread_pool_detail::void_task<F>
+			void enqueue(F&& f) {
 				if (!accepting_.load(std::memory_order_acquire)) {
-					throw std::runtime_error("thread_pool: post() after shutdown");
+					throw std::runtime_error("thread_pool: enqueue() after shutdown");
 				}
 				task_type wrapped = [&]() -> task_type {
 					if constexpr (thread_pool_detail::stop_invocable<F>) {
@@ -802,11 +817,11 @@ namespace common {
 			return { std::move(future), cancel_handle{ std::move(state) } };
 		}
 
-		// @brief 投递无结果任务（不创建 future/promise），供执行器适配层使用。
+		// @brief 投递无结果任务（不创建 future/promise），任务必须返回 void。
 		template <typename F>
-			requires thread_pool_detail::any_invocable<F>
-		void post(F&& f) {
-			core_->post(std::forward<F>(f));
+			requires thread_pool_detail::void_task<F>
+		void enqueue(F&& f) {
+			core_->enqueue(std::forward<F>(f));
 		}
 
 		// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
@@ -906,7 +921,7 @@ void test_thread_pool_basic() {
 	const auto stats = pool.snapshot();
 	aver::verify(stats.submitted == 2 && stats.completed == 2, "快照 submitted/completed 精确");
 	aver::verify(stats.thread_count == 2, "快照 thread_count 等于构造线程数");
-	aver::verify(stats.dequeued + stats.stolen == 2, "任务通过 peek/pop 两条路径之一执行");
+	aver::verify(stats.dequeued + stats.stolen == 2, "任务通过 pop()/pop_tail() 两条路径之一执行");
 	aver::verify(pool.get_exception_policy() == common::thread_pool::exception_policy::stop_pool,
 		"默认异常策略为 stop_pool");
 	aver::verify(!pool.stop_requested(), "正常运行时未请求停止");
@@ -1140,7 +1155,7 @@ void test_thread_pool_raii_node_reclaim() {
 	}
 }
 
-// @brief 任务可接受 std::stop_token 首参时自动注入（submit / post）。
+// @brief 任务可接受 std::stop_token 首参时自动注入（submit / enqueue）。
 void test_thread_pool_stop_token_injection() {
 	common::thread_pool pool(2);
 	auto value = pool.submit([](std::stop_token st, int a, int b) {
@@ -1155,12 +1170,12 @@ void test_thread_pool_stop_token_injection() {
 	void_future.get();
 	aver::verify(void_token_ok.load(std::memory_order_acquire), "submit void 任务同样注入有效 stop_token");
 
-	std::atomic<bool> post_token_ok{ false };
-	pool.post([&post_token_ok](std::stop_token st) {
-		post_token_ok.store(st.stop_possible() && !st.stop_requested(), std::memory_order_release);
+	std::atomic<bool> enqueue_token_ok{ false };
+	pool.enqueue([&enqueue_token_ok](std::stop_token st) {
+		enqueue_token_ok.store(st.stop_possible() && !st.stop_requested(), std::memory_order_release);
 		});
 	pool.wait_for_idle();
-	aver::verify(post_token_ok.load(std::memory_order_acquire), "post 任务同样注入有效 stop_token");
+	aver::verify(enqueue_token_ok.load(std::memory_order_acquire), "enqueue 任务同样注入有效 stop_token");
 
 	auto plain = pool.submit([] { return 5; });
 	aver::verify(plain.get() == 5, "不接受 stop_token 的任务保持原有调用方式");
@@ -1280,6 +1295,63 @@ void test_thread_pool_cancel_individual() {
 	aver::verify(linked.get() == 2, "池级停止下可取消任务协作退出");
 }
 
+// @brief enqueue 约束：仅接受返回 void 的任务（含 stop_token 首参形式）。
+void test_thread_pool_enqueue_void_only() {
+	struct void_plain { void operator()() const {} };
+	struct nonvoid_plain { int operator()() const { return 1; } };
+	struct void_stop { void operator()(std::stop_token) const {} };
+	struct nonvoid_stop { int operator()(std::stop_token) const { return 1; } };
+	static_assert(common::thread_pool_detail::void_task<void_plain>, "void 任务应满足 enqueue 约束");
+	static_assert(!common::thread_pool_detail::void_task<nonvoid_plain>, "返回 int 的任务不得进入 enqueue");
+	static_assert(common::thread_pool_detail::void_task<void_stop>, "带 stop_token 的 void 任务满足约束");
+	static_assert(!common::thread_pool_detail::void_task<nonvoid_stop>, "带 stop_token 的非 void 任务不得进入 enqueue");
+
+	common::thread_pool pool(1);
+	std::atomic<int> ran{ 0 };
+	pool.enqueue([&ran] { ran.fetch_add(1, std::memory_order_relaxed); });
+	pool.enqueue([&ran](std::stop_token st) {
+		if (st.stop_possible()) ran.fetch_add(1, std::memory_order_relaxed);
+		});
+	pool.wait_for_idle();
+	aver::verify(ran.load(std::memory_order_acquire) == 2, "enqueue 执行 void 任务并注入 stop_token");
+}
+
+// @brief 活跃循环路径：阻塞任务结束后，后续任务走 FIFO 的 pop() 推出。
+void test_thread_pool_active_loop_pop_path() {
+	common::thread_pool pool(1);
+	pool.wait_until_workers_sleeping();
+	std::atomic<bool> started{ false };
+	std::atomic<bool> release{ false };
+	auto blocker = pool.submit([&started, &release] {
+		started.store(true, std::memory_order_release);
+		while (!release.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		});
+	while (!started.load(std::memory_order_acquire)) {
+		std::this_thread::yield();
+	}
+	auto queued = pool.submit([] { return 5; });
+	release.store(true, std::memory_order_release);
+	blocker.get();
+	aver::verify(queued.get() == 5, "阻塞结束后新任务正常执行");
+	pool.wait_for_idle();
+	const auto stats = pool.snapshot();
+	aver::verify(stats.stolen == 1, "休眠唤醒后的阻塞任务走 pop_tail() 计入 stolen");
+	aver::verify(stats.dequeued == 1, "活跃循环中的后续任务走 pop() 计入 dequeued");
+}
+
+// @brief 等待唤醒路径：休眠 worker 被新任务唤醒后首步走 pop_tail() 窃取。
+void test_thread_pool_wake_steal_path() {
+	common::thread_pool pool(1);
+	pool.wait_until_workers_sleeping();
+	auto value = pool.submit([] { return 9; });
+	aver::verify(value.get() == 9, "休眠 worker 唤醒后执行任务");
+	pool.wait_for_idle();
+	const auto stats = pool.snapshot();
+	aver::verify(stats.stolen == 1 && stats.dequeued == 0, "休眠唤醒后首任务走 pop_tail() 窃取路径");
+}
+
 // @brief concurrency 模块自测入口。
 export void run() {
 	test_thread_pool_basic();
@@ -1291,6 +1363,9 @@ export void run() {
 	test_thread_pool_shutdown_drain_pending();
 	test_thread_pool_raii_node_reclaim();
 	test_thread_pool_stop_token_injection();
+	test_thread_pool_enqueue_void_only();
+	test_thread_pool_active_loop_pop_path();
+	test_thread_pool_wake_steal_path();
 	test_thread_pool_request_stop_cooperative();
 	test_thread_pool_shutdown_cancels_running();
 	test_thread_pool_cancel_individual();
