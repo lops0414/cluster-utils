@@ -342,6 +342,8 @@ namespace common {
 	};
 
 	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
+	// 内存序：发布/领取用 release/acquire，可能触发删除的引用计数递减用 acq_rel，
+	// 纯自增用 relaxed，仅用于重试判定的 CAS 失败分支用 relaxed。
 	export template <typename T>
 	class mpmc_queue {
 	private:
@@ -408,7 +410,7 @@ namespace common {
 					--new_counter.internal_count;
 				} while (!count.compare_exchange_strong(
 					old_counter, new_counter,
-					std::memory_order_seq_cst, std::memory_order_seq_cst));
+					std::memory_order_acq_rel, std::memory_order_relaxed));
 				if (!new_counter.internal_count && !new_counter.external_counters) {
 					if constexpr (!queue_detail::keep_nodes) delete this;
 				}
@@ -431,7 +433,7 @@ namespace common {
 				++new_counter.external_count;
 			} while (!counter.compare_exchange_strong(
 				old_counter, new_counter,
-				std::memory_order_seq_cst, std::memory_order_seq_cst));
+				std::memory_order_acquire, std::memory_order_relaxed));
 			old_counter.external_count = new_counter.external_count;
 		}
 
@@ -446,7 +448,7 @@ namespace common {
 				new_counter.internal_count += count_increase;
 			} while (!ptr->count.compare_exchange_strong(
 				old_counter, new_counter,
-				std::memory_order_seq_cst, std::memory_order_seq_cst));
+				std::memory_order_acq_rel, std::memory_order_relaxed));
 			if (!new_counter.internal_count && !new_counter.external_counters) {
 				if constexpr (!queue_detail::keep_nodes) delete ptr;
 			}
@@ -460,7 +462,7 @@ namespace common {
 				++new_counter.external_counters;
 			} while (!n->count.compare_exchange_strong(
 				old_counter, new_counter,
-				std::memory_order_seq_cst, std::memory_order_seq_cst));
+				std::memory_order_relaxed, std::memory_order_relaxed));
 		}
 
 		static void remove_external_counter_ref(node* n) noexcept {
@@ -471,7 +473,7 @@ namespace common {
 				--new_counter.external_counters;
 			} while (!n->count.compare_exchange_strong(
 				old_counter, new_counter,
-				std::memory_order_seq_cst, std::memory_order_seq_cst));
+				std::memory_order_acq_rel, std::memory_order_relaxed));
 			if (!new_counter.internal_count && !new_counter.external_counters) {
 				if constexpr (!queue_detail::keep_nodes) delete n;
 			}
@@ -504,7 +506,7 @@ namespace common {
 				for (;;) {
 					if (slot.compare_exchange_strong(
 						expected, desired,
-						std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+						std::memory_order_acq_rel, std::memory_order_relaxed)) {
 						out_old = expected;
 						pinned_ = nullptr;
 						return true;
@@ -522,13 +524,13 @@ namespace common {
 
 			[[nodiscard]] bool stale() const noexcept {
 				if (pinned_ == nullptr) return true;
-				counted_node_ptr v = slot_->load(std::memory_order_acquire);
+				counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 				return v.ptr != pinned_ || v.tag != pinned_tag_;
 			}
 
 			void rebind() noexcept {
 				abandon();
-				value_ = slot_->load(std::memory_order_acquire);
+				value_ = slot_->load(std::memory_order_relaxed);
 				increase_external_count(*slot_, value_);
 				pinned_ = value_.ptr;
 				pinned_tag_ = value_.tag;
@@ -546,7 +548,7 @@ namespace common {
 						--desired.external_count;
 						if (slot_->compare_exchange_weak(
 							v, desired,
-							std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+							std::memory_order_release, std::memory_order_relaxed)) {
 							return;
 						}
 					}
@@ -564,7 +566,7 @@ namespace common {
 		public:
 			explicit slot_lease(counted_node_ptr_atomic& slot) noexcept : slot_(&slot) {
 				for (;;) {
-					counted_node_ptr v = slot.load(std::memory_order_acquire);
+					counted_node_ptr v = slot.load(std::memory_order_relaxed);
 					if (v.ptr == nullptr) {
 						slot_ = nullptr;
 						return;
@@ -573,7 +575,7 @@ namespace common {
 					++desired.external_count;
 					if (slot.compare_exchange_weak(
 						v, desired,
-						std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+						std::memory_order_acquire, std::memory_order_relaxed)) {
 						target_ = v.ptr;
 						tag_ = v.tag;
 						return;
@@ -601,7 +603,7 @@ namespace common {
 						--desired.external_count;
 						if (slot_->compare_exchange_weak(
 							v, desired,
-							std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+							std::memory_order_release, std::memory_order_relaxed)) {
 							break;
 						}
 					}
@@ -612,13 +614,13 @@ namespace common {
 
 			static void clear(counted_node_ptr_atomic& slot, node* expected_ptr) noexcept {
 				for (;;) {
-					counted_node_ptr v = slot.load(std::memory_order_acquire);
+					counted_node_ptr v = slot.load(std::memory_order_relaxed);
 					if (v.ptr != expected_ptr) return;
 					counted_node_ptr pinned = v;
 					++pinned.external_count;
 					if (!slot.compare_exchange_weak(
 						v, pinned,
-						std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+						std::memory_order_acquire, std::memory_order_relaxed)) {
 						continue;
 					}
 					const std::uint32_t my_tag = v.tag;
@@ -632,7 +634,7 @@ namespace common {
 						counted_node_ptr expected = cur;
 						if (slot.compare_exchange_strong(
 							expected, nullv,
-							std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+							std::memory_order_acq_rel, std::memory_order_relaxed)) {
 							free_external_counter(cur);
 							return;
 						}
@@ -687,7 +689,7 @@ namespace common {
 				counted_node_ptr desired = make_slot(candidate, 1, slot_val.tag + 1);
 				if (ptr->next.compare_exchange_weak(
 					slot_val, desired,
-					std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+					std::memory_order_acq_rel, std::memory_order_acquire)) {
 					succ = candidate;
 					linked = true;
 					break;
@@ -743,7 +745,7 @@ namespace common {
 				slot_state expected = slot_state::empty;
 				if (ptr->state.compare_exchange_strong(
 					expected, slot_state::writing,
-					std::memory_order_acq_rel, std::memory_order_acquire)) {
+					std::memory_order_acq_rel, std::memory_order_relaxed)) {
 					if (auto hook = queue_detail::g_writing_hook.load(std::memory_order_relaxed)) {
 						hook();
 					}
@@ -758,7 +760,7 @@ namespace common {
 					slot_state link_expected = slot_state::filled;
 					if (!ptr->state.compare_exchange_strong(
 						link_expected, slot_state::linking,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
+						std::memory_order_acq_rel, std::memory_order_relaxed)) {
 						new_data.release();
 						return;
 					}
@@ -793,7 +795,7 @@ namespace common {
 					slot_state link_expected = slot_state::filled;
 					if (ptr->state.compare_exchange_strong(
 						link_expected, slot_state::linking,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
+						std::memory_order_acq_rel, std::memory_order_relaxed)) {
 						if (finish_linking(ptr, spare.get()) == nullptr) {
 							spare.release();
 						}
@@ -825,7 +827,7 @@ namespace common {
 					slot_state expected = slot_state::filled;
 					if (!ptr->state.compare_exchange_strong(
 						expected, slot_state::taken_head,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
+						std::memory_order_acq_rel, std::memory_order_relaxed)) {
 						continue;
 					}
 
@@ -862,7 +864,7 @@ namespace common {
 			slot_state expected_t = slot_state::empty;
 			if (!t->state.compare_exchange_strong(
 				expected_t, slot_state::retiring,
-				std::memory_order_acq_rel, std::memory_order_acquire)) {
+				std::memory_order_acq_rel, std::memory_order_relaxed)) {
 				return nullptr;
 			}
 
@@ -875,7 +877,7 @@ namespace common {
 			slot_state expected_p = slot_state::filled;
 			if (!p->state.compare_exchange_strong(
 				expected_p, slot_state::taken_tail,
-				std::memory_order_acq_rel, std::memory_order_acquire)) {
+				std::memory_order_acq_rel, std::memory_order_relaxed)) {
 				t->state.store(slot_state::empty, std::memory_order_release);
 				return nullptr;
 			}
@@ -887,7 +889,8 @@ namespace common {
 
 				remove_external_counter_ref(p);
 				slot_state exp_p = slot_state::taken_tail;
-				p->state.compare_exchange_strong(exp_p, slot_state::filled);
+				p->state.compare_exchange_strong(exp_p, slot_state::filled,
+					std::memory_order_acq_rel, std::memory_order_relaxed);
 				t->state.store(slot_state::empty, std::memory_order_release);
 				return nullptr;
 			}
@@ -1331,6 +1334,75 @@ void test_queue_produce_consume_concurrent() {
 	aver::verify(q.empty(), "边产边消结束后队列为空");
 }
 
+// @brief 边产边消：push 与 pop/pop_tail 混跑，校验不丢不重。
+void test_queue_produce_consume_pop_tail() {
+	constexpr int producer_count = 3;
+	constexpr int producer_items = 2000;
+	constexpr int total = producer_count * producer_items;
+
+	common::mpmc_queue<int> q;
+	std::vector<std::atomic<int>> seen(static_cast<std::size_t>(total));
+	for (auto& s : seen) {
+		s.store(0, std::memory_order_relaxed);
+	}
+
+	std::atomic<int> consumed{ 0 };
+	auto record = [&seen, &consumed](int value) {
+		seen[static_cast<std::size_t>(value)].fetch_add(1, std::memory_order_relaxed);
+		consumed.fetch_add(1, std::memory_order_release);
+	};
+
+	std::vector<std::thread> threads;
+	for (int t = 0; t < producer_count; ++t) {
+		threads.emplace_back([&q, t] {
+			for (int i = 0; i < producer_items; ++i) {
+				q.push(t * producer_items + i);
+			}
+		});
+	}
+	for (int c = 0; c < 2; ++c) {
+		threads.emplace_back([&q, &consumed, &record] {
+			for (;;) {
+				if (auto item = q.pop()) {
+					record(*item);
+				}
+				else {
+					std::this_thread::yield();
+				}
+				if (consumed.load(std::memory_order_acquire) == total) break;
+			}
+		});
+	}
+	for (int c = 0; c < 2; ++c) {
+		threads.emplace_back([&q, &consumed, &record] {
+			for (;;) {
+				auto item = q.pop_tail();
+				if (!item) item = q.pop();
+				if (item) {
+					record(*item);
+				}
+				else {
+					std::this_thread::yield();
+				}
+				if (consumed.load(std::memory_order_acquire) == total) break;
+			}
+		});
+	}
+	for (auto& th : threads) {
+		th.join();
+	}
+
+	aver::verify(consumed.load(std::memory_order_acquire) == total, "混跑消费计数等于总量");
+	int missing = 0, duplicated = 0;
+	for (auto& s : seen) {
+		const int count = s.load(std::memory_order_relaxed);
+		if (count == 0) ++missing;
+		else if (count != 1) ++duplicated;
+	}
+	aver::verify(missing == 0 && duplicated == 0, "混跑无丢失、无重复");
+	aver::verify(q.empty(), "混跑结束后队列为空");
+}
+
 // @brief pop_tail 连续窃取呈 LIFO 顺序。
 void test_queue_pop_tail_lifo_order() {
 	common::mpmc_queue<int> q;
@@ -1406,6 +1478,7 @@ export void run() {
 	test_pool_default_resource();
 	test_queue_multithread_stress();
 	test_queue_produce_consume_concurrent();
+	test_queue_produce_consume_pop_tail();
 }
 
 } // namespace primitives

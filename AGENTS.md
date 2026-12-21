@@ -18,6 +18,7 @@
 - 禁止用裸 `(void)expr;` 消音：无副作用返回值的调用直接调用；忽略 `[[nodiscard]]` 结果用 `[[maybe_unused]] auto name = ...;`；未使用参数标 `[[maybe_unused]]`；需靠析构即时释放的对象直接用 `reset()` 或作用域临时量。
 - 编译期类型约束优先用 `concept`（如 `atomic16_compatible`）写在模板参数约束上，不使用类内 `static_assert` 代替约束。
 - 线程池接口命名：返 future 的投递为 `enqueue`（原 `submit`），带取消句柄的为 `enqueue_cancellable`；无结果投递统一为 `enqueue_detach`（不再使用与 C++ 新标准预备关键字冲突的 `post`），并用 `requires void_task<F>` 强制任务返回类型为 `void`（支持可选 `std::stop_token` 首参）；调度双路径 `pop()` / `pop_tail()` 的计数需有独立回归测试。
+- 无锁结构内存序按最小充分序：发布/领取用 `release`/`acquire`（CAS 成功 `acq_rel` 或 `acquire`、仅用于重试判定的失败用 `relaxed`），引用计数自增用 `relaxed`、可能触发回收的递减用 `acq_rel`；禁止无依据使用 `seq_cst`，且 `mpmc_queue::pop()` 的 `tail.load(acquire)` 不得弱化（它保证 `at_tail == false` 时 `next` 已可见）。
 
 ## 模块分层与依赖
 
