@@ -20,6 +20,15 @@
 - 线程池接口命名：返 future 的投递为 `enqueue`（原 `submit`），带取消句柄的为 `enqueue_cancellable`；无结果投递统一为 `enqueue_detach`（不再使用与 C++ 新标准预备关键字冲突的 `post`），并用 `requires void_task<F>` 强制任务返回类型为 `void`（支持可选 `std::stop_token` 首参）；调度双路径 `pop()` / `pop_tail()` 的计数需有独立回归测试。
 - 无锁结构内存序按最小充分序：发布/领取用 `release`/`acquire`（CAS 成功 `acq_rel` 或 `acquire`、仅用于重试判定的失败用 `relaxed`），引用计数自增用 `relaxed`、可能触发回收的递减用 `acq_rel`；禁止无依据使用 `seq_cst`，且 `mpmc_queue::pop()` 的 `tail.load(acquire)` 不得弱化（它保证 `at_tail == false` 时 `next` 已可见）。
 
+## 无锁结构与内存回收
+
+- **基底是 16 字节无锁 DCAS**（`common::atomic16` / `cmpxchg16b`）：指针与计数必须打包进同一个 16 字节原子字，用一次 CAS 同时完成「指针发布/摘除 + 计数结算」；禁止「先 CAS 指针、再单独加减计数」的两步协议，也禁止用互斥锁、自旋锁或单指针 + 旁路计数替代（如 `property.hpp` 的 `split_detail::Ref<T>`：对象指针 + 64 位外部计数）。之所以必须自带 DCAS 而不用标准库：`std::atomic<std::shared_ptr<T>>` 的标准只要求“可原子访问”，不保证无锁实现（库实现可用内部锁/自旋锁），无法满足本项目的无锁与回收时机要求，也会把锁和额外开销带进热路径。
+- **禁止任何延迟回收**：不得引入 hazard pointer、EBR/RCU 宽限期、retired/deferred 队列、批量延迟释放或「等读者离开后再回收」的协议；回收时机只能由引用计数归零决定。
+- **必须就地删除**：最后一个引用归零的那一刻，在同一操作内直接析构并释放内存（`delete` / `Retire` 当前调用栈内完成），禁止把待回收对象挂链、入队或拖到析构/下次操作/线程退出时再清理。
+- **禁止 UAF**：任何解引用裸指针前，必须已通过 DCAS 认领或租约（如 `node_pin` / `slot_lease` / 快照 `Lease`）持有一份引用计数；禁止「先 `load` 裸指针、后 `fetch_add` 保活」的窗口，也禁止在释放后访问被摘下的槽位、队列节点或旧表。
+- **禁止内存堆积与泄漏**：不得用「类型稳定/节点永不归还」的池化或缓存变相规避回收，不得保留只增不减的 retired 链或待释放列表；任何引用计数遗漏递减、结计数写错都属缺陷。测试必须覆盖并断言「最后一个引用释放/断开/读线程退出后旧对象立即析构、内存立即归还」（如 `weak.expired()` 立即为真、池块数回落）。
+- **走双引用计数释放**：槽位外部 64 位计数 + 节点内部计数共同持有对象；放弃槽位或临时引用时用结算值（`-1`、并入外部计数、`kClosed` 关闭位）经 DCAS 合并进节点状态，只有两侧合并后总计数归零才就地释放；禁止只减一侧、重复释放或把计数拆分到两个独立原子变量上。
+
 ## 模块分层与依赖
 
 - 依赖方向单向、禁止成环：`utils.aver ← utils.primitives ← utils.property ← utils.concurrency`；`utils.console` 依赖 `utils.property` / `utils.concurrency` / `utils.aver`，`utils.timer` 依赖 `utils.console`；`utils.lazy` 依赖 `utils.concurrency` 与 `utils.aver`。
