@@ -23,7 +23,8 @@ export struct source_msg {
 
 	template <class S>
 		requires std::constructible_from<std::string_view, const S&>
-	constexpr source_msg(const S& s, std::source_location l = std::source_location::current())
+	constexpr source_msg(const S& s, std::source_location l = std::source_location::current()) noexcept(
+		std::is_nothrow_constructible_v<std::string_view, const S&>)
 		: text(s), loc(l) {}
 
 	// 禁止用临时 std::string 构造：source_msg 只借用视图，临时对象析构后即悬垂。
@@ -46,7 +47,7 @@ AVER_DETAIL_NOINLINE inline void compile_time_assertion_failed() {}
 }
 
 // @brief 断言校验：支持编译期与运行期，失败即终止。
-export constexpr bool verify(bool condition, source_msg msg = "Assertion failed") {
+export constexpr bool verify(bool condition, source_msg msg = "Assertion failed") noexcept {
 	if (!condition) [[unlikely]] {
 		if (std::is_constant_evaluated()) {
 			compile_time_assertion_failed();

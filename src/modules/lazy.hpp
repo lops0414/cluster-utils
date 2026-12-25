@@ -1,17 +1,2148 @@
-// @brief utils.lazy —— 基于 async::thread_pool 的惰性并行求值：lazy_task、adaptors、when_all/when_any。
+// @brief utils.lazy —— P2300 (std::execution) 完整对齐实现与基于 thread_pool 的惰性协程任务库。
+module;
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 export module utils.lazy;
 
 import std;
 import utils.aver;
 export import utils.concurrency;
 
+// @brief C++26 P2300 (std::execution) 对齐实现：零堆分配原语、stop token、env、sender/receiver、算子、thread_pool 调度器与协程互通。
+export namespace exec {
+
+	namespace detail {
+		inline void cpu_relax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+			_mm_pause();
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM64EC))
+			__yield();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+			__builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+			asm volatile("yield" ::: "memory");
+#else
+			std::this_thread::yield();
+#endif
+		}
+	}
+
+	// =========================================================================
+	// 1. Stop Tokens (P2300R10)
+	// =========================================================================
+
+	template <typename Token>
+	concept stoppable_token =
+		requires(const Token tok) {
+			{ tok.stop_requested() } noexcept -> std::same_as<bool>;
+			{ tok.stop_possible() } noexcept -> std::same_as<bool>;
+			{ Token(tok) } noexcept;
+			{ Token(std::move(tok)) } noexcept;
+			{ tok == tok } noexcept -> std::same_as<bool>;
+		} &&
+		std::copy_constructible<Token> &&
+		std::move_constructible<Token> &&
+		std::is_nothrow_copy_constructible_v<Token> &&
+		std::is_nothrow_move_constructible_v<Token>;
+
+	template <typename Token>
+	concept unstoppable_token =
+		stoppable_token<Token> &&
+		requires {
+			{ std::bool_constant<Token::stop_possible()>{} } -> std::same_as<std::false_type>;
+		};
+
+	template <typename Token, typename CB, typename Initializer = CB>
+	concept stoppable_callback_for =
+		std::invocable<CB> &&
+		std::constructible_from<CB, Initializer> &&
+		requires { typename Token::template callback_type<CB>; } &&
+		std::constructible_from<typename Token::template callback_type<CB>, const Token&, Initializer>;
+
+	// @brief 永不停止令牌：零开销且编译期 stop_possible() == false。
+	struct never_stop_token {
+		template <typename>
+		struct callback_type {
+			template <typename Init>
+			explicit constexpr callback_type(never_stop_token, Init&&) noexcept {}
+		};
+		[[nodiscard]] static constexpr bool stop_requested() noexcept { return false; }
+		[[nodiscard]] static constexpr bool stop_possible() noexcept { return false; }
+		[[nodiscard]] constexpr bool operator==(const never_stop_token&) const noexcept = default;
+	};
+
+	class inplace_stop_source;
+	class inplace_stop_token;
+
+	namespace detail {
+		struct inplace_stop_cb_base {
+			inplace_stop_cb_base* next{ nullptr };
+			inplace_stop_cb_base** prev_next{ nullptr };
+			void (*exec_fn)(inplace_stop_cb_base*) noexcept { nullptr };
+			std::atomic<bool> completed{ false };
+			bool* removed_flag{ nullptr };
+			void execute() noexcept { exec_fn(this); }
+		};
+	}
+
+	// @brief 零堆分配原位停止源：栈侵入式双链表 + 回调自销毁/并发解绑同步。
+	class inplace_stop_source {
+		static constexpr std::uint8_t kStopRequested = 1u;
+		static constexpr std::uint8_t kLocked = 2u;
+
+		mutable std::atomic<std::uint8_t> state_{ 0 };
+		mutable detail::inplace_stop_cb_base* head_{ nullptr };
+		std::thread::id notifying_thread_{};
+
+		std::uint8_t lock() const noexcept {
+			std::uint8_t old = state_.load(std::memory_order_relaxed);
+			for (;;) {
+				if ((old & kLocked) != 0) {
+					detail::cpu_relax();
+					old = state_.load(std::memory_order_relaxed);
+					continue;
+				}
+				if (state_.compare_exchange_weak(
+					old, static_cast<std::uint8_t>(old | kLocked),
+					std::memory_order_acquire, std::memory_order_relaxed)) {
+					return old;
+				}
+			}
+		}
+		void unlock(std::uint8_t next_state) const noexcept {
+			state_.store(next_state, std::memory_order_release);
+		}
+
+		friend class inplace_stop_token;
+		template <typename> friend class inplace_stop_callback;
+
+		bool register_callback(detail::inplace_stop_cb_base* cb) const noexcept {
+			std::uint8_t s = lock();
+			if ((s & kStopRequested) != 0) {
+				unlock(s);
+				cb->execute();
+				return false;
+			}
+			cb->next = head_;
+			if (head_) head_->prev_next = &cb->next;
+			cb->prev_next = &head_;
+			head_ = cb;
+			unlock(s);
+			return true;
+		}
+
+		void deregister_callback(detail::inplace_stop_cb_base* cb) const noexcept {
+			std::uint8_t s = lock();
+			if (cb->prev_next != nullptr) {
+				*cb->prev_next = cb->next;
+				if (cb->next) cb->next->prev_next = cb->prev_next;
+				cb->prev_next = nullptr;
+				cb->next = nullptr;
+				unlock(s);
+				return;
+			}
+			if (notifying_thread_ == std::this_thread::get_id()) {
+				if (cb->removed_flag) *cb->removed_flag = true;
+				unlock(s);
+				return;
+			}
+			unlock(s);
+			while (!cb->completed.load(std::memory_order_acquire)) {
+				detail::cpu_relax();
+			}
+		}
+
+	public:
+		inplace_stop_source() noexcept = default;
+		inplace_stop_source(const inplace_stop_source&) = delete;
+		inplace_stop_source& operator=(const inplace_stop_source&) = delete;
+		~inplace_stop_source() noexcept = default;
+
+		[[nodiscard]] inplace_stop_token get_token() const noexcept;
+		[[nodiscard]] static constexpr bool stop_possible() noexcept { return true; }
+		[[nodiscard]] bool stop_requested() const noexcept {
+			return (state_.load(std::memory_order_acquire) & kStopRequested) != 0;
+		}
+
+		bool request_stop() noexcept {
+			std::uint8_t s = lock();
+			if ((s & kStopRequested) != 0) {
+				unlock(s);
+				return false;
+			}
+			s |= kStopRequested;
+			notifying_thread_ = std::this_thread::get_id();
+			while (head_ != nullptr) {
+				detail::inplace_stop_cb_base* cb = head_;
+				head_ = cb->next;
+				if (head_) head_->prev_next = &head_;
+				cb->prev_next = nullptr;
+				cb->next = nullptr;
+				bool removed = false;
+				cb->removed_flag = &removed;
+				unlock(s);
+				cb->execute();
+				s = lock();
+				if (!removed) {
+					cb->removed_flag = nullptr;
+					cb->completed.store(true, std::memory_order_release);
+				}
+			}
+			notifying_thread_ = std::thread::id{};
+			unlock(s);
+			return true;
+		}
+	};
+
+	template <typename CB> class inplace_stop_callback;
+
+	// @brief 轻量原位停止令牌。
+	class inplace_stop_token {
+		const inplace_stop_source* source_{ nullptr };
+		friend class inplace_stop_source;
+		template <typename> friend class inplace_stop_callback;
+		explicit inplace_stop_token(const inplace_stop_source* s) noexcept : source_(s) {}
+
+	public:
+		template <typename CB>
+		using callback_type = inplace_stop_callback<CB>;
+
+		inplace_stop_token() noexcept = default;
+		[[nodiscard]] bool stop_requested() const noexcept {
+			return source_ != nullptr && source_->stop_requested();
+		}
+		[[nodiscard]] bool stop_possible() const noexcept { return source_ != nullptr; }
+		[[nodiscard]] bool operator==(const inplace_stop_token&) const noexcept = default;
+	};
+
+	inline inplace_stop_token inplace_stop_source::get_token() const noexcept {
+		return inplace_stop_token(this);
+	}
+
+	// @brief 零堆分配原位停止回调。
+	template <typename CB>
+	class inplace_stop_callback : private detail::inplace_stop_cb_base {
+		const inplace_stop_source* source_{ nullptr };
+		CB cb_;
+
+		static void run(detail::inplace_stop_cb_base* self) noexcept {
+			auto* typed = static_cast<inplace_stop_callback*>(self);
+			std::move(typed->cb_)();
+		}
+
+	public:
+		template <typename Init>
+			requires std::constructible_from<CB, Init>
+		explicit inplace_stop_callback(inplace_stop_token tok, Init&& init) noexcept(
+			std::is_nothrow_constructible_v<CB, Init>)
+			: cb_(std::forward<Init>(init)) {
+			exec_fn = &run;
+			if (tok.source_ != nullptr && tok.source_->register_callback(this)) {
+				source_ = tok.source_;
+			}
+		}
+		inplace_stop_callback(const inplace_stop_callback&) = delete;
+		inplace_stop_callback& operator=(const inplace_stop_callback&) = delete;
+		~inplace_stop_callback() noexcept {
+			if (source_ != nullptr) source_->deregister_callback(this);
+		}
+	};
+
+	template <typename CB>
+	inplace_stop_callback(inplace_stop_token, CB) -> inplace_stop_callback<CB>;
+
+	// =========================================================================
+	// 2. Queries, Environments & Domain
+	// =========================================================================
+
+	struct forwarding_query_t {
+		template <typename Q>
+		[[nodiscard]] constexpr bool operator()(const Q& q) const noexcept {
+			if constexpr (requires { { q.query(*this) } noexcept -> std::convertible_to<bool>; }) {
+				return static_cast<bool>(q.query(*this));
+			} else {
+				return false;
+			}
+		}
+	};
+	inline constexpr forwarding_query_t forwarding_query{};
+
+	struct get_allocator_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_allocator_t& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		template <typename Env>
+			requires (!requires(const Env& e, const get_allocator_t& q) { e.query(q); })
+		[[nodiscard]] constexpr auto operator()(const Env&) const noexcept { return std::allocator<void>{}; }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	inline constexpr get_allocator_t get_allocator{};
+
+	struct get_stop_token_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_stop_token_t& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		template <typename Env>
+			requires (!requires(const Env& e, const get_stop_token_t& q) { e.query(q); })
+		[[nodiscard]] constexpr never_stop_token operator()(const Env&) const noexcept { return {}; }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	inline constexpr get_stop_token_t get_stop_token{};
+
+	struct empty_env {};
+
+	struct get_env_t {
+		template <typename T>
+			requires requires(const std::remove_cvref_t<T>& t) { { t.get_env() } noexcept; }
+		[[nodiscard]] constexpr decltype(auto) operator()(const T& t) const noexcept { return t.get_env(); }
+		template <typename T>
+			requires (!requires(const std::remove_cvref_t<T>& t) { { t.get_env() } noexcept; })
+		[[nodiscard]] constexpr empty_env operator()(const T&) const noexcept { return {}; }
+	};
+	inline constexpr get_env_t get_env{};
+
+	struct default_domain {};
+
+	struct get_domain_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_domain_t& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		template <typename Env>
+			requires (!requires(const Env& e, const get_domain_t& q) { e.query(q); })
+		[[nodiscard]] constexpr default_domain operator()(const Env&) const noexcept { return {}; }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	inline constexpr get_domain_t get_domain{};
+
+	struct get_scheduler_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_scheduler_t& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	inline constexpr get_scheduler_t get_scheduler{};
+
+	struct get_delegation_scheduler_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_delegation_scheduler_t& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	inline constexpr get_delegation_scheduler_t get_delegation_scheduler{};
+
+	template <typename Tag>
+	struct get_completion_scheduler_t {
+		template <typename Env>
+			requires requires(const Env& e, const get_completion_scheduler_t<Tag>& q) { e.query(q); }
+		[[nodiscard]] constexpr auto operator()(const Env& e) const noexcept { return e.query(*this); }
+		[[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+	};
+	template <typename Tag>
+	inline constexpr get_completion_scheduler_t<Tag> get_completion_scheduler{};
+
+	enum class forward_progress_guarantee { concurrent, parallel, weakly_parallel };
+
+	struct get_forward_progress_guarantee_t {
+		template <typename Sch>
+			requires requires(const Sch& s, const get_forward_progress_guarantee_t& q) { { s.query(q) } noexcept; }
+		[[nodiscard]] constexpr auto operator()(const Sch& s) const noexcept { return s.query(*this); }
+		template <typename Sch>
+			requires (!requires(const Sch& s, const get_forward_progress_guarantee_t& q) { { s.query(q) } noexcept; })
+		[[nodiscard]] constexpr forward_progress_guarantee operator()(const Sch&) const noexcept {
+			return forward_progress_guarantee::weakly_parallel;
+		}
+	};
+	inline constexpr get_forward_progress_guarantee_t get_forward_progress_guarantee{};
+
+	// @brief 单个查询-值属性对。
+	template <typename Query, typename Value>
+	struct prop {
+		[[no_unique_address]] Query q;
+		[[no_unique_address]] Value v;
+		[[nodiscard]] constexpr const Value& query(Query) const noexcept { return v; }
+	};
+	template <typename Query, typename Value>
+	prop(Query, Value) -> prop<Query, Value>;
+
+	namespace detail {
+		template <typename Query, std::size_t I, typename... Envs>
+		struct env_query_index : std::integral_constant<std::size_t, I> {};
+
+		template <typename Query, std::size_t I, typename First, typename... Rest>
+		struct env_query_index<Query, I, First, Rest...>
+			: std::conditional_t<
+				  requires(const First& e, Query q) { e.query(q); },
+				  std::integral_constant<std::size_t, I>,
+				  env_query_index<Query, I + 1, Rest...>> {};
+	}
+
+	// @brief 组合环境：按顺序查询子环境。
+	template <typename... Envs>
+	struct env {
+		std::tuple<Envs...> envs;
+
+		constexpr env() noexcept = default;
+		constexpr env(Envs... es) noexcept((std::is_nothrow_move_constructible_v<Envs> && ...))
+			requires (sizeof...(Envs) > 0)
+			: envs(std::move(es)...) {}
+
+		template <typename Query>
+			requires (detail::env_query_index<Query, 0, Envs...>::value < sizeof...(Envs))
+		[[nodiscard]] constexpr decltype(auto) query(Query q) const noexcept {
+			constexpr std::size_t I = detail::env_query_index<Query, 0, Envs...>::value;
+			return std::get<I>(envs).query(q);
+		}
+	};
+	template <typename... Envs>
+	env(Envs...) -> env<std::decay_t<Envs>...>;
+
+	// =========================================================================
+	// 3. Completion Channels & Signatures
+	// =========================================================================
+
+	struct set_value_t {
+		template <typename R, typename... As>
+			requires requires(R&& r, As&&... as) { std::forward<R>(r).set_value(std::forward<As>(as)...); }
+		constexpr void operator()(R&& r, As&&... as) const noexcept {
+			std::forward<R>(r).set_value(std::forward<As>(as)...);
+		}
+	};
+	inline constexpr set_value_t set_value{};
+
+	struct set_error_t {
+		template <typename R, typename E>
+			requires requires(R&& r, E&& e) { std::forward<R>(r).set_error(std::forward<E>(e)); }
+		constexpr void operator()(R&& r, E&& e) const noexcept {
+			std::forward<R>(r).set_error(std::forward<E>(e));
+		}
+	};
+	inline constexpr set_error_t set_error{};
+
+	struct set_stopped_t {
+		template <typename R>
+			requires requires(R&& r) { std::forward<R>(r).set_stopped(); }
+		constexpr void operator()(R&& r) const noexcept {
+			std::forward<R>(r).set_stopped();
+		}
+	};
+	inline constexpr set_stopped_t set_stopped{};
+
+	template <typename... Sigs>
+	struct completion_signatures {};
+
+	struct get_completion_signatures_t {
+		template <typename S, typename Env = empty_env>
+			requires requires { std::remove_cvref_t<S>::template get_completion_signatures<Env>(); }
+		constexpr auto operator()(S&&, Env&& = {}) const noexcept {
+			return std::remove_cvref_t<S>::template get_completion_signatures<Env>();
+		}
+		template <typename S, typename Env = empty_env>
+			requires (!requires { std::remove_cvref_t<S>::template get_completion_signatures<Env>(); }) &&
+			         requires { typename std::remove_cvref_t<S>::completion_signatures; }
+		constexpr auto operator()(S&&, Env&& = {}) const noexcept {
+			return typename std::remove_cvref_t<S>::completion_signatures{};
+		}
+	};
+	inline constexpr get_completion_signatures_t get_completion_signatures{};
+
+	template <typename Sndr, typename Env = empty_env>
+	using completion_signatures_of_t =
+		decltype(get_completion_signatures(std::declval<Sndr>(), std::declval<Env>()));
+
+	namespace detail {
+		template <typename...> using empty_value_sigs_t = completion_signatures<>;
+
+		template <typename T> struct is_completion_signatures : std::false_type {};
+		template <typename... Sigs> struct is_completion_signatures<completion_signatures<Sigs...>> : std::true_type {};
+
+		template <typename... Ts> struct type_list {};
+
+		template <typename... Lists> struct concat_lists;
+		template <> struct concat_lists<> { using type = type_list<>; };
+		template <typename... Ts> struct concat_lists<type_list<Ts...>> { using type = type_list<Ts...>; };
+		template <typename... A, typename... B, typename... Rest>
+		struct concat_lists<type_list<A...>, type_list<B...>, Rest...>
+			: concat_lists<type_list<A..., B...>, Rest...> {};
+
+		template <typename T, typename List> struct contains_type : std::false_type {};
+		template <typename T, typename... Us>
+		struct contains_type<T, type_list<Us...>> : std::bool_constant<(std::same_as<T, Us> || ...)> {};
+
+		template <typename List, typename Acc = type_list<>> struct unique_list;
+		template <typename Acc> struct unique_list<type_list<>, Acc> { using type = Acc; };
+		template <typename H, typename... T, typename... A>
+		struct unique_list<type_list<H, T...>, type_list<A...>>
+			: unique_list<type_list<T...>,
+				std::conditional_t<contains_type<H, type_list<A...>>::value,
+					type_list<A...>, type_list<A..., H>>> {};
+
+		template <typename List, template <typename...> class Template> struct apply_list;
+		template <typename... Ts, template <typename...> class Template>
+		struct apply_list<type_list<Ts...>, Template> { using type = Template<Ts...>; };
+
+		template <typename Sig, template <typename...> class Tuple>
+		struct value_sig_filter { using type = type_list<>; };
+		template <typename... As, template <typename...> class Tuple>
+		struct value_sig_filter<set_value_t(As...), Tuple> { using type = type_list<Tuple<As...>>; };
+
+		template <typename Sig> struct error_sig_filter { using type = type_list<>; };
+		template <typename E> struct error_sig_filter<set_error_t(E)> { using type = type_list<E>; };
+
+		template <typename Sig> inline constexpr bool is_stopped_sig = false;
+		template <> inline constexpr bool is_stopped_sig<set_stopped_t()> = true;
+
+		template <typename Sigs, template <typename...> class Tuple, template <typename...> class Variant>
+		struct value_types_helper;
+		template <typename... Sigs, template <typename...> class Tuple, template <typename...> class Variant>
+		struct value_types_helper<completion_signatures<Sigs...>, Tuple, Variant> {
+			using raw = typename concat_lists<typename value_sig_filter<Sigs, Tuple>::type...>::type;
+			using uniq = typename unique_list<raw>::type;
+			using type = typename apply_list<uniq, Variant>::type;
+		};
+
+		template <typename Sigs, template <typename...> class Variant> struct error_types_helper;
+		template <typename... Sigs, template <typename...> class Variant>
+		struct error_types_helper<completion_signatures<Sigs...>, Variant> {
+			using raw = typename concat_lists<typename error_sig_filter<Sigs>::type...>::type;
+			using uniq = typename unique_list<raw>::type;
+			using type = typename apply_list<uniq, Variant>::type;
+		};
+
+		template <typename Sigs> struct sends_stopped_helper : std::false_type {};
+		template <typename... Sigs> struct sends_stopped_helper<completion_signatures<Sigs...>>
+			: std::bool_constant<(is_stopped_sig<Sigs> || ...)> {};
+
+		template <typename... SigSets> struct merge_sigs;
+		template <> struct merge_sigs<> { using type = completion_signatures<>; };
+		template <typename... Sigs> struct merge_sigs<completion_signatures<Sigs...>> {
+			using type = typename apply_list<typename unique_list<type_list<Sigs...>>::type, completion_signatures>::type;
+		};
+		template <typename... A, typename... B, typename... Rest>
+		struct merge_sigs<completion_signatures<A...>, completion_signatures<B...>, Rest...>
+			: merge_sigs<completion_signatures<A..., B...>, Rest...> {};
+
+		template <typename Sigs> struct first_value_tuple { using type = std::tuple<>; };
+		template <typename... As, typename... Rest>
+		struct first_value_tuple<completion_signatures<set_value_t(As...), Rest...>> {
+			using type = std::tuple<std::decay_t<As>...>;
+		};
+		template <typename Other, typename... Rest>
+		struct first_value_tuple<completion_signatures<Other, Rest...>>
+			: first_value_tuple<completion_signatures<Rest...>> {};
+
+		// 确保 std::variant 存储永远至少包含 std::monostate（避免实例化 std::variant<>）。
+		template <typename List> struct prepend_monostate;
+		template <typename... Ts> struct prepend_monostate<type_list<Ts...>> {
+			using type = typename apply_list<typename unique_list<type_list<std::monostate, Ts...>>::type, std::variant>::type;
+		};
+
+		template <typename Sigs, template <typename...> class Tuple>
+		struct nonempty_value_variant;
+		template <typename... Sigs, template <typename...> class Tuple>
+		struct nonempty_value_variant<completion_signatures<Sigs...>, Tuple> {
+			using raw = typename concat_lists<typename value_sig_filter<Sigs, Tuple>::type...>::type;
+			using type = typename prepend_monostate<raw>::type;
+		};
+
+		template <typename Sigs> struct nonempty_error_variant;
+		template <typename... Sigs>
+		struct nonempty_error_variant<completion_signatures<Sigs...>> {
+			using raw = typename concat_lists<typename error_sig_filter<Sigs>::type...>::type;
+			using type = typename prepend_monostate<raw>::type;
+		};
+
+		// 命名空间作用域签名映射模板（避免类模板内显式特化的跨编译器限制）。
+		template <typename Sig, template <typename...> class SetValue,
+			template <typename> class SetError, typename SetStopped>
+		struct transform_one_sig { using type = completion_signatures<>; };
+		template <typename... As, template <typename...> class SetValue,
+			template <typename> class SetError, typename SetStopped>
+		struct transform_one_sig<set_value_t(As...), SetValue, SetError, SetStopped> {
+			using type = SetValue<As...>;
+		};
+		template <typename E, template <typename...> class SetValue,
+			template <typename> class SetError, typename SetStopped>
+		struct transform_one_sig<set_error_t(E), SetValue, SetError, SetStopped> {
+			using type = SetError<E>;
+		};
+		template <template <typename...> class SetValue,
+			template <typename> class SetError, typename SetStopped>
+		struct transform_one_sig<set_stopped_t(), SetValue, SetError, SetStopped> {
+			using type = SetStopped;
+		};
+
+		enum class upon_channel { value, error, stopped };
+
+		template <typename Sig, typename Fn, upon_channel Ch>
+		struct upon_map_one { using type = completion_signatures<Sig>; };
+		template <typename... As, typename Fn>
+		struct upon_map_one<set_value_t(As...), Fn, upon_channel::value> {
+			using R = std::invoke_result_t<Fn, As...>;
+			using type = std::conditional_t<std::is_void_v<R>,
+				completion_signatures<set_value_t(), set_error_t(std::exception_ptr)>,
+				completion_signatures<set_value_t(R), set_error_t(std::exception_ptr)>>;
+		};
+		template <typename E, typename Fn>
+		struct upon_map_one<set_error_t(E), Fn, upon_channel::error> {
+			using R = std::invoke_result_t<Fn, E>;
+			using type = std::conditional_t<std::is_void_v<R>,
+				completion_signatures<set_value_t(), set_error_t(std::exception_ptr)>,
+				completion_signatures<set_value_t(R), set_error_t(std::exception_ptr)>>;
+		};
+		template <typename Fn>
+		struct upon_map_one<set_stopped_t(), Fn, upon_channel::stopped> {
+			using R = std::invoke_result_t<Fn>;
+			using type = std::conditional_t<std::is_void_v<R>,
+				completion_signatures<set_value_t(), set_error_t(std::exception_ptr)>,
+				completion_signatures<set_value_t(R), set_error_t(std::exception_ptr)>>;
+		};
+
+		template <typename Sigs, typename Fn, upon_channel Ch> struct upon_map_all;
+		template <typename... Sigs, typename Fn, upon_channel Ch>
+		struct upon_map_all<completion_signatures<Sigs...>, Fn, Ch> {
+			using type = typename merge_sigs<typename upon_map_one<Sigs, Fn, Ch>::type...>::type;
+		};
+	}
+
+	template <typename Sndr, typename Env = empty_env,
+		template <typename...> class Tuple = std::tuple,
+		template <typename...> class Variant = std::variant>
+	using value_types_of_t =
+		typename detail::value_types_helper<completion_signatures_of_t<Sndr, Env>, Tuple, Variant>::type;
+
+	template <typename Sndr, typename Env = empty_env,
+		template <typename...> class Variant = std::variant>
+	using error_types_of_t =
+		typename detail::error_types_helper<completion_signatures_of_t<Sndr, Env>, Variant>::type;
+
+	template <typename Sndr, typename Env = empty_env>
+	inline constexpr bool sends_stopped =
+		detail::sends_stopped_helper<completion_signatures_of_t<Sndr, Env>>::value;
+
+	template <typename... Sigs>
+	using merge_completion_signatures_t = typename detail::merge_sigs<Sigs...>::type;
+
+	template <typename Sigs,
+		typename Additional = completion_signatures<>,
+		template <typename...> class SetValue = completion_signatures,
+		template <typename> class SetError = completion_signatures,
+		typename SetStopped = completion_signatures<set_stopped_t()>>
+	struct transform_completion_signatures_helper;
+
+	template <typename... Sigs, typename Additional,
+		template <typename...> class SetValue, template <typename> class SetError, typename SetStopped>
+	struct transform_completion_signatures_helper<
+		completion_signatures<Sigs...>, Additional, SetValue, SetError, SetStopped> {
+		using type = typename detail::merge_sigs<
+			Additional,
+			typename detail::transform_one_sig<Sigs, SetValue, SetError, SetStopped>::type...>::type;
+	};
+
+	template <typename Sndr, typename Env = empty_env,
+		typename Additional = completion_signatures<>,
+		template <typename...> class SetValue = completion_signatures,
+		template <typename> class SetError = completion_signatures,
+		typename SetStopped = completion_signatures<set_stopped_t()>>
+	using transform_completion_signatures =
+		typename transform_completion_signatures_helper<
+			completion_signatures_of_t<Sndr, Env>, Additional, SetValue, SetError, SetStopped>::type;
+
+	// =========================================================================
+	// 4. Core Concepts, CPOs & Pipe Closure
+	// =========================================================================
+
+	struct receiver_t {};
+	template <typename R>
+	inline constexpr bool enable_receiver =
+		std::derived_from<typename std::remove_cvref_t<R>::receiver_concept, receiver_t>;
+
+	template <typename R>
+	concept receiver =
+		enable_receiver<R> &&
+		std::move_constructible<std::remove_cvref_t<R>> &&
+		std::constructible_from<std::remove_cvref_t<R>, R> &&
+		requires(const std::remove_cvref_t<R>& r) { { get_env(r) } noexcept; };
+
+	namespace detail {
+		template <typename R, typename Sig> inline constexpr bool receiver_accepts_sig = false;
+		template <typename R, typename... As>
+		inline constexpr bool receiver_accepts_sig<R, set_value_t(As...)> =
+			requires(R&& r, As&&... as) { set_value(std::forward<R>(r), std::forward<As>(as)...); };
+		template <typename R, typename E>
+		inline constexpr bool receiver_accepts_sig<R, set_error_t(E)> =
+			requires(R&& r, E&& e) { set_error(std::forward<R>(r), std::forward<E>(e)); };
+		template <typename R>
+		inline constexpr bool receiver_accepts_sig<R, set_stopped_t()> =
+			requires(R&& r) { set_stopped(std::forward<R>(r)); };
+
+		template <typename R, typename Sigs> inline constexpr bool receiver_of_impl = false;
+		template <typename R, typename... Sigs>
+		inline constexpr bool receiver_of_impl<R, completion_signatures<Sigs...>> =
+			(receiver_accepts_sig<R, Sigs> && ...);
+	}
+
+	template <typename R, typename Completions>
+	concept receiver_of = receiver<R> && detail::receiver_of_impl<R, Completions>;
+
+	struct operation_state_t {};
+
+	struct start_t {
+		template <typename Op>
+			requires requires(Op& op) { { op.start() } noexcept; }
+		constexpr void operator()(Op& op) const noexcept { op.start(); }
+	};
+	inline constexpr start_t start{};
+
+	template <typename Op>
+	concept operation_state =
+		std::derived_from<typename Op::operation_state_concept, operation_state_t> &&
+		std::is_object_v<Op> &&
+		requires(Op& op) { { start(op) } noexcept; };
+
+	struct sender_t {};
+	template <typename S>
+	inline constexpr bool enable_sender =
+		std::derived_from<typename std::remove_cvref_t<S>::sender_concept, sender_t>;
+
+	template <typename S>
+	concept sender =
+		enable_sender<S> &&
+		std::move_constructible<std::remove_cvref_t<S>> &&
+		std::constructible_from<std::remove_cvref_t<S>, S>;
+
+	template <typename S, typename Env = empty_env>
+	concept sender_in =
+		sender<S> &&
+		requires(S&& s, Env&& e) { { get_completion_signatures(std::forward<S>(s), std::forward<Env>(e)) }; } &&
+		detail::is_completion_signatures<completion_signatures_of_t<S, Env>>::value;
+
+	template <typename S>
+	concept dependent_sender = sender<S> && !sender_in<S, empty_env>;
+
+	struct connect_t {
+		template <typename S, typename R>
+			requires sender<S> && receiver<R> &&
+			         requires(S&& s, R&& r) { std::forward<S>(s).connect(std::forward<R>(r)); }
+		constexpr auto operator()(S&& s, R&& r) const {
+			return std::forward<S>(s).connect(std::forward<R>(r));
+		}
+	};
+	inline constexpr connect_t connect{};
+
+	template <typename S, typename R>
+	using connect_result_t = decltype(connect(std::declval<S>(), std::declval<R>()));
+
+	template <typename S, typename R>
+	concept sender_to =
+		sender_in<S, decltype(get_env(std::declval<const std::remove_cvref_t<R>&>()))> &&
+		receiver_of<R, completion_signatures_of_t<S, decltype(get_env(std::declval<const std::remove_cvref_t<R>&>()))>> &&
+		requires(S&& s, R&& r) { { connect(std::forward<S>(s), std::forward<R>(r)) } -> operation_state; };
+
+	struct scheduler_t {};
+
+	struct schedule_t {
+		template <typename Sch>
+			requires requires(Sch&& s) { { std::forward<Sch>(s).schedule() } -> sender; }
+		constexpr auto operator()(Sch&& s) const {
+			return std::forward<Sch>(s).schedule();
+		}
+	};
+	inline constexpr schedule_t schedule{};
+
+	template <typename Sch>
+	using schedule_result_t = decltype(schedule(std::declval<Sch>()));
+
+	template <typename Sch>
+	concept scheduler =
+		std::derived_from<typename std::remove_cvref_t<Sch>::scheduler_concept, scheduler_t> &&
+		std::copy_constructible<std::remove_cvref_t<Sch>> &&
+		std::equality_comparable<std::remove_cvref_t<Sch>> &&
+		requires(Sch&& s) { { schedule(std::forward<Sch>(s)) } -> sender; };
+
+	template <typename Derived>
+	struct sender_adaptor_closure {};
+
+	template <typename Sndr, typename Closure>
+		requires sender<Sndr> &&
+		         std::derived_from<std::remove_cvref_t<Closure>,
+		             sender_adaptor_closure<std::remove_cvref_t<Closure>>>
+	[[nodiscard]] constexpr auto operator|(Sndr&& s, Closure&& c) {
+		return std::forward<Closure>(c)(std::forward<Sndr>(s));
+	}
+
+	template <typename C1, typename C2>
+	struct piped_closure : sender_adaptor_closure<piped_closure<C1, C2>> {
+		[[no_unique_address]] C1 first;
+		[[no_unique_address]] C2 second;
+
+		template <sender S>
+		[[nodiscard]] constexpr auto operator()(S&& s) && {
+			return std::move(second)(std::move(first)(std::forward<S>(s)));
+		}
+		template <sender S>
+		[[nodiscard]] constexpr auto operator()(S&& s) const& {
+			return second(first(std::forward<S>(s)));
+		}
+	};
+
+	template <typename C1, typename C2>
+		requires std::derived_from<std::remove_cvref_t<C1>, sender_adaptor_closure<std::remove_cvref_t<C1>>> &&
+		         std::derived_from<std::remove_cvref_t<C2>, sender_adaptor_closure<std::remove_cvref_t<C2>>>
+	[[nodiscard]] constexpr auto operator|(C1&& c1, C2&& c2) {
+		return piped_closure<std::decay_t<C1>, std::decay_t<C2>>{
+			{}, std::forward<C1>(c1), std::forward<C2>(c2)
+		};
+	}
+
+	// =========================================================================
+	// 5. Schedulers: inline_scheduler / run_loop / thread_pool_scheduler
+	// =========================================================================
+
+	// @brief 同步内联调度器。
+	struct inline_scheduler {
+		using scheduler_concept = scheduler_t;
+
+		struct env_t {
+			[[nodiscard]] constexpr inline_scheduler query(get_completion_scheduler_t<set_value_t>) const noexcept { return {}; }
+		};
+
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept {
+				if (get_stop_token(get_env(rcvr)).stop_requested()) set_stopped(std::move(rcvr));
+				else set_value(std::move(rcvr));
+			}
+		};
+
+		struct sender_impl {
+			using sender_concept = sender_t;
+			using completion_signatures = exec::completion_signatures<set_value_t(), set_stopped_t()>;
+			[[nodiscard]] constexpr env_t get_env() const noexcept { return {}; }
+			template <receiver R>
+			constexpr op<std::decay_t<R>> connect(R&& r) const { return { std::forward<R>(r) }; }
+		};
+
+		[[nodiscard]] constexpr sender_impl schedule() const noexcept { return {}; }
+		[[nodiscard]] constexpr forward_progress_guarantee query(get_forward_progress_guarantee_t) const noexcept {
+			return forward_progress_guarantee::concurrent;
+		}
+		[[nodiscard]] constexpr bool operator==(const inline_scheduler&) const noexcept = default;
+	};
+
+	// @brief 零堆分配单线程运行循环（P2300 run_loop）：无锁 MPSC 侵入式栈 + atomic::wait。
+	class run_loop {
+		struct alignas(8) op_base {
+			op_base* next{ nullptr };
+			void (*execute)(op_base*) noexcept { nullptr };
+		};
+
+		static constexpr std::uintptr_t kFinished = 1;
+		static constexpr std::uintptr_t kSleeping = 2;
+		static constexpr std::uintptr_t kFlagMask = 3;
+
+		std::atomic<std::uintptr_t> head_{ 0 };
+		op_base* local_head_{ nullptr };
+
+		void push_back(op_base* node) noexcept {
+			std::uintptr_t h = head_.load(std::memory_order_relaxed);
+			for (;;) {
+				node->next = reinterpret_cast<op_base*>(h & ~kFlagMask);
+				const std::uintptr_t next_h = reinterpret_cast<std::uintptr_t>(node) | (h & kFinished);
+				if (head_.compare_exchange_weak(h, next_h, std::memory_order_release, std::memory_order_relaxed)) {
+					if ((h & kSleeping) != 0) head_.notify_one();
+					return;
+				}
+			}
+		}
+
+		op_base* pop_front() noexcept {
+			if (local_head_ == nullptr) {
+				std::uintptr_t h = head_.load(std::memory_order_acquire);
+				for (;;) {
+					if ((h & ~kFlagMask) != 0) {
+						const std::uintptr_t desired = h & kFinished;
+						if (head_.compare_exchange_weak(h, desired, std::memory_order_acquire, std::memory_order_relaxed)) {
+							op_base* list = reinterpret_cast<op_base*>(h & ~kFlagMask);
+							op_base* rev = nullptr;
+							while (list) {
+								op_base* nxt = list->next;
+								list->next = rev;
+								rev = list;
+								list = nxt;
+							}
+							local_head_ = rev;
+							break;
+						}
+						continue;
+					}
+					if ((h & kFinished) != 0) return nullptr;
+					if (head_.compare_exchange_weak(h, kSleeping, std::memory_order_acquire, std::memory_order_relaxed)) {
+						head_.wait(kSleeping, std::memory_order_acquire);
+						h = head_.load(std::memory_order_acquire);
+					}
+				}
+			}
+			op_base* node = local_head_;
+			local_head_ = node->next;
+			node->next = nullptr;
+			return node;
+		}
+
+	public:
+		class scheduler_type {
+			run_loop* loop_{ nullptr };
+			friend class run_loop;
+			explicit scheduler_type(run_loop* l) noexcept : loop_(l) {}
+
+		public:
+			using scheduler_concept = exec::scheduler_t;
+
+			struct env_t {
+				run_loop* loop;
+				[[nodiscard]] scheduler_type query(get_completion_scheduler_t<set_value_t>) const noexcept {
+					return scheduler_type(loop);
+				}
+			};
+
+			template <typename R>
+			struct op : op_base {
+				using operation_state_concept = exec::operation_state_t;
+				run_loop* loop;
+				[[no_unique_address]] R rcvr;
+
+				op(run_loop* l, R&& r) : loop(l), rcvr(std::move(r)) {
+					execute = [](op_base* self) noexcept {
+						auto* t = static_cast<op*>(self);
+						if (get_stop_token(get_env(t->rcvr)).stop_requested()) set_stopped(std::move(t->rcvr));
+						else set_value(std::move(t->rcvr));
+					};
+				}
+				op(const op&) = delete;
+				op& operator=(const op&) = delete;
+
+				void start() noexcept {
+					if (get_stop_token(get_env(rcvr)).stop_requested()) {
+						set_stopped(std::move(rcvr));
+						return;
+					}
+					loop->push_back(this);
+				}
+			};
+
+			struct sender_type {
+				using sender_concept = exec::sender_t;
+				using completion_signatures = exec::completion_signatures<set_value_t(), set_stopped_t()>;
+				run_loop* loop;
+				[[nodiscard]] env_t get_env() const noexcept { return { loop }; }
+				template <receiver R>
+				op<std::decay_t<R>> connect(R&& r) const { return op<std::decay_t<R>>(loop, std::forward<R>(r)); }
+			};
+
+			scheduler_type() noexcept = default;
+			[[nodiscard]] sender_type schedule() const noexcept { return { loop_ }; }
+			[[nodiscard]] forward_progress_guarantee query(get_forward_progress_guarantee_t) const noexcept {
+				return forward_progress_guarantee::parallel;
+			}
+			[[nodiscard]] bool operator==(const scheduler_type&) const noexcept = default;
+		};
+
+		run_loop() = default;
+		run_loop(const run_loop&) = delete;
+		run_loop& operator=(const run_loop&) = delete;
+		[[nodiscard]] scheduler_type get_scheduler() noexcept { return scheduler_type(this); }
+		void run() noexcept { while (op_base* op = pop_front()) op->execute(op); }
+		void finish() noexcept {
+			std::uintptr_t h = head_.load(std::memory_order_relaxed);
+			for (;;) {
+				const std::uintptr_t next_h = (h | kFinished) & ~kSleeping;
+				if (head_.compare_exchange_weak(h, next_h, std::memory_order_release, std::memory_order_relaxed)) {
+					if ((h & kSleeping) != 0) head_.notify_all();
+					return;
+				}
+			}
+		}
+	};
+
+	// @brief 适配 async::thread_pool 的 P2300 调度器。
+	class thread_pool_scheduler {
+		async::thread_pool* pool_{ nullptr };
+
+	public:
+		using scheduler_concept = scheduler_t;
+
+		struct env_t {
+			async::thread_pool* pool;
+			[[nodiscard]] thread_pool_scheduler query(get_completion_scheduler_t<set_value_t>) const noexcept {
+				return thread_pool_scheduler(pool);
+			}
+		};
+
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			async::thread_pool* pool;
+			[[no_unique_address]] R rcvr;
+
+			void start() noexcept {
+				if (get_stop_token(get_env(rcvr)).stop_requested()) {
+					set_stopped(std::move(rcvr));
+					return;
+				}
+				if (pool == nullptr || pool->stop_requested()) {
+					set_error(std::move(rcvr), std::make_exception_ptr(std::runtime_error("thread_pool_scheduler: pool stopped")));
+					return;
+				}
+				try {
+					op* self = this;
+					pool->enqueue_detach([self](std::stop_token pool_st) {
+						if (pool_st.stop_requested() || get_stop_token(get_env(self->rcvr)).stop_requested()) {
+							set_stopped(std::move(self->rcvr));
+						} else {
+							set_value(std::move(self->rcvr));
+						}
+					});
+				} catch (...) {
+					set_error(std::move(rcvr), std::current_exception());
+				}
+			}
+		};
+
+		struct sender_type {
+			using sender_concept = sender_t;
+			using completion_signatures = exec::completion_signatures<set_value_t(), set_error_t(std::exception_ptr), set_stopped_t()>;
+			async::thread_pool* pool;
+			[[nodiscard]] env_t get_env() const noexcept { return { pool }; }
+			template <receiver R>
+			op<std::decay_t<R>> connect(R&& r) const { return { pool, std::forward<R>(r) }; }
+		};
+
+		thread_pool_scheduler() noexcept = default;
+		explicit thread_pool_scheduler(async::thread_pool* p) noexcept : pool_(p) {}
+		[[nodiscard]] sender_type schedule() const noexcept { return { pool_ }; }
+		[[nodiscard]] forward_progress_guarantee query(get_forward_progress_guarantee_t) const noexcept {
+			return forward_progress_guarantee::parallel;
+		}
+		[[nodiscard]] bool operator==(const thread_pool_scheduler&) const noexcept = default;
+	};
+
+	[[nodiscard]] inline thread_pool_scheduler get_scheduler_for(async::thread_pool& pool) noexcept {
+		return thread_pool_scheduler(&pool);
+	}
+
+	// =========================================================================
+	// 6. Sender Factories: just / just_error / just_stopped / read_env
+	// =========================================================================
+
+	template <typename... Ts>
+	struct just_sender {
+		using sender_concept = sender_t;
+		using completion_signatures = exec::completion_signatures<set_value_t(Ts...)>;
+		std::tuple<Ts...> values;
+
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			std::tuple<Ts...> values;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept {
+				std::apply([this](auto&&... vs) {
+					set_value(std::move(rcvr), std::forward<decltype(vs)>(vs)...);
+				}, std::move(values));
+			}
+		};
+		template <receiver R> op<std::decay_t<R>> connect(R&& r) && { return { std::move(values), std::forward<R>(r) }; }
+		template <receiver R> op<std::decay_t<R>> connect(R&& r) const& { return { values, std::forward<R>(r) }; }
+	};
+	template <typename... Ts>
+	[[nodiscard]] constexpr auto just(Ts&&... ts) {
+		return just_sender<std::decay_t<Ts>...>{ std::tuple<std::decay_t<Ts>...>(std::forward<Ts>(ts)...) };
+	}
+
+	template <typename E>
+	struct just_error_sender {
+		using sender_concept = sender_t;
+		using completion_signatures = exec::completion_signatures<set_error_t(E)>;
+		E error;
+
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			E error;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept { set_error(std::move(rcvr), std::move(error)); }
+		};
+		template <receiver R> op<std::decay_t<R>> connect(R&& r) && { return { std::move(error), std::forward<R>(r) }; }
+		template <receiver R> op<std::decay_t<R>> connect(R&& r) const& { return { error, std::forward<R>(r) }; }
+	};
+	template <typename E>
+	[[nodiscard]] constexpr auto just_error(E&& e) {
+		return just_error_sender<std::decay_t<E>>{ std::forward<E>(e) };
+	}
+
+	struct just_stopped_sender {
+		using sender_concept = sender_t;
+		using completion_signatures = exec::completion_signatures<set_stopped_t()>;
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept { set_stopped(std::move(rcvr)); }
+		};
+		template <receiver R> constexpr op<std::decay_t<R>> connect(R&& r) const { return { std::forward<R>(r) }; }
+	};
+	[[nodiscard]] constexpr auto just_stopped() noexcept { return just_stopped_sender{}; }
+
+	template <typename Query>
+	struct read_env_sender {
+		using sender_concept = sender_t;
+		[[no_unique_address]] Query q;
+		template <typename Env>
+		static constexpr auto get_completion_signatures() noexcept {
+			using Result = decltype(std::declval<Query>()(std::declval<const Env&>()));
+			return completion_signatures<set_value_t(Result)>{};
+		}
+		template <typename R>
+		struct op {
+			using operation_state_concept = operation_state_t;
+			[[no_unique_address]] Query q;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept { set_value(std::move(rcvr), q(get_env(rcvr))); }
+		};
+		template <receiver R> constexpr op<std::decay_t<R>> connect(R&& r) const { return { q, std::forward<R>(r) }; }
+	};
+	template <typename Query>
+	[[nodiscard]] constexpr auto read_env(Query q) noexcept { return read_env_sender<Query>{ q }; }
+
+	// =========================================================================
+	// 7. Adaptors: then / upon_error / upon_stopped
+	// =========================================================================
+
+	namespace detail {
+		template <typename R, typename Fn, upon_channel Ch>
+		struct upon_receiver {
+			using receiver_concept = receiver_t;
+			[[no_unique_address]] R rcvr;
+			[[no_unique_address]] Fn fn;
+			[[nodiscard]] constexpr auto get_env() const noexcept { return exec::get_env(rcvr); }
+
+			template <typename... As>
+			void set_value(As&&... as) noexcept {
+				if constexpr (Ch == upon_channel::value) {
+					try {
+						if constexpr (std::is_void_v<std::invoke_result_t<Fn, As...>>) {
+							std::invoke(std::move(fn), std::forward<As>(as)...);
+							exec::set_value(std::move(rcvr));
+						} else {
+							exec::set_value(std::move(rcvr), std::invoke(std::move(fn), std::forward<As>(as)...));
+						}
+					} catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+				} else { exec::set_value(std::move(rcvr), std::forward<As>(as)...); }
+			}
+			template <typename E>
+			void set_error(E&& e) noexcept {
+				if constexpr (Ch == upon_channel::error) {
+					try {
+						if constexpr (std::is_void_v<std::invoke_result_t<Fn, E>>) {
+							std::invoke(std::move(fn), std::forward<E>(e));
+							exec::set_value(std::move(rcvr));
+						} else {
+							exec::set_value(std::move(rcvr), std::invoke(std::move(fn), std::forward<E>(e)));
+						}
+					} catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+				} else { exec::set_error(std::move(rcvr), std::forward<E>(e)); }
+			}
+			void set_stopped() noexcept {
+				if constexpr (Ch == upon_channel::stopped) {
+					try {
+						if constexpr (std::is_void_v<std::invoke_result_t<Fn>>) {
+							std::invoke(std::move(fn));
+							exec::set_value(std::move(rcvr));
+						} else {
+							exec::set_value(std::move(rcvr), std::invoke(std::move(fn)));
+						}
+					} catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+				} else { exec::set_stopped(std::move(rcvr)); }
+			}
+		};
+
+		template <typename S, typename Fn, upon_channel Ch>
+		struct upon_sender {
+			using sender_concept = sender_t;
+			S sndr;
+			[[no_unique_address]] Fn fn;
+			[[nodiscard]] constexpr auto get_env() const noexcept { return exec::get_env(sndr); }
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return typename upon_map_all<completion_signatures_of_t<S, Env>, Fn, Ch>::type{};
+			}
+			template <receiver R> auto connect(R&& r) && {
+				return exec::connect(std::move(sndr), upon_receiver<std::decay_t<R>, Fn, Ch>{ std::forward<R>(r), std::move(fn) });
+			}
+			template <receiver R> auto connect(R&& r) const& {
+				return exec::connect(sndr, upon_receiver<std::decay_t<R>, Fn, Ch>{ std::forward<R>(r), fn });
+			}
+		};
+
+		template <typename Fn, upon_channel Ch>
+		struct upon_closure : sender_adaptor_closure<upon_closure<Fn, Ch>> {
+			[[no_unique_address]] Fn fn;
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) && {
+				return upon_sender<std::decay_t<S>, Fn, Ch>{ std::forward<S>(s), std::move(fn) };
+			}
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const& {
+				return upon_sender<std::decay_t<S>, Fn, Ch>{ std::forward<S>(s), fn };
+			}
+		};
+	}
+
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto then(S&& s, Fn&& fn) {
+		return detail::upon_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::value>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto then(Fn&& fn) {
+		return detail::upon_closure<std::decay_t<Fn>, detail::upon_channel::value>{ {}, std::forward<Fn>(fn) };
+	}
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto upon_error(S&& s, Fn&& fn) {
+		return detail::upon_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::error>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto upon_error(Fn&& fn) {
+		return detail::upon_closure<std::decay_t<Fn>, detail::upon_channel::error>{ {}, std::forward<Fn>(fn) };
+	}
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto upon_stopped(S&& s, Fn&& fn) {
+		return detail::upon_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::stopped>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto upon_stopped(Fn&& fn) {
+		return detail::upon_closure<std::decay_t<Fn>, detail::upon_channel::stopped>{ {}, std::forward<Fn>(fn) };
+	}
+
+	// =========================================================================
+	// 8. Adaptors: let_value / let_error / let_stopped
+	// =========================================================================
+
+	namespace detail {
+		template <typename Sig, typename Fn, typename Env, upon_channel Ch>
+		struct let_sig_map { using type = completion_signatures<Sig>; };
+		template <typename... As, typename Fn, typename Env>
+		struct let_sig_map<set_value_t(As...), Fn, Env, upon_channel::value> {
+			using type = merge_completion_signatures_t<
+				completion_signatures_of_t<std::invoke_result_t<Fn, As...>, Env>,
+				completion_signatures<set_error_t(std::exception_ptr)>>;
+		};
+		template <typename E, typename Fn, typename Env>
+		struct let_sig_map<set_error_t(E), Fn, Env, upon_channel::error> {
+			using type = merge_completion_signatures_t<
+				completion_signatures_of_t<std::invoke_result_t<Fn, E>, Env>,
+				completion_signatures<set_error_t(std::exception_ptr)>>;
+		};
+		template <typename Fn, typename Env>
+		struct let_sig_map<set_stopped_t(), Fn, Env, upon_channel::stopped> {
+			using type = merge_completion_signatures_t<
+				completion_signatures_of_t<std::invoke_result_t<Fn>, Env>,
+				completion_signatures<set_error_t(std::exception_ptr)>>;
+		};
+
+		template <typename Sigs, typename Fn, typename Env, upon_channel Ch> struct let_map_all;
+		template <typename... Sigs, typename Fn, typename Env, upon_channel Ch>
+		struct let_map_all<completion_signatures<Sigs...>, Fn, Env, Ch> {
+			using type = typename merge_sigs<typename let_sig_map<Sigs, Fn, Env, Ch>::type...>::type;
+		};
+
+		template <typename Sig, typename Fn, typename InnerRcvr, upon_channel Ch>
+		struct let_inner_op_for { using type = type_list<>; };
+		template <typename... As, typename Fn, typename InnerRcvr>
+		struct let_inner_op_for<set_value_t(As...), Fn, InnerRcvr, upon_channel::value> {
+			using type = type_list<connect_result_t<std::invoke_result_t<Fn, As...>, InnerRcvr>>;
+		};
+		template <typename E, typename Fn, typename InnerRcvr>
+		struct let_inner_op_for<set_error_t(E), Fn, InnerRcvr, upon_channel::error> {
+			using type = type_list<connect_result_t<std::invoke_result_t<Fn, E>, InnerRcvr>>;
+		};
+		template <typename Fn, typename InnerRcvr>
+		struct let_inner_op_for<set_stopped_t(), Fn, InnerRcvr, upon_channel::stopped> {
+			using type = type_list<connect_result_t<std::invoke_result_t<Fn>, InnerRcvr>>;
+		};
+
+		template <typename Sigs, typename Fn, typename InnerRcvr, upon_channel Ch> struct let_inner_variant;
+		template <typename... Sigs, typename Fn, typename InnerRcvr, upon_channel Ch>
+		struct let_inner_variant<completion_signatures<Sigs...>, Fn, InnerRcvr, Ch> {
+			using all = typename concat_lists<type_list<std::monostate>, typename let_inner_op_for<Sigs, Fn, InnerRcvr, Ch>::type...>::type;
+			using uniq = typename unique_list<all>::type;
+			using type = typename apply_list<uniq, std::variant>::type;
+		};
+
+		template <typename S, typename Fn, upon_channel Ch>
+		struct let_sender {
+			using sender_concept = sender_t;
+			S sndr;
+			[[no_unique_address]] Fn fn;
+
+			template <typename R>
+			struct op {
+				using operation_state_concept = operation_state_t;
+				using env_t = decltype(exec::get_env(std::declval<const R&>()));
+
+				struct inner_rcvr {
+					using receiver_concept = receiver_t;
+					op* self;
+					[[nodiscard]] env_t get_env() const noexcept { return exec::get_env(self->rcvr); }
+					template <typename... As> void set_value(As&&... as) noexcept { exec::set_value(std::move(self->rcvr), std::forward<As>(as)...); }
+					template <typename E> void set_error(E&& e) noexcept { exec::set_error(std::move(self->rcvr), std::forward<E>(e)); }
+					void set_stopped() noexcept { exec::set_stopped(std::move(self->rcvr)); }
+				};
+
+				struct outer_rcvr {
+					using receiver_concept = receiver_t;
+					op* self;
+					[[nodiscard]] env_t get_env() const noexcept { return exec::get_env(self->rcvr); }
+
+					template <typename Next>
+					void run_next(Next&& next) noexcept {
+						using op_t = connect_result_t<Next, inner_rcvr>;
+						auto& inner = self->inner_op.template emplace<op_t>(exec::connect(std::forward<Next>(next), inner_rcvr{ self }));
+						exec::start(inner);
+					}
+
+					template <typename... As> void set_value(As&&... as) noexcept {
+						if constexpr (Ch == upon_channel::value) {
+							try { run_next(std::invoke(std::move(self->fn), std::forward<As>(as)...)); }
+							catch (...) { exec::set_error(std::move(self->rcvr), std::current_exception()); }
+						} else { exec::set_value(std::move(self->rcvr), std::forward<As>(as)...); }
+					}
+					template <typename E> void set_error(E&& e) noexcept {
+						if constexpr (Ch == upon_channel::error) {
+							try { run_next(std::invoke(std::move(self->fn), std::forward<E>(e))); }
+							catch (...) { exec::set_error(std::move(self->rcvr), std::current_exception()); }
+						} else { exec::set_error(std::move(self->rcvr), std::forward<E>(e)); }
+					}
+					void set_stopped() noexcept {
+						if constexpr (Ch == upon_channel::stopped) {
+							try { run_next(std::invoke(std::move(self->fn))); }
+							catch (...) { exec::set_error(std::move(self->rcvr), std::current_exception()); }
+						} else { exec::set_stopped(std::move(self->rcvr)); }
+					}
+				};
+
+				using inner_variant_t = typename let_inner_variant<completion_signatures_of_t<S, env_t>, Fn, inner_rcvr, Ch>::type;
+
+				[[no_unique_address]] R rcvr;
+				[[no_unique_address]] Fn fn;
+				inner_variant_t inner_op{};
+				connect_result_t<S, outer_rcvr> outer_op;
+
+				op(S&& s, Fn&& f, R&& r)
+					: rcvr(std::move(r)), fn(std::move(f)), outer_op(exec::connect(std::move(s), outer_rcvr{ this })) {}
+				op(const op&) = delete;
+				op& operator=(const op&) = delete;
+				void start() noexcept { exec::start(outer_op); }
+			};
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return typename let_map_all<completion_signatures_of_t<S, Env>, Fn, Env, Ch>::type{};
+			}
+			template <receiver R> auto connect(R&& r) && { return op<std::decay_t<R>>(std::move(sndr), std::move(fn), std::forward<R>(r)); }
+			template <receiver R> auto connect(R&& r) const& { return op<std::decay_t<R>>(S(sndr), Fn(fn), std::forward<R>(r)); }
+		};
+
+		template <typename Fn, upon_channel Ch>
+		struct let_closure : sender_adaptor_closure<let_closure<Fn, Ch>> {
+			[[no_unique_address]] Fn fn;
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) && {
+				return let_sender<std::decay_t<S>, Fn, Ch>{ std::forward<S>(s), std::move(fn) };
+			}
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const& {
+				return let_sender<std::decay_t<S>, Fn, Ch>{ std::forward<S>(s), fn };
+			}
+		};
+	}
+
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto let_value(S&& s, Fn&& fn) {
+		return detail::let_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::value>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto let_value(Fn&& fn) {
+		return detail::let_closure<std::decay_t<Fn>, detail::upon_channel::value>{ {}, std::forward<Fn>(fn) };
+	}
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto let_error(S&& s, Fn&& fn) {
+		return detail::let_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::error>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto let_error(Fn&& fn) {
+		return detail::let_closure<std::decay_t<Fn>, detail::upon_channel::error>{ {}, std::forward<Fn>(fn) };
+	}
+	template <sender S, typename Fn> [[nodiscard]] constexpr auto let_stopped(S&& s, Fn&& fn) {
+		return detail::let_sender<std::decay_t<S>, std::decay_t<Fn>, detail::upon_channel::stopped>{ std::forward<S>(s), std::forward<Fn>(fn) };
+	}
+	template <typename Fn> [[nodiscard]] constexpr auto let_stopped(Fn&& fn) {
+		return detail::let_closure<std::decay_t<Fn>, detail::upon_channel::stopped>{ {}, std::forward<Fn>(fn) };
+	}
+
+	// =========================================================================
+	// 9. Adaptors: starts_on / continues_on / schedule_from / on
+	// =========================================================================
+
+	template <scheduler Sch, sender S>
+	[[nodiscard]] constexpr auto starts_on(Sch&& sch, S&& s) {
+		return let_value(schedule(std::forward<Sch>(sch)),
+			[s = std::forward<S>(s)]() mutable { return std::move(s); });
+	}
+
+	namespace detail {
+		template <typename S, typename Sch>
+		struct continues_on_sender {
+			using sender_concept = sender_t;
+			S sndr;
+			Sch sch;
+
+			struct env_t {
+				Sch sch;
+				[[nodiscard]] constexpr Sch query(get_completion_scheduler_t<set_value_t>) const noexcept { return sch; }
+			};
+			[[nodiscard]] constexpr env_t get_env() const noexcept { return { sch }; }
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return merge_completion_signatures_t<
+					completion_signatures_of_t<S, Env>,
+					completion_signatures<set_error_t(std::exception_ptr), set_stopped_t()>>{};
+			}
+
+			template <typename R>
+			struct op {
+				using operation_state_concept = operation_state_t;
+				using env_t = decltype(exec::get_env(std::declval<const R&>()));
+				using sigs_t = completion_signatures_of_t<S, env_t>;
+				using payload_t = typename nonempty_value_variant<sigs_t, std::tuple>::type;
+				using error_t = typename nonempty_error_variant<sigs_t>::type;
+
+				enum class kind : std::uint8_t { none, value, error, stopped };
+
+				struct sched_rcvr {
+					using receiver_concept = receiver_t;
+					op* self;
+					[[nodiscard]] env_t get_env() const noexcept { return exec::get_env(self->rcvr); }
+					void set_value() noexcept {
+						switch (self->ch) {
+						case kind::value:
+							std::visit([this](auto&& item) {
+								if constexpr (!std::same_as<std::decay_t<decltype(item)>, std::monostate>) {
+									std::apply([this](auto&&... vs) {
+										exec::set_value(std::move(self->rcvr), std::forward<decltype(vs)>(vs)...);
+									}, std::move(item));
+								}
+							}, std::move(self->values));
+							break;
+						case kind::error:
+							std::visit([this](auto&& e) {
+								if constexpr (!std::same_as<std::decay_t<decltype(e)>, std::monostate>) {
+									exec::set_error(std::move(self->rcvr), std::forward<decltype(e)>(e));
+								}
+							}, std::move(self->errors));
+							break;
+						default:
+							exec::set_stopped(std::move(self->rcvr));
+							break;
+						}
+					}
+					template <typename E> void set_error(E&& e) noexcept { exec::set_error(std::move(self->rcvr), std::forward<E>(e)); }
+					void set_stopped() noexcept { exec::set_stopped(std::move(self->rcvr)); }
+				};
+
+				struct src_rcvr {
+					using receiver_concept = receiver_t;
+					op* self;
+					[[nodiscard]] env_t get_env() const noexcept { return exec::get_env(self->rcvr); }
+					template <typename... As> void set_value(As&&... as) noexcept {
+						try {
+							self->values.template emplace<std::tuple<std::decay_t<As>...>>(std::forward<As>(as)...);
+							self->ch = kind::value;
+							exec::start(self->sched_op);
+						} catch (...) { exec::set_error(std::move(self->rcvr), std::current_exception()); }
+					}
+					template <typename E> void set_error(E&& e) noexcept {
+						try {
+							self->errors.template emplace<std::decay_t<E>>(std::forward<E>(e));
+							self->ch = kind::error;
+							exec::start(self->sched_op);
+						} catch (...) { exec::set_error(std::move(self->rcvr), std::current_exception()); }
+					}
+					void set_stopped() noexcept {
+						self->ch = kind::stopped;
+						exec::start(self->sched_op);
+					}
+				};
+
+				[[no_unique_address]] R rcvr;
+				kind ch{ kind::none };
+				payload_t values{};
+				error_t errors{};
+				connect_result_t<schedule_result_t<Sch>, sched_rcvr> sched_op;
+				connect_result_t<S, src_rcvr> src_op;
+
+				op(S&& s, Sch sc, R&& r)
+					: rcvr(std::move(r)),
+					  sched_op(exec::connect(exec::schedule(sc), sched_rcvr{ this })),
+					  src_op(exec::connect(std::move(s), src_rcvr{ this })) {}
+				op(const op&) = delete;
+				op& operator=(const op&) = delete;
+				void start() noexcept { exec::start(src_op); }
+			};
+
+			template <receiver R> auto connect(R&& r) && { return op<std::decay_t<R>>(std::move(sndr), sch, std::forward<R>(r)); }
+			template <receiver R> auto connect(R&& r) const& { return op<std::decay_t<R>>(S(sndr), sch, std::forward<R>(r)); }
+		};
+
+		template <typename Sch>
+		struct continues_on_closure : sender_adaptor_closure<continues_on_closure<Sch>> {
+			Sch sch;
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const {
+				return continues_on_sender<std::decay_t<S>, Sch>{ std::forward<S>(s), sch };
+			}
+		};
+	}
+
+	template <sender S, scheduler Sch> [[nodiscard]] constexpr auto continues_on(S&& s, Sch sch) {
+		return detail::continues_on_sender<std::decay_t<S>, Sch>{ std::forward<S>(s), sch };
+	}
+	template <scheduler Sch> [[nodiscard]] constexpr auto continues_on(Sch sch) {
+		return detail::continues_on_closure<Sch>{ {}, sch };
+	}
+	template <scheduler Sch, sender S> [[nodiscard]] constexpr auto schedule_from(Sch sch, S&& s) {
+		return continues_on(std::forward<S>(s), sch);
+	}
+	template <scheduler Sch, sender S> [[nodiscard]] constexpr auto on(Sch sch, S&& s) {
+		return starts_on(sch, std::forward<S>(s));
+	}
+
+	// =========================================================================
+	// 10. Adaptors: bulk / into_variant / stopped_as_optional / stopped_as_error
+	// =========================================================================
+
+	namespace detail {
+		template <typename S, typename Shape, typename Fn>
+		struct bulk_sender {
+			using sender_concept = sender_t;
+			S sndr;
+			Shape shape;
+			[[no_unique_address]] Fn fn;
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return merge_completion_signatures_t<completion_signatures_of_t<S, Env>,
+					completion_signatures<set_error_t(std::exception_ptr)>>{};
+			}
+
+			template <typename R>
+			struct rcvr_impl {
+				using receiver_concept = receiver_t;
+				[[no_unique_address]] R rcvr;
+				Shape shape;
+				[[no_unique_address]] Fn fn;
+				[[nodiscard]] auto get_env() const noexcept { return exec::get_env(rcvr); }
+				template <typename... As> void set_value(As&&... as) noexcept {
+					try {
+						for (Shape i = 0; i < shape; ++i) std::invoke(fn, i, as...);
+						exec::set_value(std::move(rcvr), std::forward<As>(as)...);
+					} catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+				}
+				template <typename E> void set_error(E&& e) noexcept { exec::set_error(std::move(rcvr), std::forward<E>(e)); }
+				void set_stopped() noexcept { exec::set_stopped(std::move(rcvr)); }
+			};
+
+			template <receiver R> auto connect(R&& r) && {
+				return exec::connect(std::move(sndr), rcvr_impl<std::decay_t<R>>{ std::forward<R>(r), shape, std::move(fn) });
+			}
+			template <receiver R> auto connect(R&& r) const& {
+				return exec::connect(sndr, rcvr_impl<std::decay_t<R>>{ std::forward<R>(r), shape, fn });
+			}
+		};
+
+		template <typename Shape, typename Fn>
+		struct bulk_closure : sender_adaptor_closure<bulk_closure<Shape, Fn>> {
+			Shape shape;
+			[[no_unique_address]] Fn fn;
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) && {
+				return bulk_sender<std::decay_t<S>, Shape, Fn>{ std::forward<S>(s), shape, std::move(fn) };
+			}
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const& {
+				return bulk_sender<std::decay_t<S>, Shape, Fn>{ std::forward<S>(s), shape, fn };
+			}
+		};
+
+		template <typename S>
+		struct into_variant_sender {
+			using sender_concept = sender_t;
+			S sndr;
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				using V = typename nonempty_value_variant<completion_signatures_of_t<S, Env>, std::tuple>::type;
+				return merge_completion_signatures_t<
+					completion_signatures<set_value_t(V), set_error_t(std::exception_ptr)>,
+					transform_completion_signatures<S, Env, completion_signatures<>, empty_value_sigs_t>>{};
+			}
+
+			template <typename R>
+			struct rcvr_impl {
+				using receiver_concept = receiver_t;
+				[[no_unique_address]] R rcvr;
+				using V = typename nonempty_value_variant<
+					completion_signatures_of_t<S, decltype(exec::get_env(std::declval<const R&>()))>, std::tuple>::type;
+				[[nodiscard]] auto get_env() const noexcept { return exec::get_env(rcvr); }
+				template <typename... As> void set_value(As&&... as) noexcept {
+					try { exec::set_value(std::move(rcvr), V(std::tuple<std::decay_t<As>...>(std::forward<As>(as)...))); }
+					catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+				}
+				template <typename E> void set_error(E&& e) noexcept { exec::set_error(std::move(rcvr), std::forward<E>(e)); }
+				void set_stopped() noexcept { exec::set_stopped(std::move(rcvr)); }
+			};
+
+			template <receiver R> auto connect(R&& r) && { return exec::connect(std::move(sndr), rcvr_impl<std::decay_t<R>>{ std::forward<R>(r) }); }
+			template <receiver R> auto connect(R&& r) const& { return exec::connect(sndr, rcvr_impl<std::decay_t<R>>{ std::forward<R>(r) }); }
+		};
+
+		struct into_variant_closure : sender_adaptor_closure<into_variant_closure> {
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const {
+				return into_variant_sender<std::decay_t<S>>{ std::forward<S>(s) };
+			}
+		};
+
+		template <typename S>
+		struct stopped_as_optional_sender {
+			using sender_concept = sender_t;
+			S sndr;
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				using Tup = typename first_value_tuple<completion_signatures_of_t<S, Env>>::type;
+				using Value = std::conditional_t<std::tuple_size_v<Tup> == 1,
+					std::tuple_element_t<0, std::conditional_t<std::tuple_size_v<Tup> == 0, std::tuple<std::monostate>, Tup>>,
+					Tup>;
+				return transform_completion_signatures<S, Env,
+					completion_signatures<set_value_t(std::optional<std::decay_t<Value>>)>,
+					empty_value_sigs_t, completion_signatures, completion_signatures<>>{};
+			}
+
+			template <typename R>
+			struct rcvr_impl {
+				using receiver_concept = receiver_t;
+				[[no_unique_address]] R rcvr;
+				using Env = decltype(exec::get_env(std::declval<const R&>()));
+				using Tup = typename first_value_tuple<completion_signatures_of_t<S, Env>>::type;
+				using Opt = std::optional<std::conditional_t<std::tuple_size_v<Tup> == 1,
+					std::decay_t<std::tuple_element_t<0, std::conditional_t<std::tuple_size_v<Tup> == 0, std::tuple<std::monostate>, Tup>>>,
+					std::decay_t<Tup>>>;
+
+				[[nodiscard]] auto get_env() const noexcept { return exec::get_env(rcvr); }
+				template <typename... As> void set_value(As&&... as) noexcept {
+					if constexpr (sizeof...(As) == 1) exec::set_value(std::move(rcvr), Opt(std::forward<As>(as)...));
+					else exec::set_value(std::move(rcvr), Opt(std::in_place, std::forward<As>(as)...));
+				}
+				template <typename E> void set_error(E&& e) noexcept { exec::set_error(std::move(rcvr), std::forward<E>(e)); }
+				void set_stopped() noexcept { exec::set_value(std::move(rcvr), Opt{ std::nullopt }); }
+			};
+
+			template <receiver R> auto connect(R&& r) && { return exec::connect(std::move(sndr), rcvr_impl<std::decay_t<R>>{ std::forward<R>(r) }); }
+			template <receiver R> auto connect(R&& r) const& { return exec::connect(sndr, rcvr_impl<std::decay_t<R>>{ std::forward<R>(r) }); }
+		};
+
+		struct stopped_as_optional_closure : sender_adaptor_closure<stopped_as_optional_closure> {
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const {
+				return stopped_as_optional_sender<std::decay_t<S>>{ std::forward<S>(s) };
+			}
+		};
+
+		template <typename S, typename E>
+		struct stopped_as_error_sender {
+			using sender_concept = sender_t;
+			S sndr;
+			E err;
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return transform_completion_signatures<S, Env,
+					completion_signatures<set_error_t(E)>,
+					completion_signatures, completion_signatures, completion_signatures<>>{};
+			}
+
+			template <typename R>
+			struct rcvr_impl {
+				using receiver_concept = receiver_t;
+				[[no_unique_address]] R rcvr;
+				E err;
+				[[nodiscard]] auto get_env() const noexcept { return exec::get_env(rcvr); }
+				template <typename... As> void set_value(As&&... as) noexcept { exec::set_value(std::move(rcvr), std::forward<As>(as)...); }
+				template <typename Er> void set_error(Er&& e) noexcept { exec::set_error(std::move(rcvr), std::forward<Er>(e)); }
+				void set_stopped() noexcept { exec::set_error(std::move(rcvr), std::move(err)); }
+			};
+
+			template <receiver R> auto connect(R&& r) && { return exec::connect(std::move(sndr), rcvr_impl<std::decay_t<R>>{ std::forward<R>(r), std::move(err) }); }
+			template <receiver R> auto connect(R&& r) const& { return exec::connect(sndr, rcvr_impl<std::decay_t<R>>{ std::forward<R>(r), err }); }
+		};
+
+		template <typename E>
+		struct stopped_as_error_closure : sender_adaptor_closure<stopped_as_error_closure<E>> {
+			E err;
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) && {
+				return stopped_as_error_sender<std::decay_t<S>, E>{ std::forward<S>(s), std::move(err) };
+			}
+			template <sender S> [[nodiscard]] constexpr auto operator()(S&& s) const& {
+				return stopped_as_error_sender<std::decay_t<S>, E>{ std::forward<S>(s), err };
+			}
+		};
+	}
+
+	template <sender S, std::integral Shape, typename Fn> [[nodiscard]] constexpr auto bulk(S&& s, Shape shape, Fn&& fn) {
+		return detail::bulk_sender<std::decay_t<S>, Shape, std::decay_t<Fn>>{ std::forward<S>(s), shape, std::forward<Fn>(fn) };
+	}
+	template <std::integral Shape, typename Fn> [[nodiscard]] constexpr auto bulk(Shape shape, Fn&& fn) {
+		return detail::bulk_closure<Shape, std::decay_t<Fn>>{ {}, shape, std::forward<Fn>(fn) };
+	}
+	template <sender S> [[nodiscard]] constexpr auto into_variant(S&& s) {
+		return detail::into_variant_sender<std::decay_t<S>>{ std::forward<S>(s) };
+	}
+	[[nodiscard]] constexpr auto into_variant() noexcept { return detail::into_variant_closure{}; }
+	template <sender S> [[nodiscard]] constexpr auto stopped_as_optional(S&& s) {
+		return detail::stopped_as_optional_sender<std::decay_t<S>>{ std::forward<S>(s) };
+	}
+	[[nodiscard]] constexpr auto stopped_as_optional() noexcept { return detail::stopped_as_optional_closure{}; }
+	template <sender S, typename E> [[nodiscard]] constexpr auto stopped_as_error(S&& s, E&& e) {
+		return detail::stopped_as_error_sender<std::decay_t<S>, std::decay_t<E>>{ std::forward<S>(s), std::forward<E>(e) };
+	}
+	template <typename E> [[nodiscard]] constexpr auto stopped_as_error(E&& e) {
+		return detail::stopped_as_error_closure<std::decay_t<E>>{ {}, std::forward<E>(e) };
+	}
+
+	// =========================================================================
+	// 11. when_all / when_all_with_variant / split
+	// =========================================================================
+
+	namespace detail {
+		struct stop_forwarder {
+			inplace_stop_source* target;
+			void operator()() const noexcept { target->request_stop(); }
+		};
+
+		template <typename ValTuple, typename ErrSigs> struct unpack_val_sig;
+		template <typename... Ts, typename... Errs>
+		struct unpack_val_sig<std::tuple<Ts...>, completion_signatures<Errs...>> {
+			using type = completion_signatures<set_value_t(Ts...), Errs...>;
+		};
+
+		template <typename... Sndrs>
+		struct when_all_sender {
+			using sender_concept = sender_t;
+			std::tuple<Sndrs...> sndrs;
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				using merged_errs = merge_completion_signatures_t<
+					completion_signatures<set_error_t(std::exception_ptr), set_stopped_t()>,
+					error_types_of_t<Sndrs, Env, completion_signatures>...>;
+				using val_tuple = decltype(std::tuple_cat(std::declval<typename first_value_tuple<completion_signatures_of_t<Sndrs, Env>>::type>()...));
+				return typename unpack_val_sig<val_tuple, merged_errs>::type{};
+			}
+
+			template <typename R>
+			struct op {
+				using operation_state_concept = operation_state_t;
+				using env_t = decltype(exec::get_env(std::declval<const R&>()));
+				using parent_token_t = decltype(get_stop_token(std::declval<const env_t&>()));
+				using stop_cb_t = typename parent_token_t::template callback_type<stop_forwarder>;
+
+				struct child_env {
+					const env_t* parent;
+					const inplace_stop_source* src;
+					[[nodiscard]] inplace_stop_token query(get_stop_token_t) const noexcept { return src->get_token(); }
+					template <typename Q>
+						requires requires(const env_t& e, Q q) { e.query(q); }
+					[[nodiscard]] decltype(auto) query(Q q) const noexcept { return parent->query(q); }
+				};
+
+				template <std::size_t I>
+				struct child_rcvr {
+					using receiver_concept = receiver_t;
+					op* self;
+					[[nodiscard]] child_env get_env() const noexcept { return { &self->penv, &self->stop_src }; }
+					template <typename... As> void set_value(As&&... as) noexcept {
+						try { std::get<I>(self->values).emplace(std::forward<As>(as)...); }
+						catch (...) { self->record_error(std::current_exception()); }
+						self->arrive();
+					}
+					template <typename E> void set_error(E&& e) noexcept {
+						self->record_error(std::forward<E>(e));
+						self->arrive();
+					}
+					void set_stopped() noexcept {
+						self->record_stopped();
+						self->arrive();
+					}
+				};
+
+				template <typename E>
+				void record_error(E&& e) noexcept {
+					bool exp = false;
+					if (has_failure.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
+						try {
+							if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) error = std::forward<E>(e);
+							else error = std::make_exception_ptr(std::forward<E>(e));
+						} catch (...) { error = std::current_exception(); }
+						stop_src.request_stop();
+					}
+				}
+				void record_stopped() noexcept {
+					bool exp = false;
+					if (has_failure.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
+						stopped = true;
+						stop_src.request_stop();
+					}
+				}
+				void arrive() noexcept {
+					if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+						stop_cb.reset();
+						if (has_failure.load(std::memory_order_acquire)) {
+							if (stopped) exec::set_stopped(std::move(rcvr));
+							else exec::set_error(std::move(rcvr), std::move(error));
+						} else {
+							auto all = std::apply([](auto&... opts) { return std::tuple_cat(std::move(*opts)...); }, values);
+							std::apply([this](auto&&... vs) {
+								exec::set_value(std::move(rcvr), std::forward<decltype(vs)>(vs)...);
+							}, std::move(all));
+						}
+					}
+				}
+
+				using values_tuple_t = std::tuple<std::optional<typename first_value_tuple<completion_signatures_of_t<Sndrs, env_t>>::type>...>;
+				template <std::size_t... Is>
+				static auto make_ops_type(std::index_sequence<Is...>) -> std::tuple<connect_result_t<Sndrs, child_rcvr<Is>>...>;
+				using ops_tuple_t = decltype(make_ops_type(std::index_sequence_for<Sndrs...>{}));
+
+				[[no_unique_address]] R rcvr;
+				env_t penv;
+				inplace_stop_source stop_src{};
+				std::optional<stop_cb_t> stop_cb{};
+				std::atomic<std::size_t> remaining{ sizeof...(Sndrs) };
+				std::atomic<bool> has_failure{ false };
+				bool stopped{ false };
+				std::exception_ptr error{};
+				values_tuple_t values{};
+				ops_tuple_t child_ops;
+
+				template <std::size_t... Is>
+				op(std::tuple<Sndrs...>&& ss, R&& r, std::index_sequence<Is...>)
+					: rcvr(std::move(r)), penv(exec::get_env(rcvr)),
+					  child_ops(exec::connect(std::get<Is>(std::move(ss)), child_rcvr<Is>{ this })...) {}
+				op(const op&) = delete;
+				op& operator=(const op&) = delete;
+
+				void start() noexcept {
+					stop_cb.emplace(get_stop_token(penv), stop_forwarder{ &stop_src });
+					if (stop_src.stop_requested()) {
+						stop_cb.reset();
+						exec::set_stopped(std::move(rcvr));
+						return;
+					}
+					std::apply([](auto&... c) { (exec::start(c), ...); }, child_ops);
+				}
+			};
+
+			template <receiver R> auto connect(R&& r) && {
+				return op<std::decay_t<R>>(std::move(sndrs), std::forward<R>(r), std::index_sequence_for<Sndrs...>{});
+			}
+			template <receiver R> auto connect(R&& r) const& {
+				return op<std::decay_t<R>>(std::tuple<Sndrs...>(sndrs), std::forward<R>(r), std::index_sequence_for<Sndrs...>{});
+			}
+		};
+
+		template <typename Tuple> struct split_value_sigs;
+		template <typename... Ts> struct split_value_sigs<std::tuple<Ts...>> {
+			using type = completion_signatures<set_value_t(Ts...), set_error_t(std::exception_ptr), set_stopped_t()>;
+		};
+
+		// @brief 共享惰性状态：引用计数归零即就地 delete（无延迟回收）。
+		template <typename S>
+		struct split_shared_state {
+			using val_t = typename first_value_tuple<completion_signatures_of_t<S, empty_env>>::type;
+			enum class status : std::uint8_t { value, error, stopped };
+			struct waiter_base { waiter_base* next{ nullptr }; void (*notify)(waiter_base*) noexcept { nullptr }; };
+			static constexpr std::uintptr_t kIdle = 0;
+			static constexpr std::uintptr_t kDone = 2;
+
+			struct internal_rcvr {
+				using receiver_concept = receiver_t;
+				split_shared_state* self;
+				struct env_t {
+					const inplace_stop_source* src;
+					[[nodiscard]] inplace_stop_token query(get_stop_token_t) const noexcept { return src->get_token(); }
+				};
+				[[nodiscard]] env_t get_env() const noexcept { return { &self->stop_src }; }
+				template <typename... As> void set_value(As&&... as) noexcept {
+					try { self->value.emplace(std::forward<As>(as)...); self->st = status::value; }
+					catch (...) { self->error = std::current_exception(); self->st = status::error; }
+					self->finish();
+				}
+				template <typename E> void set_error(E&& e) noexcept {
+					if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) self->error = std::forward<E>(e);
+					else self->error = std::make_exception_ptr(std::forward<E>(e));
+					self->st = status::error;
+					self->finish();
+				}
+				void set_stopped() noexcept { self->st = status::stopped; self->finish(); }
+			};
+
+			std::atomic<std::size_t> refs{ 1 };
+			std::atomic<std::uintptr_t> word{ kIdle };
+			inplace_stop_source stop_src{};
+			status st{ status::stopped };
+			std::optional<val_t> value{};
+			std::exception_ptr error{};
+			connect_result_t<S, internal_rcvr> inner_op;
+
+			explicit split_shared_state(S&& s) : inner_op(exec::connect(std::move(s), internal_rcvr{ this })) {}
+			void add_ref() noexcept { refs.fetch_add(1, std::memory_order_relaxed); }
+			void release() noexcept { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+
+			void finish() noexcept {
+				std::uintptr_t w = word.load(std::memory_order_acquire);
+				waiter_base* list = nullptr;
+				for (;;) {
+					list = (w > kDone) ? reinterpret_cast<waiter_base*>(w & ~std::uintptr_t(1)) : nullptr;
+					if (word.compare_exchange_weak(w, kDone, std::memory_order_acq_rel, std::memory_order_relaxed)) break;
+				}
+				while (list) {
+					waiter_base* next = list->next;
+					list->next = nullptr;
+					list->notify(list);
+					list = next;
+				}
+			}
+
+			void attach_or_start(waiter_base* node) noexcept {
+				std::uintptr_t w = word.load(std::memory_order_acquire);
+				for (;;) {
+					if (w == kDone) { node->notify(node); return; }
+					if (w == kIdle) {
+						node->next = nullptr;
+						if (word.compare_exchange_weak(w, reinterpret_cast<std::uintptr_t>(node) | 1u,
+							std::memory_order_acq_rel, std::memory_order_relaxed)) {
+							exec::start(inner_op);
+							return;
+						}
+						continue;
+					}
+					node->next = (w > kDone) ? reinterpret_cast<waiter_base*>(w & ~std::uintptr_t(1)) : nullptr;
+					if (word.compare_exchange_weak(w, reinterpret_cast<std::uintptr_t>(node) | 1u,
+						std::memory_order_acq_rel, std::memory_order_relaxed)) return;
+				}
+			}
+		};
+
+		template <typename S>
+		struct split_sender {
+			using sender_concept = sender_t;
+			using state_t = split_shared_state<S>;
+			state_t* state{ nullptr };
+
+			explicit split_sender(S&& s) : state(new state_t(std::move(s))) {}
+			split_sender(const split_sender& o) noexcept : state(o.state) { if (state) state->add_ref(); }
+			split_sender(split_sender&& o) noexcept : state(std::exchange(o.state, nullptr)) {}
+			split_sender& operator=(const split_sender& o) noexcept {
+				if (this != &o) { if (state) state->release(); state = o.state; if (state) state->add_ref(); }
+				return *this;
+			}
+			split_sender& operator=(split_sender&& o) noexcept {
+				if (this != &o) { if (state) state->release(); state = std::exchange(o.state, nullptr); }
+				return *this;
+			}
+			~split_sender() noexcept { if (state) state->release(); }
+
+			template <typename Env = empty_env>
+			static constexpr auto get_completion_signatures() noexcept {
+				return typename split_value_sigs<typename state_t::val_t>::type{};
+			}
+
+			template <typename R>
+			struct op : state_t::waiter_base {
+				using operation_state_concept = operation_state_t;
+				state_t* state;
+				[[no_unique_address]] R rcvr;
+				op(state_t* st, R&& r) : state(st), rcvr(std::move(r)) {
+					state->add_ref();
+					this->notify = [](typename state_t::waiter_base* base) noexcept {
+						auto* self = static_cast<op*>(base);
+						state_t* s = self->state;
+						if (s->st == state_t::status::value) {
+							auto copy = *s->value;
+							std::apply([self](auto&&... vs) {
+								exec::set_value(std::move(self->rcvr), std::forward<decltype(vs)>(vs)...);
+							}, std::move(copy));
+						} else if (s->st == state_t::status::error) {
+							exec::set_error(std::move(self->rcvr), s->error);
+						} else { exec::set_stopped(std::move(self->rcvr)); }
+					};
+				}
+				op(const op&) = delete;
+				op& operator=(const op&) = delete;
+				~op() noexcept { if (state) state->release(); }
+				void start() noexcept { state->attach_or_start(this); }
+			};
+
+			template <receiver R> auto connect(R&& r) const { return op<std::decay_t<R>>(state, std::forward<R>(r)); }
+		};
+
+		struct split_closure : sender_adaptor_closure<split_closure> {
+			template <sender S> [[nodiscard]] auto operator()(S&& s) const { return split_sender<std::decay_t<S>>(std::forward<S>(s)); }
+		};
+	}
+
+	template <sender... Sndrs> [[nodiscard]] constexpr auto when_all(Sndrs&&... s) {
+		return detail::when_all_sender<std::decay_t<Sndrs>...>{ std::tuple<std::decay_t<Sndrs>...>(std::forward<Sndrs>(s)...) };
+	}
+	template <sender... Sndrs> [[nodiscard]] constexpr auto when_all_with_variant(Sndrs&&... s) {
+		return when_all(into_variant(std::forward<Sndrs>(s))...);
+	}
+	template <sender S> [[nodiscard]] auto split(S&& s) { return detail::split_sender<std::decay_t<S>>(std::forward<S>(s)); }
+	[[nodiscard]] constexpr auto split() noexcept { return detail::split_closure{}; }
+
+	// =========================================================================
+	// 12. sync_wait / sync_wait_with_variant
+	// =========================================================================
+
+	namespace detail {
+		template <typename ValueTuple>
+		struct sync_wait_state {
+			run_loop loop;
+			std::optional<ValueTuple> value;
+			std::exception_ptr error;
+			bool stopped{ false };
+		};
+		template <typename ValueTuple>
+		struct sync_wait_receiver {
+			using receiver_concept = receiver_t;
+			sync_wait_state<ValueTuple>* state;
+			struct env_t {
+				run_loop* loop;
+				[[nodiscard]] auto query(get_delegation_scheduler_t) const noexcept { return loop->get_scheduler(); }
+			};
+			[[nodiscard]] env_t get_env() const noexcept { return { &state->loop }; }
+			template <typename... As> void set_value(As&&... as) noexcept {
+				try { state->value.emplace(std::forward<As>(as)...); }
+				catch (...) { state->error = std::current_exception(); }
+				state->loop.finish();
+			}
+			template <typename E> void set_error(E&& e) noexcept {
+				if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) state->error = std::forward<E>(e);
+				else state->error = std::make_exception_ptr(std::forward<E>(e));
+				state->loop.finish();
+			}
+			void set_stopped() noexcept { state->stopped = true; state->loop.finish(); }
+		};
+	}
+
+	template <sender S>
+	[[nodiscard]] auto sync_wait(S&& s) {
+		using val_t = typename detail::first_value_tuple<completion_signatures_of_t<S, empty_env>>::type;
+		detail::sync_wait_state<val_t> state;
+		auto op = connect(std::forward<S>(s), detail::sync_wait_receiver<val_t>{ &state });
+		start(op);
+		state.loop.run();
+		if (state.error) std::rethrow_exception(state.error);
+		return std::move(state.value);
+	}
+	template <sender S> [[nodiscard]] auto sync_wait_with_variant(S&& s) {
+		return sync_wait(into_variant(std::forward<S>(s)));
+	}
+
+	// =========================================================================
+	// 13. Coroutine Interop: as_awaitable / with_awaitable_senders
+	// =========================================================================
+
+	namespace detail {
+		template <typename S>
+		struct sender_awaitable {
+			using val_t = typename first_value_tuple<completion_signatures_of_t<S, empty_env>>::type;
+			using result_t = std::conditional_t<std::tuple_size_v<val_t> == 0, void,
+				std::conditional_t<std::tuple_size_v<val_t> == 1,
+					std::tuple_element_t<0, std::conditional_t<std::tuple_size_v<val_t> == 0, std::tuple<std::monostate>, val_t>>,
+					val_t>>;
+
+			void complete() noexcept {
+				if (state.exchange(2, std::memory_order_acq_rel) == 1) {
+					cont.resume();
+				}
+			}
+
+			struct rcvr {
+				using receiver_concept = receiver_t;
+				sender_awaitable* self;
+				[[nodiscard]] empty_env get_env() const noexcept { return {}; }
+				template <typename... As> void set_value(As&&... as) noexcept {
+					try { self->value.emplace(std::forward<As>(as)...); }
+					catch (...) { self->error = std::current_exception(); }
+					self->complete();
+				}
+				template <typename E> void set_error(E&& e) noexcept {
+					if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) self->error = std::forward<E>(e);
+					else self->error = std::make_exception_ptr(std::forward<E>(e));
+					self->complete();
+				}
+				void set_stopped() noexcept {
+					self->stopped = true;
+					self->complete();
+				}
+			};
+
+			std::coroutine_handle<> cont{};
+			std::optional<val_t> value{};
+			std::exception_ptr error{};
+			bool stopped{ false };
+			std::atomic<std::uint8_t> state{ 0 };
+			connect_result_t<S, rcvr> op;
+
+			explicit sender_awaitable(S&& s) : op(connect(std::move(s), rcvr{ this })) {}
+			sender_awaitable(const sender_awaitable&) = delete;
+			sender_awaitable& operator=(const sender_awaitable&) = delete;
+			[[nodiscard]] bool await_ready() const noexcept { return false; }
+			bool await_suspend(std::coroutine_handle<> h) noexcept {
+				cont = h;
+				start(op);
+				return state.exchange(1, std::memory_order_acq_rel) != 2;
+			}
+			result_t await_resume() {
+				if (error) std::rethrow_exception(error);
+				if (stopped) throw std::runtime_error("sender stopped");
+				if constexpr (std::tuple_size_v<val_t> == 0) return;
+				else if constexpr (std::tuple_size_v<val_t> == 1) return std::get<0>(std::move(*value));
+				else return std::move(*value);
+			}
+		};
+	}
+
+	template <sender S> [[nodiscard]] auto as_awaitable(S&& s) {
+		return detail::sender_awaitable<std::decay_t<S>>(std::forward<S>(s));
+	}
+	template <typename Promise>
+	struct with_awaitable_senders {
+		template <typename Value>
+		[[nodiscard]] decltype(auto) await_transform(Value&& val) {
+			if constexpr (sender<Value>) return as_awaitable(std::forward<Value>(val));
+			else return std::forward<Value>(val);
+		}
+	};
+
+} // namespace exec
+
+// =============================================================================
+// common::lazy_task & combinators (unified, hardened, bridged to exec::*)
+// =============================================================================
+
 namespace common {
 	export template <typename T>
 	class lazy_task;
 
-	// @brief executor 抽象特征：支持成员函数约定或 executor_traits 特化。
-	// 约定成员：worker_count() / submit_work(std::move_only_function<void()>) / is_worker_of() /
-	// try_run_one() / stop_requested()；async::thread_pool 已内置特化。
+	// @brief executor 抽象特征。
 	export template <typename E>
 	struct executor_traits {
 		static std::size_t worker_count(E& e) noexcept { return e.worker_count(); }
@@ -23,34 +2154,17 @@ namespace common {
 
 	template <>
 	struct executor_traits<async::thread_pool> {
-		static std::size_t worker_count(async::thread_pool& pool) noexcept {
-			return pool.snapshot().thread_count;
-		}
-
+		static std::size_t worker_count(async::thread_pool& pool) noexcept { return pool.snapshot().thread_count; }
 		static bool submit(async::thread_pool& pool, std::move_only_function<void()> work) noexcept {
 			try {
-				if (pool.stop_requested()) {
-					return false;
-				}
+				if (pool.stop_requested()) return false;
 				pool.enqueue_detach(std::move(work));
 				return true;
-			}
-			catch (...) {
-				return false;
-			}
+			} catch (...) { return false; }
 		}
-
-		static bool is_worker_of(const async::thread_pool& pool) noexcept {
-			return async::thread_pool::current() == &pool;
-		}
-
-		static bool try_run_one(async::thread_pool& pool) noexcept {
-			return pool.try_run_one();
-		}
-
-		static bool stop_requested(const async::thread_pool& pool) noexcept {
-			return pool.stop_requested();
-		}
+		static bool is_worker_of(const async::thread_pool& pool) noexcept { return async::thread_pool::current() == &pool; }
+		static bool try_run_one(async::thread_pool& pool) noexcept { return pool.try_run_one(); }
+		static bool stop_requested(const async::thread_pool& pool) noexcept { return pool.stop_requested(); }
 	};
 
 	export template <typename E>
@@ -63,65 +2177,52 @@ namespace common {
 	};
 
 	namespace detail {
-		// @brief 依赖型 false，用于回调签名检查的静态断言。
-		template <typename>
-		inline constexpr bool dependent_false_v = false;
+		template <typename> inline constexpr bool dependent_false_v = false;
+		template <typename T> using value_storage_t = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
 
-		// @brief 依据元素数量与工作线程数选择动态 chunk 大小（4× 过订阅为经验值）。
+		template <typename Fn>
+		struct scope_exit {
+			Fn fn;
+			explicit scope_exit(Fn&& action) noexcept : fn(std::forward<Fn>(action)) {}
+			scope_exit(const scope_exit&) = delete;
+			scope_exit& operator=(const scope_exit&) = delete;
+			~scope_exit() { fn(); }
+		};
+		template <typename Fn> scope_exit(Fn) -> scope_exit<Fn>;
+
 		inline std::size_t compute_chunk_size(std::size_t n, std::size_t workers) noexcept {
-			if (n == 0 || workers == 0) {
-				return 1;
-			}
+			if (n == 0 || workers == 0) return 1;
 			const std::size_t target = workers * 4;
 			return n <= target ? 1 : n / target;
 		}
 
-		// @brief 统一调用用户回调：优先匹配 (element, stop_token)，否则匹配 (element)。
 		template <typename Fn, typename Element>
 		decltype(auto) invoke_element(Fn& fn, Element& element, std::stop_token token) {
-			if constexpr (std::invocable<Fn&, Element&, std::stop_token>) {
-				return std::invoke(fn, element, token);
-			}
-			else if constexpr (std::invocable<Fn&, Element&>) {
-				return std::invoke(fn, element);
-			}
-			else {
-				static_assert(dependent_false_v<Fn>,
-					"callback must be invocable as fn(element) or fn(element, std::stop_token)");
-			}
+			if constexpr (std::invocable<Fn&, Element&, std::stop_token>) return std::invoke(fn, element, token);
+			else if constexpr (std::invocable<Fn&, Element&>) return std::invoke(fn, element);
+			else static_assert(dependent_false_v<Fn>, "callback must be invocable as fn(element) or fn(element, std::stop_token)");
 		}
 
-		// @brief 轻量完成计数器：单原子 remaining 完成即为 0，atomic::wait/notify 等待。
 		struct completion_counter {
 			explicit completion_counter(std::size_t count) noexcept : remaining(count) {}
-
 			std::atomic<std::size_t> remaining;
-
 			void count_down() noexcept {
-				if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-					remaining.notify_all();
-				}
+				if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) remaining.notify_all();
 			}
-
-			[[nodiscard]] bool try_wait() const noexcept {
-				return remaining.load(std::memory_order_acquire) == 0;
-			}
-
+			[[nodiscard]] bool try_wait() const noexcept { return remaining.load(std::memory_order_acquire) == 0; }
 			void wait() const noexcept {
-				std::size_t count = remaining.load(std::memory_order_acquire);
-				while (count != 0) {
-					remaining.wait(count, std::memory_order_acquire);
-					count = remaining.load(std::memory_order_acquire);
+				std::size_t c = remaining.load(std::memory_order_acquire);
+				while (c != 0) {
+					remaining.wait(c, std::memory_order_acquire);
+					c = remaining.load(std::memory_order_acquire);
 				}
 			}
 		};
 
-		// @brief 首个异常槽：无锁 CAS 认领 + 发布标志，避免互斥锁。
 		struct error_slot {
 			std::atomic<bool> claimed{ false };
 			std::atomic<bool> published{ false };
 			std::exception_ptr error;
-
 			void capture(std::exception_ptr value) noexcept {
 				bool expected = false;
 				if (claimed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -129,27 +2230,14 @@ namespace common {
 					published.store(true, std::memory_order_release);
 				}
 			}
-
 			[[nodiscard]] std::exception_ptr get() const noexcept {
-				if (!published.load(std::memory_order_acquire)) {
-					return {};
-				}
-				return error;
+				return published.load(std::memory_order_acquire) ? error : std::exception_ptr{};
 			}
 		};
 
-		// @brief 平行分派上下文：done 按 chunk 计数，active_tasks 记录已提交的 worker 任务。
+		// 栈上 dispatch_context：消除每次 parallel_dispatch 的 N+1 次 shared_ptr 分配。
 		template <typename Work>
 		struct dispatch_context {
-			using work_type = Work;
-
-			dispatch_context(std::size_t n_, std::size_t chunk_, std::size_t num_chunks_,
-				const std::shared_ptr<std::stop_source>& source, work_type work_)
-				: n(n_), chunk(chunk_), num_chunks(num_chunks_),
-				  done(num_chunks_),
-				  stop_src(source), work(std::move(work_)) {
-			}
-
 			std::size_t n;
 			std::size_t chunk;
 			std::size_t num_chunks;
@@ -157,79 +2245,60 @@ namespace common {
 			std::atomic<std::size_t> cursor{ 0 };
 			std::atomic<std::size_t> active_tasks{ 0 };
 			error_slot first_error;
-			std::shared_ptr<std::stop_source> stop_src;
-			work_type work;
+			std::stop_source* stop_src;
+			Work work;
+
+			dispatch_context(std::size_t n_, std::size_t c_, std::size_t nc_, std::stop_source* s, Work w)
+				: n(n_), chunk(c_), num_chunks(nc_), done(nc_), stop_src(s), work(std::move(w)) {}
+
+			void run_chunk(std::size_t chunk_index) noexcept {
+				scope_exit dec{ [this]() noexcept { done.count_down(); } };
+				try {
+					const std::size_t start = chunk_index * chunk;
+					work(start, std::min(n, start + chunk), stop_src->get_token());
+				} catch (...) {
+					first_error.capture(std::current_exception());
+					stop_src->request_stop();
+				}
+			}
+
+			void worker_body() noexcept {
+				for (;;) {
+					const std::size_t idx = cursor.fetch_add(1, std::memory_order_relaxed);
+					if (idx >= num_chunks) break;
+					if (stop_src->stop_requested()) { done.count_down(); continue; }
+					run_chunk(idx);
+				}
+			}
+
+			void finish_worker() noexcept {
+				if (active_tasks.fetch_sub(1, std::memory_order_acq_rel) == 1) active_tasks.notify_all();
+			}
 		};
 
-		// @brief 执行单个 chunk；无论正常、短路或异常都恰好 count_down 一次。
 		template <typename Work>
-		void dispatch_run_chunk(dispatch_context<Work>& ctx, std::size_t chunk_index) noexcept {
-			struct chunk_guard {
-				completion_counter& done;
-				~chunk_guard() { done.count_down(); }
-			};
-			chunk_guard guard{ ctx.done };
-			try {
-				const std::size_t start = chunk_index * ctx.chunk;
-				const std::size_t stop_index = std::min(ctx.n, start + ctx.chunk);
-				ctx.work(start, stop_index, ctx.stop_src->get_token());
+		struct worker_active_guard {
+			dispatch_context<Work>* ctx{ nullptr };
+			explicit worker_active_guard(dispatch_context<Work>* c) noexcept : ctx(c) {}
+			worker_active_guard(const worker_active_guard&) = delete;
+			worker_active_guard& operator=(const worker_active_guard&) = delete;
+			worker_active_guard(worker_active_guard&& o) noexcept : ctx(std::exchange(o.ctx, nullptr)) {}
+			worker_active_guard& operator=(worker_active_guard&& o) noexcept {
+				if (this != &o) { finish(); ctx = std::exchange(o.ctx, nullptr); }
+				return *this;
 			}
-			catch (...) {
-				ctx.first_error.capture(std::current_exception());
-				ctx.stop_src->request_stop();
-			}
-		}
-
-		// @brief worker 任务循环：动态抢 chunk 并按 chunk 计数。
-		// 被抢占时跳过 work 但仍计数；active_tasks 生命周期由 dispatch_active_holder 负责。
-		template <typename Work>
-		void dispatch_worker_body(std::shared_ptr<dispatch_context<Work>> ctx) noexcept {
-			for (;;) {
-				const std::size_t chunk_index = ctx->cursor.fetch_add(1, std::memory_order_relaxed);
-				if (chunk_index >= ctx->num_chunks) {
-					break;
-				}
-				if (ctx->stop_src->stop_requested()) {
-					ctx->done.count_down();
-					continue;
-				}
-				dispatch_run_chunk(*ctx, chunk_index);
-			}
-		}
-
-		// @brief 分派任务存活计数：执行、取消或拒绝时恰好递减一次 active_tasks。
-		// 避免被取消的任务让 dispatch 永久等待。
-		template <typename Work>
-		struct dispatch_active_holder {
-			std::shared_ptr<dispatch_context<Work>> ctx;
-			std::atomic<bool> finished{ false };
-
-			explicit dispatch_active_holder(std::shared_ptr<dispatch_context<Work>> c) noexcept
-				: ctx(std::move(c)) {}
-
-			void finish() noexcept {
-				if (!finished.exchange(true, std::memory_order_acq_rel)) {
-					const std::size_t old = ctx->active_tasks.fetch_sub(1, std::memory_order_acq_rel);
-					if (old == 1) {
-						ctx->active_tasks.notify_all();
-					}
-				}
-			}
-
-			~dispatch_active_holder() { finish(); }
+			void finish() noexcept { if (auto* c = std::exchange(ctx, nullptr)) c->finish_worker(); }
+			~worker_active_guard() { finish(); }
 		};
 
-		// @brief 平行分派核心：提交 worker 任务、chunk 动态抢占、首个异常传播、worker-assist。
 		template <typename E, typename Work>
 		void parallel_dispatch_with_source(E& exec, std::size_t n, Work&& work,
 			const std::shared_ptr<std::stop_source>& requested_source) {
-			if (n == 0) {
-				return;
-			}
+			if (n == 0) return;
 			using traits = executor_traits<std::remove_cvref_t<E>>;
 			using work_type = std::decay_t<Work>;
-			std::shared_ptr<std::stop_source> source =
-				requested_source ? requested_source : std::make_shared<std::stop_source>();
+			std::stop_source local_src;
+			std::stop_source* source = requested_source ? requested_source.get() : &local_src;
 			const std::size_t workers = traits::worker_count(exec);
 			if (workers == 0) {
 				work(std::size_t{ 0 }, n, source->get_token());
@@ -237,226 +2306,114 @@ namespace common {
 			}
 			const std::size_t chunk = compute_chunk_size(n, workers);
 			const std::size_t num_chunks = (n + chunk - 1) / chunk;
-			auto ctx = std::make_shared<dispatch_context<work_type>>(
-				n, chunk, num_chunks, source, work_type(std::forward<Work>(work)));
+			dispatch_context<work_type> ctx(n, chunk, num_chunks, source, work_type(std::forward<Work>(work)));
 
 			std::size_t submitted = 0;
 			const std::size_t submit_count = std::min(workers, num_chunks);
 			for (std::size_t i = 0; i < submit_count; ++i) {
-				ctx->active_tasks.fetch_add(1, std::memory_order_acq_rel);
-				auto holder = std::make_shared<dispatch_active_holder<work_type>>(ctx);
-				std::move_only_function<void()> job = [ctx, holder]() noexcept {
-					struct finisher {
-						std::shared_ptr<dispatch_active_holder<work_type>> h;
-						~finisher() { h->finish(); }
-					} fin{ holder };
-					dispatch_worker_body(ctx);
+				ctx.active_tasks.fetch_add(1, std::memory_order_acq_rel);
+				worker_active_guard<work_type> guard(&ctx);
+				std::move_only_function<void()> job = [g = std::move(guard)]() mutable noexcept {
+					g.ctx->worker_body();
+					g.finish();
 				};
 				if (traits::submit(exec, std::move(job))) {
 					++submitted;
-				}
-				else {
-					holder->finish();
-					ctx->first_error.capture(std::make_exception_ptr(
+				} else {
+					ctx.first_error.capture(std::make_exception_ptr(
 						std::runtime_error("executor rejected parallel dispatch work")));
 					source->request_stop();
 					break;
 				}
 			}
+			if (submitted == 0) ctx.worker_body();
 
-			if (submitted == 0) {
-				// 队列拒绝（例如并发关闭）：在当前线程把剩余 chunk 跑完，避免完成计数悬空。
-				for (;;) {
-					const std::size_t chunk_index = ctx->cursor.fetch_add(1, std::memory_order_relaxed);
-					if (chunk_index >= ctx->num_chunks) {
-						break;
-					}
-					if (source->stop_requested()) {
-						ctx->done.count_down();
-						continue;
-					}
-					dispatch_run_chunk(*ctx, chunk_index);
-				}
+			const bool is_worker = traits::is_worker_of(exec);
+			while (!ctx.done.try_wait()) {
+				if (!is_worker || !traits::try_run_one(exec)) ctx.done.wait();
 			}
-
-			if (traits::is_worker_of(exec)) {
-				// worker 内嵌套 get：帮助当前执行器执行 pending 任务，直到本 dispatch 的 chunk 与任务都完成。
-				while (!ctx->done.try_wait()) {
-					if (!traits::try_run_one(exec)) {
-						ctx->done.wait();
-					}
-				}
-				for (;;) {
-					const std::size_t active = ctx->active_tasks.load(std::memory_order_acquire);
-					if (active == 0) {
-						break;
-					}
-					if (!traits::try_run_one(exec)) {
-						ctx->active_tasks.wait(active, std::memory_order_acquire);
-					}
-				}
+			for (;;) {
+				const std::size_t active = ctx.active_tasks.load(std::memory_order_acquire);
+				if (active == 0) break;
+				if (!is_worker || !traits::try_run_one(exec)) ctx.active_tasks.wait(active, std::memory_order_acquire);
 			}
-			else {
-				ctx->done.wait();
-
-				for (;;) {
-					const std::size_t active = ctx->active_tasks.load(std::memory_order_acquire);
-					if (active == 0) {
-						break;
-					}
-					ctx->active_tasks.wait(active, std::memory_order_acquire);
-				}
-			}
-
-			const std::exception_ptr error = ctx->first_error.get();
-			if (error) {
-				std::rethrow_exception(error);
-			}
+			if (const std::exception_ptr error = ctx.first_error.get()) std::rethrow_exception(error);
 		}
 
-		// @brief parallel_dispatch 独立入口：内部创建 stop_source。
-		template <typename E, typename Work>
-		void parallel_dispatch(E& exec, std::size_t n, Work&& work) {
-			parallel_dispatch_with_source(exec, n, std::forward<Work>(work), nullptr);
-		}
-
-		// @brief 迭代器区间适配：random-access 直接索引；forward 预收集迭代器；input-only 在 get() 时物化。
 		template <typename E, typename Range, typename Fn>
-		void dispatch_range(E& exec, Range& range, Fn&& fn,
-			const std::shared_ptr<std::stop_source>& stop_src) {
+		void dispatch_range(E& exec, Range& range, Fn&& fn, const std::shared_ptr<std::stop_source>& stop_src) {
 			using Iter = std::ranges::iterator_t<Range>;
 			if constexpr (std::random_access_iterator<Iter>) {
 				auto first = std::ranges::begin(range);
-				const auto last = std::ranges::end(range);
-				const auto distance = last - first;
-				if (distance <= 0) {
-					return;
-				}
-				const std::size_t n = static_cast<std::size_t>(distance);
-				auto element_at = [first](std::size_t index) -> decltype(auto) {
-					return *(first + static_cast<std::iter_difference_t<Iter>>(index));
-				};
-				auto work = [&element_at, &fn](std::size_t start, std::size_t stop_index, std::stop_token token) {
-					for (std::size_t i = start; i < stop_index; ++i) {
-						if (token.stop_requested()) {
-							return;
+				const auto dist = std::ranges::end(range) - first;
+				if (dist <= 0) return;
+				parallel_dispatch_with_source(exec, static_cast<std::size_t>(dist),
+					[first, &fn](std::size_t s, std::size_t e, std::stop_token tok) {
+						for (std::size_t i = s; i < e; ++i) {
+							if (tok.stop_requested()) return;
+							auto&& el = *(first + static_cast<std::iter_difference_t<Iter>>(i));
+							invoke_element(fn, el, tok);
 						}
-						auto&& element = element_at(i);
-						invoke_element(fn, element, token);
-					}
-				};
-				parallel_dispatch_with_source(exec, n, std::move(work), stop_src);
-			}
-			else if constexpr (std::forward_iterator<Iter>) {
-				std::vector<Iter> iterators;
-				auto it = std::ranges::begin(range);
-				const auto last = std::ranges::end(range);
-				for (; it != last; ++it) {
-					iterators.push_back(it);
-				}
-				const std::size_t n = iterators.size();
-				if (n == 0) {
-					return;
-				}
-				auto work = [&iterators, &fn](std::size_t start, std::size_t stop_index, std::stop_token token) {
-					for (std::size_t i = start; i < stop_index; ++i) {
-						if (token.stop_requested()) {
-							return;
+					}, stop_src);
+			} else if constexpr (std::forward_iterator<Iter>) {
+				std::vector<Iter> iters;
+				for (auto it = std::ranges::begin(range), last = std::ranges::end(range); it != last; ++it) iters.push_back(it);
+				if (iters.empty()) return;
+				parallel_dispatch_with_source(exec, iters.size(),
+					[&iters, &fn](std::size_t s, std::size_t e, std::stop_token tok) {
+						for (std::size_t i = s; i < e; ++i) {
+							if (tok.stop_requested()) return;
+							auto&& el = *iters[i];
+							invoke_element(fn, el, tok);
 						}
-						auto&& element = *iterators[i];
-						invoke_element(fn, element, token);
-					}
-				};
-				parallel_dispatch_with_source(exec, n, std::move(work), stop_src);
-			}
-			else {
+					}, stop_src);
+			} else {
 				using Value = std::iter_value_t<Iter>;
-				static_assert(std::copy_constructible<Value>,
-					"dispatch_range: input-only iterator element must be copy constructible");
-				std::vector<Value> elements;
-				auto it = std::ranges::begin(range);
-				const auto last = std::ranges::end(range);
-				for (; it != last; ++it) {
-					elements.push_back(*it);
-				}
-				const std::size_t n = elements.size();
-				if (n == 0) {
-					return;
-				}
-				auto work = [&elements, &fn](std::size_t start, std::size_t stop_index, std::stop_token token) {
-					for (std::size_t i = start; i < stop_index; ++i) {
-						if (token.stop_requested()) {
-							return;
+				static_assert(std::copy_constructible<Value>, "dispatch_range: input-only element must be copy constructible");
+				std::vector<Value> elems;
+				for (auto it = std::ranges::begin(range), last = std::ranges::end(range); it != last; ++it) elems.push_back(*it);
+				if (elems.empty()) return;
+				parallel_dispatch_with_source(exec, elems.size(),
+					[&elems, &fn](std::size_t s, std::size_t e, std::stop_token tok) {
+						for (std::size_t i = s; i < e; ++i) {
+							if (tok.stop_requested()) return;
+							invoke_element(fn, elems[i], tok);
 						}
-						auto& element = elements[i];
-						invoke_element(fn, element, token);
-					}
-				};
-				parallel_dispatch_with_source(exec, n, std::move(work), stop_src);
+					}, stop_src);
 			}
 		}
 
-		// @brief 扁平 stop 控制：请求直接作用于所有叶 source，转发深度恒为 1。
-		// 叶 source → 本 control token 的 stop_callback 也由 control 持有，
-		// 保证组合器临时对象析构后运行期 stop 传播不断链。
+		// @brief 扁平 stop 控制：转发深度恒为 1。
 		struct stop_control {
 			using stop_link = std::unique_ptr<std::stop_callback<std::move_only_function<void()>>>;
-
 			std::shared_ptr<std::stop_source> token_source;
 			std::vector<std::shared_ptr<std::stop_source>> leaves;
 			std::vector<stop_link> links;
 
-			explicit stop_control(std::shared_ptr<std::stop_source> source)
-				: token_source(std::move(source)) {
-				if (token_source) {
-					leaves.push_back(token_source);
-				}
+			explicit stop_control(std::shared_ptr<std::stop_source> source) : token_source(std::move(source)) {
+				if (token_source) leaves.push_back(token_source);
 			}
-
 			stop_control() : token_source(std::make_shared<std::stop_source>()) {}
+			[[nodiscard]] std::stop_token token() const noexcept { return token_source->get_token(); }
 
-			[[nodiscard]] std::stop_token token() const noexcept {
-				return token_source->get_token();
-			}
-
-			// @brief 登记叶 source：可选反向通知（叶停止时停止本 token）。
 			void add_leaf(const std::shared_ptr<std::stop_source>& leaf, bool reflect) {
-				if (!leaf) {
-					return;
-				}
-				for (const auto& existing : leaves) {
-					if (existing == leaf) {
-						return;
-					}
-				}
+				if (!leaf) return;
+				for (const auto& existing : leaves) if (existing == leaf) return;
 				leaves.push_back(leaf);
-				if (!reflect || leaf == token_source) {
-					return;
-				}
-				const std::stop_token token = leaf->get_token();
-				if (token.stop_possible()) {
+				if (!reflect || leaf == token_source) return;
+				const std::stop_token tok = leaf->get_token();
+				if (tok.stop_possible()) {
 					std::weak_ptr<std::stop_source> weak = token_source;
-					auto callback = std::move_only_function<void()>([weak]() {
-						if (auto locked = weak.lock()) {
-							locked->request_stop();
-						}
-					});
 					try {
 						links.push_back(std::make_unique<std::stop_callback<std::move_only_function<void()>>>(
-							token, std::move(callback)));
-					}
-					catch (...) {
-					}
+							tok, std::move_only_function<void()>([weak] { if (auto l = weak.lock()) l->request_stop(); })));
+					} catch (...) {}
 				}
 			}
 
 			bool request() noexcept {
 				bool triggered = token_source->request_stop();
-				for (const auto& leaf : leaves) {
-					if (leaf && leaf != token_source) {
-						triggered = leaf->request_stop() || triggered;
-					}
-				}
+				for (const auto& leaf : leaves) if (leaf && leaf != token_source) triggered = leaf->request_stop() || triggered;
 				return triggered;
 			}
 		};
@@ -466,40 +2423,15 @@ namespace common {
 		template <typename T> struct coro_task;
 		struct lazy_task_factory;
 
-		template <typename T>
-		lazy_task<T> adopt_coro_task(coro_task<T> coro, std::shared_ptr<stop_control> stop);
+		template <typename T> lazy_task<T> adopt_coro_task(coro_task<T> coro, std::shared_ptr<stop_control> stop);
+		template <typename T> std::shared_ptr<stop_control> task_stop_control(const lazy_task<T>& task);
+		template <typename T> std::shared_ptr<lazy_state<T>> task_state(const lazy_task<T>& task);
+		template <typename T> std::shared_ptr<stop_control> make_downstream_stop_control(const lazy_task<T>& upstream);
+		template <typename U> lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> state);
 
-		template <typename T>
-		std::shared_ptr<stop_control> task_stop_control(const lazy_task<T>& task);
-
-		template <typename T>
-		std::shared_ptr<lazy_state<T>> task_state(const lazy_task<T>& task);
-
-		// @brief 为 then 下游创建独立 stop 控制：使用自身 token_source 并复制上游叶子，不共享整个 control。
-		template <typename T>
-		std::shared_ptr<stop_control> make_downstream_stop_control(const lazy_task<T>& upstream);
-
-		template <typename U>
-		lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> state);
-
-		// @brief 延迟动作侵入式节点：排队项内嵌在协程 promise / waiter 节点中。
-		// 延迟队列只保存头尾指针，恢复/投递/销毁/释放路径零堆分配且 noexcept。
-		struct deferred_resume_action {
-			deferred_resume_action* next{ nullptr };
-			std::coroutine_handle<> handle{};
-		};
-
-		struct deferred_destroy_action {
-			deferred_destroy_action* next{ nullptr };
-			std::coroutine_handle<> handle{};
-		};
-
-		struct deferred_release_action {
-			deferred_release_action* next{ nullptr };
-			std::shared_ptr<void>* owner{ nullptr };
-		};
-
-		// @brief coro_task promise 内嵌的延迟动作节点集合。
+		struct deferred_resume_action { deferred_resume_action* next{ nullptr }; std::coroutine_handle<> handle{}; };
+		struct deferred_destroy_action { deferred_destroy_action* next{ nullptr }; std::coroutine_handle<> handle{}; };
+		struct deferred_release_action { deferred_release_action* next{ nullptr }; std::shared_ptr<void>* owner{ nullptr }; };
 		struct coro_deferred_links {
 			deferred_resume_action resume;
 			deferred_destroy_action destroy;
@@ -507,27 +2439,16 @@ namespace common {
 		};
 
 		template <typename Promise>
-		inline deferred_resume_action* promise_resume_action(
-			std::coroutine_handle<Promise> handle) noexcept {
-			if constexpr (requires(Promise& promise) { promise.deferred_links.resume; }) {
-				return &handle.promise().deferred_links.resume;
-			}
-			else {
-				return nullptr;
-			}
+		inline deferred_resume_action* promise_resume_action(std::coroutine_handle<Promise> handle) noexcept {
+			if constexpr (requires(Promise& p) { p.deferred_links.resume; }) return &handle.promise().deferred_links.resume;
+			else return nullptr;
 		}
 
 		struct sync_context;
-
-		// @brief 同步驱动上下文：让 get() 链上的续体回到调用线程恢复。
-		// 无锁 MPSC 侵入式栈（节点内嵌于 promise / waiter）+ atomic::wait 唤醒，不分配堆内存。
 		struct sync_post_node {
 			sync_post_node* next{ nullptr };
 			std::coroutine_handle<> handle{};
-			// 跨线程续体投递时随节点转移的协程帧：目标线程摘取节点后再销毁，
-			// 避免帧先于节点消费被销毁导致 UAF。
 			std::coroutine_handle<> destroy_after{};
-			// 延迟投递队列使用：仅在节点尚未交给目标 sync_context 时非空。
 			sync_context* deferred_context{ nullptr };
 		};
 
@@ -535,101 +2456,53 @@ namespace common {
 			std::atomic<sync_post_node*> pending{ nullptr };
 			std::atomic<std::uint64_t> progress{ 0 };
 			async::thread_pool* owner_pool{ nullptr };
-			// 引用计数：初值 1 代表 get() 的栈上所有者；每个持有 sync_ctx 的协程帧、
-			// 挂起等待节点所属帧及域内延迟投递动作为其增加引用，最后使用方释放。
-			// get() 返回前等待计数归 1，确保没有任何其他线程仍会触碰栈上的上下文。
 			std::atomic<std::size_t> refs{ 1 };
 
-			void add_ref() noexcept {
-				refs.fetch_add(1, std::memory_order_acq_rel);
-			}
-
-			void release() noexcept {
-				if (refs.fetch_sub(1, std::memory_order_acq_rel) == 2) {
-					refs.notify_all();
-				}
-			}
-
+			void add_ref() noexcept { refs.fetch_add(1, std::memory_order_acq_rel); }
+			void release() noexcept { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 2) refs.notify_all(); }
 			[[nodiscard]] bool quiescent() const noexcept {
-				return refs.load(std::memory_order_acquire) <= 1
-					&& pending.load(std::memory_order_acquire) == nullptr;
+				return refs.load(std::memory_order_acquire) <= 1 && pending.load(std::memory_order_acquire) == nullptr;
 			}
-
 			void post(sync_post_node* node, std::coroutine_handle<> handle) noexcept {
-				if (!node) {
-					if (handle) {
-						handle.resume();
-					}
-					return;
-				}
+				if (!node) { if (handle) handle.resume(); return; }
 				node->handle = handle;
 				sync_post_node* old = pending.load(std::memory_order_relaxed);
-				do {
-					node->next = old;
-				} while (!pending.compare_exchange_weak(old, node,
-					std::memory_order_release, std::memory_order_relaxed));
+				do { node->next = old; } while (!pending.compare_exchange_weak(old, node, std::memory_order_release, std::memory_order_relaxed));
 				bump();
 			}
-
-			void notify_progress() noexcept {
-				bump();
-			}
-
+			void notify_progress() noexcept { bump(); }
 			void bump() noexcept {
 				progress.fetch_add(1, std::memory_order_acq_rel);
 				progress.notify_all();
-				if (owner_pool) {
-					owner_pool->notify_activity();
-				}
+				if (owner_pool) owner_pool->notify_activity();
 			}
-
-			void drain() noexcept {				sync_post_node* list = pending.exchange(nullptr, std::memory_order_acquire);
-				if (!list) {
-					return;
-				}
-				// 反转链表以按投递顺序（FIFO）恢复。
-				sync_post_node* reversed = nullptr;
-				while (list) {
-					sync_post_node* next = list->next;
-					list->next = reversed;
-					reversed = list;
-					list = next;
-				}
-				while (reversed) {
-					sync_post_node* next = reversed->next;
-					const std::coroutine_handle<> handle = reversed->handle;
-					const std::coroutine_handle<> destroy_after = reversed->destroy_after;
-					reversed->next = nullptr;
-					reversed->handle = {};
-					reversed->destroy_after = {};
-					if (destroy_after) {
-						destroy_after.destroy();
-					}
-					if (handle) {
-						handle.resume();
-					}
-					reversed = next;
+			void drain() noexcept {
+				sync_post_node* list = pending.exchange(nullptr, std::memory_order_acquire);
+				if (!list) return;
+				sync_post_node* rev = nullptr;
+				while (list) { sync_post_node* next = list->next; list->next = rev; rev = list; list = next; }
+				while (rev) {
+					sync_post_node* next = rev->next;
+					const auto h = std::exchange(rev->handle, {});
+					const auto d = std::exchange(rev->destroy_after, {});
+					rev->next = nullptr;
+					if (d) d.destroy();
+					if (h) h.resume();
+					rev = next;
 				}
 			}
 		};
 
 		inline thread_local sync_context* active_sync_context = nullptr;
 
-		// @brief 协程帧对 sync_context 引用的 RAII 守卫：离开作用域时释放。
 		struct sync_context_ref_guard {
 			sync_context* context{ nullptr };
 			explicit sync_context_ref_guard(sync_context* ctx) noexcept : context(ctx) {}
 			sync_context_ref_guard(const sync_context_ref_guard&) = delete;
 			sync_context_ref_guard& operator=(const sync_context_ref_guard&) = delete;
-			~sync_context_ref_guard() {
-				if (context) {
-					context->release();
-				}
-			}
+			~sync_context_ref_guard() { if (context) context->release(); }
 		};
 
-		// @brief 异步等待节点：内嵌于 lazy_awaiter / async_event awaiter。
-		// 单原子 phase 握手（0=注册中, 1=已挂起, 2=已认领），无需堆分配与阻塞等待。
 		struct async_waiter_node {
 			std::coroutine_handle<> handle{};
 			sync_context* context{ nullptr };
@@ -639,25 +2512,16 @@ namespace common {
 			deferred_resume_action resume_action;
 		};
 
-		// @brief 协程挂起后执行的动作（恢复/投递/销毁/释放）。
-		// 避免在 await_suspend 内重入，并通过 trampoline 循环迭代恢复消除深链递归占栈。
-
 		struct trampoline_coro {
 			struct promise_type {
-				trampoline_coro get_return_object() noexcept {
-					return trampoline_coro{
-						std::coroutine_handle<promise_type>::from_promise(*this) };
-				}
+				trampoline_coro get_return_object() noexcept { return trampoline_coro{ std::coroutine_handle<promise_type>::from_promise(*this) }; }
 				std::suspend_always initial_suspend() const noexcept { return {}; }
 				std::suspend_always final_suspend() const noexcept { return {}; }
 				void return_void() const noexcept {}
 				void unhandled_exception() noexcept { std::terminate(); }
 			};
-			using handle_type = std::coroutine_handle<promise_type>;
-			handle_type handle{};
-			explicit trampoline_coro(handle_type h) noexcept : handle(h) {}
-			trampoline_coro(const trampoline_coro&) = delete;
-			trampoline_coro& operator=(const trampoline_coro&) = delete;
+			std::coroutine_handle<promise_type> handle{};
+			explicit trampoline_coro(std::coroutine_handle<promise_type> h) noexcept : handle(h) {}
 		};
 
 		inline thread_local bool t_deferred_destroyed = false;
@@ -678,29 +2542,16 @@ namespace common {
 
 			~deferred_runtime() {
 				t_deferred_destroyed = true;
-				if (trampoline) {
-					trampoline.destroy();
-				}
+				if (trampoline) trampoline.destroy();
 				while (post_head) {
-					sync_post_node* node = post_head;
-					post_head = node->next;
-					node->next = nullptr;
-					if (node->deferred_context) {
-						node->deferred_context->release();
-						node->deferred_context = nullptr;
-					}
+					auto* n = post_head; post_head = n->next; n->next = nullptr;
+					if (n->deferred_context) { n->deferred_context->release(); n->deferred_context = nullptr; }
 				}
-				post_tail = nullptr;
 				while (release_head) {
-					deferred_release_action* action = release_head;
-					release_head = action->next;
-					action->next = nullptr;
-					if (action->owner) {
-						action->owner->reset();
-						action->owner = nullptr;
-					}
+					auto* a = release_head; release_head = a->next; a->next = nullptr;
+					if (a->owner) { a->owner->reset(); a->owner = nullptr; }
 				}
-				release_tail = nullptr;
+				post_tail = nullptr; release_tail = nullptr;
 				resume_head = resume_tail = nullptr;
 				destroy_head = destroy_tail = nullptr;
 			}
@@ -711,373 +2562,204 @@ namespace common {
 			return runtime;
 		}
 
-		inline void push_resume(deferred_resume_action& action) noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			action.next = nullptr;
-			if (runtime.resume_tail) {
-				runtime.resume_tail->next = &action;
-			}
-			else {
-				runtime.resume_head = &action;
-			}
-			runtime.resume_tail = &action;
+		template <typename Node>
+		inline void push_intrusive(Node*& head, Node*& tail, Node& item) noexcept {
+			item.next = nullptr;
+			if (tail) tail->next = &item; else head = &item;
+			tail = &item;
 		}
 
-		inline void push_post(sync_post_node& node) noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			node.next = nullptr;
-			if (runtime.post_tail) {
-				runtime.post_tail->next = &node;
-			}
-			else {
-				runtime.post_head = &node;
-			}
-			runtime.post_tail = &node;
+		inline void schedule_resume(deferred_resume_action& a, std::coroutine_handle<> h) noexcept {
+			if (h) { a.handle = h; auto& r = tls_deferred(); push_intrusive(r.resume_head, r.resume_tail, a); }
 		}
-
-		inline void push_destroy(deferred_destroy_action& action) noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			action.next = nullptr;
-			if (runtime.destroy_tail) {
-				runtime.destroy_tail->next = &action;
-			}
-			else {
-				runtime.destroy_head = &action;
-			}
-			runtime.destroy_tail = &action;
+		inline void schedule_post(sync_context& ctx, sync_post_node* n, std::coroutine_handle<> h,
+			std::coroutine_handle<> destroy_after = {}) noexcept {
+			ctx.add_ref(); n->handle = h; n->destroy_after = destroy_after; n->deferred_context = &ctx;
+			auto& r = tls_deferred(); push_intrusive(r.post_head, r.post_tail, *n);
 		}
-
-		inline void push_release(deferred_release_action& action) noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			action.next = nullptr;
-			if (runtime.release_tail) {
-				runtime.release_tail->next = &action;
-			}
-			else {
-				runtime.release_head = &action;
-			}
-			runtime.release_tail = &action;
+		inline void schedule_notify(sync_context& ctx, sync_post_node* n) noexcept {
+			schedule_post(ctx, n, {}, {});
 		}
-
-		inline trampoline_coro trampoline_main();
-
-		inline std::coroutine_handle<> ensure_trampoline() noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			if (!runtime.trampoline) {
-				trampoline_coro coro = trampoline_main();
-				runtime.trampoline = coro.handle;
-			}
-			return runtime.trampoline;
+		inline void schedule_destroy(deferred_destroy_action& a, std::coroutine_handle<> h) noexcept {
+			if (h) { a.handle = h; auto& r = tls_deferred(); push_intrusive(r.destroy_head, r.destroy_tail, a); }
+		}
+		inline void schedule_release(deferred_release_action& a, std::shared_ptr<void>& owner) noexcept {
+			if (owner) { a.owner = &owner; auto& r = tls_deferred(); push_intrusive(r.release_head, r.release_tail, a); }
 		}
 
 		inline void drain_destroy_queue() noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			if (runtime.destroying) {
-				return;
+			auto& r = tls_deferred();
+			if (r.destroying) return;
+			r.destroying = true;
+			while (r.destroy_head) {
+				auto* a = r.destroy_head;
+				r.destroy_head = a->next;
+				if (!r.destroy_head) r.destroy_tail = nullptr;
+				a->next = nullptr;
+				if (auto h = std::exchange(a->handle, {})) h.destroy();
 			}
-			runtime.destroying = true;
-			while (runtime.destroy_head) {
-				deferred_destroy_action* action = runtime.destroy_head;
-				runtime.destroy_head = action->next;
-				if (!runtime.destroy_head) {
-					runtime.destroy_tail = nullptr;
-				}
-				action->next = nullptr;
-				const std::coroutine_handle<> handle = action->handle;
-				action->handle = {};
-				if (handle) {
-					handle.destroy();
-				}
-			}
-			runtime.destroying = false;
+			r.destroying = false;
 		}
 
-		inline void schedule_resume(deferred_resume_action& action,
-			std::coroutine_handle<> handle) noexcept {
-			if (handle) {
-				action.handle = handle;
-				push_resume(action);
-			}
-		}
-
-		inline void schedule_post(sync_context& context, sync_post_node* node,
-			std::coroutine_handle<> handle,
-			std::coroutine_handle<> destroy_after = {}) noexcept {
-			context.add_ref();
-			node->handle = handle;
-			node->destroy_after = destroy_after;
-			node->deferred_context = &context;
-			push_post(*node);
-		}
-
-		inline void schedule_notify(sync_context& context, sync_post_node* node) noexcept {
-			context.add_ref();
-			node->handle = {};
-			node->destroy_after = {};
-			node->deferred_context = &context;
-			push_post(*node);
-		}
-
-		inline void schedule_destroy(deferred_destroy_action& action,
-			std::coroutine_handle<> handle) noexcept {
-			if (handle) {
-				action.handle = handle;
-				push_destroy(action);
-			}
-		}
-
-		inline void schedule_release(deferred_release_action& action,
-			std::shared_ptr<void>& owner) noexcept {
-			if (owner) {
-				action.owner = &owner;
-				push_release(action);
-			}
-		}
-
-		// @brief 迭代销毁协程帧：根帧压入队列由本线程循环销毁，避免深链析构递归占栈。
-		// 延迟排空期间仅入队，交由外层循环在释放阶段之后处理。
 		template <typename Promise>
-		inline void destroy_coroutine_iteratively(std::coroutine_handle<Promise> handle) noexcept {
-			if (!handle) {
-				return;
-			}
-			if (t_deferred_destroyed) {
-				handle.destroy();
-				return;
-			}
-			if constexpr (requires(Promise& promise) { promise.deferred_links.destroy; }) {
-				deferred_destroy_action& action = handle.promise().deferred_links.destroy;
-				action.handle = std::coroutine_handle<>::from_address(handle.address());
-				push_destroy(action);
-				deferred_runtime& runtime = tls_deferred();
-				if (!runtime.draining) {
-					drain_destroy_queue();
-				}
-			}
-			else {
-				handle.destroy();
-			}
+		inline void destroy_coroutine_iteratively(std::coroutine_handle<Promise> h) noexcept {
+			if (!h) return;
+			if (t_deferred_destroyed) { h.destroy(); return; }
+			if constexpr (requires(Promise& p) { p.deferred_links.destroy; }) {
+				auto& a = h.promise().deferred_links.destroy;
+				a.handle = std::coroutine_handle<>::from_address(h.address());
+				auto& r = tls_deferred();
+				push_intrusive(r.destroy_head, r.destroy_tail, a);
+				if (!r.draining) drain_destroy_queue();
+			} else { h.destroy(); }
 		}
 
 		inline void drain_deferred_runtime() noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			const bool was_draining = runtime.draining;
-			runtime.draining = true;
+			auto& r = tls_deferred();
+			const bool was = r.draining;
+			r.draining = true;
 			for (;;) {
-				if (runtime.resume_head) {
-					deferred_resume_action* list = runtime.resume_head;
-					runtime.resume_head = nullptr;
-					runtime.resume_tail = nullptr;
+				if (r.resume_head) {
+					auto* list = std::exchange(r.resume_head, nullptr); r.resume_tail = nullptr;
 					while (list) {
-						deferred_resume_action* action = list;
-						list = action->next;
-						action->next = nullptr;
-						const std::coroutine_handle<> handle = action->handle;
-						action->handle = {};
-						if (handle) {
-							handle.resume();
-						}
+						auto* a = list; list = a->next; a->next = nullptr;
+						if (auto h = std::exchange(a->handle, {})) h.resume();
 					}
 					continue;
 				}
-				if (runtime.release_head) {
-					deferred_release_action* list = runtime.release_head;
-					runtime.release_head = nullptr;
-					runtime.release_tail = nullptr;
+				if (r.release_head) {
+					auto* list = std::exchange(r.release_head, nullptr); r.release_tail = nullptr;
 					while (list) {
-						deferred_release_action* action = list;
-						list = action->next;
-						action->next = nullptr;
-						std::shared_ptr<void>* owner = action->owner;
-						action->owner = nullptr;
-						if (owner) {
-							owner->reset();
-						}
+						auto* a = list; list = a->next; a->next = nullptr;
+						if (auto* o = std::exchange(a->owner, nullptr)) o->reset();
 					}
 					continue;
 				}
-				if (runtime.post_head) {
-					sync_post_node* list = runtime.post_head;
-					runtime.post_head = nullptr;
-					runtime.post_tail = nullptr;
+				if (r.post_head) {
+					auto* list = std::exchange(r.post_head, nullptr); r.post_tail = nullptr;
 					while (list) {
-						sync_post_node* node = list;
-						list = node->next;
-						node->next = nullptr;
-						sync_context* context = node->deferred_context;
-						node->deferred_context = nullptr;
-						const std::coroutine_handle<> handle = node->handle;
-						if (context) {
-							if (handle) {
-								context->post(node, handle);
-							}
-							else {
-								node->destroy_after = {};
-								context->notify_progress();
-							}
-							context->release();
-						}
-						else if (handle) {
-							handle.resume();
-						}
+						auto* n = list; list = n->next; n->next = nullptr;
+						sync_context* ctx = std::exchange(n->deferred_context, nullptr);
+						const auto h = n->handle;
+						if (ctx) {
+							if (h) ctx->post(n, h);
+							else { n->destroy_after = {}; ctx->notify_progress(); }
+							ctx->release();
+						} else if (h) { h.resume(); }
 					}
 					continue;
 				}
-				if (runtime.destroy_head) {
-					drain_destroy_queue();
-					continue;
-				}
+				if (r.destroy_head) { drain_destroy_queue(); continue; }
 				break;
 			}
-			runtime.draining = was_draining;
+			r.draining = was;
 		}
 
 		inline trampoline_coro trampoline_main() {
-			deferred_runtime& runtime = tls_deferred();
+			auto& r = tls_deferred();
 			for (;;) {
-				runtime.trampoline_active = true;
+				r.trampoline_active = true;
 				drain_deferred_runtime();
-				runtime.trampoline_active = false;
-
+				r.trampoline_active = false;
 				co_await std::suspend_always{};
 			}
 		}
 
-		inline void flush_deferred_actions() noexcept {
-			deferred_runtime& runtime = tls_deferred();
-			if (runtime.trampoline_active) {
-				return;
-			}
-			if (!runtime.resume_head && !runtime.post_head
-				&& !runtime.destroy_head && !runtime.release_head) {
-				return;
-			}
-			const std::coroutine_handle<> handle = ensure_trampoline();
-			handle.resume();
+		inline std::coroutine_handle<> ensure_trampoline() noexcept {
+			auto& r = tls_deferred();
+			if (!r.trampoline) r.trampoline = trampoline_main().handle;
+			return r.trampoline;
 		}
 
-		// @brief 恢复等待者链表：读齐 next/handle/context 后交换 phase 认领。
-		// prev==0 表示挂起方尚未完成 await_suspend，由其自行继续，不阻塞等待。
+		inline void flush_deferred_actions() noexcept {
+			auto& r = tls_deferred();
+			if (r.trampoline_active) return;
+			if (!r.resume_head && !r.post_head && !r.destroy_head && !r.release_head) return;
+			ensure_trampoline().resume();
+		}
+
 		inline void resume_waiter_nodes(async_waiter_node* list) noexcept {
 			while (list) {
-				async_waiter_node* next = list->next;
-				const std::coroutine_handle<> handle = list->handle;
-				sync_context* context = list->context;
-				sync_post_node* post_node = &list->post_node;
-				const unsigned char previous = list->phase.exchange(2, std::memory_order_acq_rel);
-
-				if (previous == 1) {
-					if (context) {
-						schedule_post(*context, post_node, handle);
-					}
-					else {
-						schedule_resume(list->resume_action, handle);
-					}
+				auto* next = list->next;
+				const auto h = list->handle;
+				sync_context* ctx = list->context;
+				if (list->phase.exchange(2, std::memory_order_acq_rel) == 1) {
+					if (ctx) schedule_post(*ctx, &list->post_node, h);
+					else schedule_resume(list->resume_action, h);
 				}
 				list = next;
 			}
 		}
 
-		// @brief 协程 final_suspend awaiter：结果先写入状态，挂起后由延迟队列完成销毁/续体/等待者。
 		struct final_awaiter {
-			[[nodiscard]] bool await_ready() const noexcept {
-				return false;
-			}
+			[[nodiscard]] bool await_ready() const noexcept { return false; }
 
 			template <typename Promise>
 			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
-				Promise& promise = handle.promise();
-				std::coroutine_handle<> continuation = std::exchange(promise.continuation, {});
-				deferred_resume_action* continuation_resume = nullptr;
-				if constexpr (requires { promise.continuation_resume; }) {
-					continuation_resume = std::exchange(promise.continuation_resume, nullptr);
-				}
-				sync_context* context = nullptr;
-				if constexpr (requires { promise.sync_ctx; }) {
-					context = std::exchange(promise.sync_ctx, nullptr);
-				}
-				sync_context_ref_guard context_guard{ context };
-				std::shared_ptr<void> self_owner;
-				if constexpr (requires { promise.self_owner; }) {
-					self_owner = std::exchange(promise.self_owner, {});
-				}
-				auto* state = promise.state;
+				Promise& p = handle.promise();
+				std::coroutine_handle<> cont = std::exchange(p.continuation, {});
+				deferred_resume_action* cont_res = std::exchange(p.continuation_resume, nullptr);
+				sync_context* ctx = std::exchange(p.sync_ctx, nullptr);
+				sync_context_ref_guard ctx_guard{ ctx };
+				std::shared_ptr<void> self_owner = std::exchange(p.self_owner, {});
+				auto* state = p.state;
 
-				// 仅把结果/异常搬入状态，尚不发布 done。
-				promise.finalize();
+				p.finalize();
 
 				if (!state) {
-					// 非根协程帧：交还父协程；跨上下文时在挂起后投递回调用线程。
-					if (!continuation) {
-						return std::noop_coroutine();
+					if (!cont) return std::noop_coroutine();
+					if (ctx && ctx != active_sync_context) {
+						schedule_post(*ctx, &p.post_node, cont);
+						return tls_deferred().trampoline_active ? std::noop_coroutine() : ensure_trampoline();
 					}
-					if (context && context != active_sync_context) {
-						if constexpr (requires { promise.post_node; }) {
-							schedule_post(*context, &promise.post_node, continuation);
-							deferred_runtime& runtime = tls_deferred();
-							return runtime.trampoline_active
-								? std::noop_coroutine()
-								: ensure_trampoline();
-						}
-					}
-					return continuation;
+					return cont;
 				}
 
-				// 根协程：先解除状态对帧的所有权；同上下文时本线程稍后销毁帧，
-				// 跨上下文且需投递续体时把帧随 post 节点交给目标线程摘链后销毁。
 				state->handle = {};
-				const std::coroutine_handle<> frame =
-					std::coroutine_handle<>::from_address(handle.address());
-				bool frame_handed_off = false;
-				if (context && context != active_sync_context && continuation) {
-					if constexpr (requires { promise.post_node; }) {
-						schedule_post(*context, &promise.post_node, continuation, frame);
-						continuation = {};
-						frame_handed_off = true;
-					}
+				const auto frame = std::coroutine_handle<>::from_address(handle.address());
+				bool handed_off = false;
+				if (ctx && ctx != active_sync_context && cont) {
+					schedule_post(*ctx, &p.post_node, cont, frame);
+					cont = {};
+					handed_off = true;
 				}
-				if (!frame_handed_off) {
-					schedule_destroy(promise.deferred_links.destroy, frame);
-					if (context && context != active_sync_context && !continuation) {
-						schedule_notify(*context, &promise.post_node);
-					}
+				if (!handed_off) {
+					schedule_destroy(p.deferred_links.destroy, frame);
+					if (ctx && ctx != active_sync_context && !cont) schedule_notify(*ctx, &p.post_node);
 				}
 
-				// 原子发布 done 并一次性摘取全部等待者。
-				async_waiter_node* waiters = state->finish_and_take_waiters();
-
-				// 此后不再访问 state；promise 仅用于内嵌延迟节点（帧在 destroy 阶段才销毁）。
-				std::coroutine_handle<> direct_continuation{};
-				if (continuation) {
-					if (continuation_resume) {
-						schedule_resume(*continuation_resume, continuation);
-					}
-					else {
-						direct_continuation = continuation;
-					}
-				}
-				if (waiters) {
+				if (async_waiter_node* waiters = state->finish_and_take_waiters()) {
 					resume_waiter_nodes(waiters);
 				}
+				std::coroutine_handle<> direct{};
+				if (cont) {
+					if (cont_res) schedule_resume(*cont_res, cont);
+					else direct = cont;
+				}
 				if (self_owner) {
-					promise.self_owner = std::move(self_owner);
-					schedule_release(promise.deferred_links.release, promise.self_owner);
+					p.self_owner = std::move(self_owner);
+					schedule_release(p.deferred_links.release, p.self_owner);
 				}
-
-				if (direct_continuation) {
-					return direct_continuation;
-				}
-				deferred_runtime& runtime = tls_deferred();
-				return runtime.trampoline_active ? std::noop_coroutine() : ensure_trampoline();
+				if (direct) return direct;
+				return tls_deferred().trampoline_active ? std::noop_coroutine() : ensure_trampoline();
 			}
-
 			void await_resume() const noexcept {}
 		};
 
-		// @brief 类型擦除前的非 void 惰性求值协程：堆上帧 + 对称转移。
+		template <typename T>
+		struct promise_return_base {
+			std::optional<T> value;
+			void return_value(T result) { value.emplace(std::move(result)); }
+		};
+		template <>
+		struct promise_return_base<void> {
+			void return_void() const noexcept {}
+		};
+
+		// @brief 统一的惰性求值协程模板（合并 T 与 void）。
 		template <typename T>
 		struct coro_task {
-			struct promise_type {
+			struct promise_type : promise_return_base<T> {
 				lazy_state<T>* state{ nullptr };
 				std::coroutine_handle<> continuation{};
 				deferred_resume_action* continuation_resume{ nullptr };
@@ -1086,20 +2768,11 @@ namespace common {
 				sync_post_node post_node;
 				coro_deferred_links deferred_links;
 				std::exception_ptr exception;
-				std::optional<T> value;
 
-				~promise_type() noexcept {
-					if (sync_ctx) {
-						sync_ctx->release();
-					}
-				}
-
-				coro_task get_return_object() {
-					return coro_task{ std::coroutine_handle<promise_type>::from_promise(*this) };
-				}
+				~promise_type() noexcept { if (sync_ctx) sync_ctx->release(); }
+				coro_task get_return_object() { return coro_task{ std::coroutine_handle<promise_type>::from_promise(*this) }; }
 				std::suspend_always initial_suspend() const noexcept { return {}; }
 				final_awaiter final_suspend() const noexcept { return {}; }
-				void return_value(T result) {  value.emplace(std::move(result)); }
 				void unhandled_exception() noexcept { exception = std::current_exception(); }
 				void finalize() noexcept;
 			};
@@ -1111,121 +2784,16 @@ namespace common {
 			explicit coro_task(handle_type h) noexcept : handle(h) {}
 			coro_task(const coro_task&) = delete;
 			coro_task& operator=(const coro_task&) = delete;
-			coro_task(coro_task&& other) noexcept : handle(std::exchange(other.handle, {})) {}
-			coro_task& operator=(coro_task&& other) noexcept {
-				if (this != &other) {
-					if (handle) {
-						handle.destroy();
-					}
-					handle = std::exchange(other.handle, {});
-				}
+			coro_task(coro_task&& o) noexcept : handle(std::exchange(o.handle, {})) {}
+			coro_task& operator=(coro_task&& o) noexcept {
+				if (this != &o) { if (handle) handle.destroy(); handle = std::exchange(o.handle, {}); }
 				return *this;
 			}
-			~coro_task() {
-				if (handle) {
-					handle.destroy();
-				}
-			}
-
+			~coro_task() { if (handle) handle.destroy(); }
 			handle_type release() noexcept { return std::exchange(handle, {}); }
 		};
 
-		// @brief void 协程特化。
-		template <>
-		struct coro_task<void> {
-			struct promise_type {
-				lazy_state<void>* state{ nullptr };
-				std::coroutine_handle<> continuation{};
-				deferred_resume_action* continuation_resume{ nullptr };
-				std::shared_ptr<void> self_owner;
-				sync_context* sync_ctx{ nullptr };
-				sync_post_node post_node;
-				coro_deferred_links deferred_links;
-				std::exception_ptr exception;
-
-				~promise_type() noexcept {
-					if (sync_ctx) {
-						sync_ctx->release();
-					}
-				}
-
-				coro_task get_return_object() {
-					return coro_task{ std::coroutine_handle<promise_type>::from_promise(*this) };
-				}
-				std::suspend_always initial_suspend() const noexcept { return {}; }
-				final_awaiter final_suspend() const noexcept { return {}; }
-				void return_void() const noexcept {}
-				void unhandled_exception() noexcept { exception = std::current_exception(); }
-				void finalize() noexcept;
-			};
-
-			using handle_type = std::coroutine_handle<promise_type>;
-			handle_type handle{};
-
-			coro_task() = default;
-			explicit coro_task(handle_type h) noexcept : handle(h) {}
-			coro_task(const coro_task&) = delete;
-			coro_task& operator=(const coro_task&) = delete;
-			coro_task(coro_task&& other) noexcept : handle(std::exchange(other.handle, {})) {}
-			coro_task& operator=(coro_task&& other) noexcept {
-				if (this != &other) {
-					if (handle) {
-						handle.destroy();
-					}
-					handle = std::exchange(other.handle, {});
-				}
-				return *this;
-			}
-			~coro_task() {
-				if (handle) {
-					handle.destroy();
-				}
-			}
-
-			handle_type release() noexcept { return std::exchange(handle, {}); }
-		};
-
-		// @brief 内部协程任务 awaiter：把 coro_task 作为子协程对称转移等待。
-		template <typename T>
-		struct coro_task_awaiter {
-			typename coro_task<T>::handle_type handle{};
-
-			[[nodiscard]] bool await_ready() const noexcept {
-				return !handle || handle.done();
-			}
-
-			template <typename Promise>
-			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
-				if constexpr (requires(Promise& p) { p.sync_ctx; }) {
-					sync_context* context = parent.promise().sync_ctx;
-					if (context) {
-						context->add_ref();
-					}
-					handle.promise().sync_ctx = context;
-				}
-				handle.promise().continuation = parent;
-				handle.promise().continuation_resume = promise_resume_action(parent);
-				return handle;
-			}
-
-			T await_resume() {
-				auto& promise = handle.promise();
-				if (promise.exception) {
-					std::exception_ptr failure = promise.exception;
-					std::rethrow_exception(failure);
-				}
-				if constexpr (!std::is_void_v<T>) {
-					return std::move(*promise.value);
-				}
-			}
-		};
-
-		template <typename T>
-		coro_task_awaiter<T> operator co_await(coro_task<T>&& task) noexcept {
-			return coro_task_awaiter<T>{ task.handle };
-		}
-
-		// @brief 任务共享状态：单原子状态字 + 缓存结果/异常 + 根帧 + stop 控制。
+		// @brief 统一的任务共享状态（合并 T 与 void）：单原子状态字 + 即时销毁根帧。
 		template <typename T>
 		struct lazy_state {
 			static constexpr std::uintptr_t kIdle = 0;
@@ -1234,23 +2802,14 @@ namespace common {
 
 			std::atomic<std::uintptr_t> word{ kIdle };
 			typename coro_task<T>::handle_type handle{};
-			std::optional<T> value;
+			std::optional<value_storage_t<T>> value;
 			std::exception_ptr error;
 			std::shared_ptr<stop_control> stop;
 
 			~lazy_state() {
-				if (handle) {
-					const auto h = handle;
-					handle = {};
-					destroy_coroutine_iteratively(h);
-				}
+				if (auto h = std::exchange(handle, {})) destroy_coroutine_iteratively(h);
 			}
-
-			[[nodiscard]] bool is_done() const noexcept {
-				return word.load(std::memory_order_acquire) == kDone;
-			}
-
-			// @brief 挂起等待完成（无同步上下文时）。
+			[[nodiscard]] bool is_done() const noexcept { return word.load(std::memory_order_acquire) == kDone; }
 			void wait_done() const noexcept {
 				std::uintptr_t w = word.load(std::memory_order_acquire);
 				while (w != kDone) {
@@ -1258,190 +2817,69 @@ namespace common {
 					w = word.load(std::memory_order_acquire);
 				}
 			}
-
-			// @brief 结果/异常已全部搬入状态，尚未发布 done。
-			void store_result(std::exception_ptr failure, std::optional<T>&& result) noexcept {
-				if (failure) {
-					error = std::move(failure);
-				}
-				else {
-					try {
-						value.emplace(std::move(*result));
-					}
-					catch (...) {
-						error = std::current_exception();
-					}
+			void store_result(std::exception_ptr failure, [[maybe_unused]] std::optional<value_storage_t<T>>&& result = {}) noexcept {
+				if (failure) { error = std::move(failure); return; }
+				if constexpr (!std::is_void_v<T>) {
+					try { value.emplace(std::move(*result)); }
+					catch (...) { error = std::current_exception(); }
 				}
 			}
-
-			// @brief 原子发布 done 并摘取全部等待者链（低位 1 标记 running 链表头）。
 			async_waiter_node* finish_and_take_waiters() noexcept {
 				std::uintptr_t w = word.load(std::memory_order_acquire);
 				for (;;) {
-					async_waiter_node* head = nullptr;
-					if (w != kRunning && w != kIdle && w != kDone) {
-						head = reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1));
-					}
-					if (word.compare_exchange_weak(w, kDone,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
+					auto* head = (w > kDone) ? reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1)) : nullptr;
+					if (word.compare_exchange_weak(w, kDone, std::memory_order_acq_rel, std::memory_order_acquire)) {
 						word.notify_all();
 						return head;
 					}
 				}
 			}
-
-			// @brief 注册等待节点：若已完成返回 false（调用方直接继续，不挂起）。
 			bool push_waiter(async_waiter_node* node) noexcept {
 				std::uintptr_t w = word.load(std::memory_order_acquire);
 				for (;;) {
-					if (w == kDone) {
-						return false;
-					}
-					async_waiter_node* head = nullptr;
-					if (w != kRunning && w != kIdle) {
-						head = reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1));
-					}
-					node->next = head;
-					const std::uintptr_t next_word = reinterpret_cast<std::uintptr_t>(node) | 1;
-					if (word.compare_exchange_weak(w, next_word,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						return true;
-					}
-				}
-			}
-		};
-
-		template <>
-		struct lazy_state<void> {
-			static constexpr std::uintptr_t kIdle = 0;
-			static constexpr std::uintptr_t kRunning = 1;
-			static constexpr std::uintptr_t kDone = 2;
-
-			std::atomic<std::uintptr_t> word{ kIdle };
-			coro_task<void>::handle_type handle{};
-			std::exception_ptr error;
-			std::shared_ptr<stop_control> stop;
-
-			~lazy_state() {
-				if (handle) {
-					const auto h = handle;
-					handle = {};
-					destroy_coroutine_iteratively(h);
-				}
-			}
-
-			[[nodiscard]] bool is_done() const noexcept {
-				return word.load(std::memory_order_acquire) == kDone;
-			}
-
-			void wait_done() const noexcept {
-				std::uintptr_t w = word.load(std::memory_order_acquire);
-				while (w != kDone) {
-					word.wait(w, std::memory_order_acquire);
-					w = word.load(std::memory_order_acquire);
-				}
-			}
-
-			void store_result(std::exception_ptr failure) noexcept {
-				if (failure) {
-					error = std::move(failure);
-				}
-			}
-
-			async_waiter_node* finish_and_take_waiters() noexcept {
-				std::uintptr_t w = word.load(std::memory_order_acquire);
-				for (;;) {
-					async_waiter_node* head = nullptr;
-					if (w != kRunning && w != kIdle && w != kDone) {
-						head = reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1));
-					}
-					if (word.compare_exchange_weak(w, kDone,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						word.notify_all();
-						return head;
-					}
-				}
-			}
-
-			bool push_waiter(async_waiter_node* node) noexcept {
-				std::uintptr_t w = word.load(std::memory_order_acquire);
-				for (;;) {
-					if (w == kDone) {
-						return false;
-					}
-					async_waiter_node* head = nullptr;
-					if (w != kRunning && w != kIdle) {
-						head = reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1));
-					}
-					node->next = head;
-					const std::uintptr_t next_word = reinterpret_cast<std::uintptr_t>(node) | 1;
-					if (word.compare_exchange_weak(w, next_word,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						return true;
-					}
+					if (w == kDone) return false;
+					node->next = (w > kDone) ? reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1)) : nullptr;
+					if (word.compare_exchange_weak(w, reinterpret_cast<std::uintptr_t>(node) | 1u,
+						std::memory_order_acq_rel, std::memory_order_acquire)) return true;
 				}
 			}
 		};
 
 		template <typename T>
 		void coro_task<T>::promise_type::finalize() noexcept {
-			if (state) {
-				state->store_result(exception, std::move(value));
-			}
+			if (!state) return;
+			if constexpr (std::is_void_v<T>) state->store_result(exception);
+			else state->store_result(exception, std::move(this->value));
 		}
 
-		inline void coro_task<void>::promise_type::finalize() noexcept {
-			if (state) {
-				state->store_result(exception);
-			}
-		}
-
-		// @brief 无协程帧的信号状态完成：原子发布 done 并恢复所有异步等待协程。
 		inline void signal_gate_state(lazy_state<void>& state) noexcept {
-			async_waiter_node* waiters = state.finish_and_take_waiters();
-			if (waiters) {
-				resume_waiter_nodes(waiters);
-			}
+			if (auto* waiters = state.finish_and_take_waiters()) resume_waiter_nodes(waiters);
 			flush_deferred_actions();
 		}
 
-		// @brief 等待任务完成；线程池 worker 在等待期间协助执行队列任务。
-		// use_context 为 true 时先在当前线程消费同步上下文队列中的跨线程续体。
 		template <typename State>
 		void wait_state_done(State& state, bool use_context = false) noexcept {
 			for (;;) {
-				sync_context* context = use_context ? active_sync_context : nullptr;
-				if (context) {
-					context->drain();
-				}
-				if (state.is_done()) {
-					return;
-				}
+				sync_context* ctx = use_context ? active_sync_context : nullptr;
+				if (ctx) ctx->drain();
+				if (state.is_done()) return;
 				async::thread_pool* pool = async::thread_pool::current();
-				if (pool && pool->try_run_one()) {
-					continue;
-				}
-				if (context) {
-					const std::uint64_t progress = context->progress.load(std::memory_order_acquire);
-					if (context->pending.load(std::memory_order_acquire) != nullptr
-						|| context->progress.load(std::memory_order_acquire) != progress
-						|| state.is_done()) {
-						continue;
-					}
+				if (pool && pool->try_run_one()) continue;
+				if (ctx) {
+					const std::uint64_t prog = ctx->progress.load(std::memory_order_acquire);
+					if (ctx->pending.load(std::memory_order_acquire) != nullptr
+						|| ctx->progress.load(std::memory_order_acquire) != prog
+						|| state.is_done()) continue;
 					if (pool) {
 						const std::uint64_t epoch = pool->activity_epoch();
-						if (context->pending.load(std::memory_order_acquire) != nullptr
-							|| context->progress.load(std::memory_order_acquire) != progress
-							|| state.is_done()) {
-							continue;
-						}
-						if (pool->try_run_one()) {
-							continue;
-						}
+						if (ctx->pending.load(std::memory_order_acquire) != nullptr
+							|| ctx->progress.load(std::memory_order_acquire) != prog
+							|| state.is_done()) continue;
+						if (pool->try_run_one()) continue;
 						pool->wait_activity(epoch);
 						continue;
 					}
-					context->progress.wait(progress, std::memory_order_acquire);
+					ctx->progress.wait(prog, std::memory_order_acquire);
 					continue;
 				}
 				state.wait_done();
@@ -1449,49 +2887,61 @@ namespace common {
 			}
 		}
 
-		// @brief 等待同步上下文静默：消费完跨线程续体并等待所有引用方释放。
-		inline void wait_context_quiescent(sync_context& context) noexcept {
+		inline void wait_context_quiescent(sync_context& ctx) noexcept {
 			for (;;) {
-				context.drain();
-				if (context.quiescent()) {
-					return;
-				}
-				if (context.pending.load(std::memory_order_acquire) != nullptr) {
-					continue;
-				}
-				const std::size_t observed = context.refs.load(std::memory_order_acquire);
-				if (observed <= 1) {
-					continue;
-				}
-				context.refs.wait(observed, std::memory_order_acquire);
+				ctx.drain();
+				if (ctx.quiescent()) return;
+				if (ctx.pending.load(std::memory_order_acquire) != nullptr) continue;
+				const std::size_t obs = ctx.refs.load(std::memory_order_acquire);
+				if (obs <= 1) continue;
+				ctx.refs.wait(obs, std::memory_order_acquire);
 			}
 		}
 
-		// @brief 子任务 awaiter：空闲时对称转移到子协程；运行中以内嵌节点异步挂起并注册恢复。
+		// @brief 统一的 coro_task awaiter。
+		template <typename T>
+		struct coro_task_awaiter {
+			typename coro_task<T>::handle_type handle{};
+			[[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
+			template <typename Promise>
+			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
+				if constexpr (requires(Promise& p) { p.sync_ctx; }) {
+					sync_context* ctx = parent.promise().sync_ctx;
+					if (ctx) ctx->add_ref();
+					handle.promise().sync_ctx = ctx;
+				}
+				handle.promise().continuation = parent;
+				handle.promise().continuation_resume = promise_resume_action(parent);
+				return handle;
+			}
+			T await_resume() {
+				auto& p = handle.promise();
+				if (p.exception) std::rethrow_exception(p.exception);
+				if constexpr (!std::is_void_v<T>) return std::move(*p.value);
+			}
+		};
+		template <typename T>
+		coro_task_awaiter<T> operator co_await(coro_task<T>&& task) noexcept { return { task.handle }; }
+
+		// @brief 统一的 lazy_task awaiter（合并 T 与 void）。
 		template <typename T>
 		struct lazy_awaiter {
 			std::shared_ptr<lazy_state<T>> state;
 			bool inline_start{ false };
 			async_waiter_node node;
 
-			explicit lazy_awaiter(std::shared_ptr<lazy_state<T>> s) noexcept
-				: state(std::move(s)) {
-			}
+			explicit lazy_awaiter(std::shared_ptr<lazy_state<T>> s) noexcept : state(std::move(s)) {}
 			lazy_awaiter(const lazy_awaiter&) = delete;
 			lazy_awaiter& operator=(const lazy_awaiter&) = delete;
-			lazy_awaiter(lazy_awaiter&& other) noexcept
-				: state(std::move(other.state)), inline_start(other.inline_start) {
-			}
+			lazy_awaiter(lazy_awaiter&& o) noexcept : state(std::move(o.state)), inline_start(o.inline_start) {}
 
 			bool await_ready() {
 				std::uintptr_t w = state->word.load(std::memory_order_acquire);
 				for (;;) {
-					if (w == lazy_state<T>::kDone) {
-						return true;
-					}
+					if (w == lazy_state<T>::kDone) return true;
 					if (w == lazy_state<T>::kIdle) {
 						if (state->word.compare_exchange_weak(w, lazy_state<T>::kRunning,
-								std::memory_order_acq_rel, std::memory_order_acquire)) {
+							std::memory_order_acq_rel, std::memory_order_acquire)) {
 							inline_start = true;
 							return false;
 						}
@@ -1504,154 +2954,45 @@ namespace common {
 
 			template <typename Promise>
 			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
-				sync_context* context = nullptr;
-				if constexpr (requires(Promise& promise) { promise.sync_ctx; }) {
-					context = parent.promise().sync_ctx;
-				}
+				sync_context* ctx = nullptr;
+				if constexpr (requires(Promise& p) { p.sync_ctx; }) ctx = parent.promise().sync_ctx;
 				if (inline_start) {
-					if (context) {
-						context->add_ref();
-					}
-					state->handle.promise().sync_ctx = context;
+					if (ctx) ctx->add_ref();
+					state->handle.promise().sync_ctx = ctx;
 					state->handle.promise().continuation = parent;
-					deferred_resume_action* parent_resume = promise_resume_action(parent);
-					if (parent_resume == nullptr) {
-						node.handle = parent;
-						parent_resume = &node.resume_action;
-					}
-					state->handle.promise().continuation_resume = parent_resume;
-
+					auto* pr = promise_resume_action(parent);
+					if (!pr) { node.handle = parent; pr = &node.resume_action; }
+					state->handle.promise().continuation_resume = pr;
 					return state->handle;
 				}
 				node.handle = parent;
-				node.context = context;
+				node.context = ctx;
 				node.phase.store(0, std::memory_order_release);
-				if (!state->push_waiter(&node)) {
-					return parent;
-				}
-				unsigned char expected = 0;
-				if (node.phase.compare_exchange_strong(expected, 1,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
+				if (!state->push_waiter(&node)) return parent;
+				unsigned char exp = 0;
+				if (node.phase.compare_exchange_strong(exp, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
 					return std::noop_coroutine();
 				}
-
 				return parent;
 			}
 
 			T await_resume() {
-				if (state->error) {
-					const std::exception_ptr failure = state->error;
-					std::rethrow_exception(failure);
-				}
-				return *state->value;
+				if (state->error) std::rethrow_exception(state->error);
+				if constexpr (!std::is_void_v<T>) return *state->value;
 			}
 		};
 
-		template <>
-		struct lazy_awaiter<void> {
-			std::shared_ptr<lazy_state<void>> state;
-			bool inline_start{ false };
-			async_waiter_node node;
-
-			explicit lazy_awaiter(std::shared_ptr<lazy_state<void>> s) noexcept
-				: state(std::move(s)) {
-			}
-			lazy_awaiter(const lazy_awaiter&) = delete;
-			lazy_awaiter& operator=(const lazy_awaiter&) = delete;
-			lazy_awaiter(lazy_awaiter&& other) noexcept
-				: state(std::move(other.state)), inline_start(other.inline_start) {
-			}
-
-			bool await_ready() {
-				std::uintptr_t w = state->word.load(std::memory_order_acquire);
-				for (;;) {
-					if (w == lazy_state<void>::kDone) {
-						return true;
-					}
-					if (w == lazy_state<void>::kIdle) {
-						if (state->word.compare_exchange_weak(w, lazy_state<void>::kRunning,
-								std::memory_order_acq_rel, std::memory_order_acquire)) {
-							inline_start = true;
-							return false;
-						}
-						continue;
-					}
-					inline_start = false;
-					return false;
-				}
-			}
-
-			template <typename Promise>
-			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
-				sync_context* context = nullptr;
-				if constexpr (requires(Promise& promise) { promise.sync_ctx; }) {
-					context = parent.promise().sync_ctx;
-				}
-				if (inline_start) {
-					if (context) {
-						context->add_ref();
-					}
-					state->handle.promise().sync_ctx = context;
-					state->handle.promise().continuation = parent;
-					deferred_resume_action* parent_resume = promise_resume_action(parent);
-					if (parent_resume == nullptr) {
-						node.handle = parent;
-						parent_resume = &node.resume_action;
-					}
-					state->handle.promise().continuation_resume = parent_resume;
-
-					return state->handle;
-				}
-				node.handle = parent;
-				node.context = context;
-				node.phase.store(0, std::memory_order_release);
-				if (!state->push_waiter(&node)) {
-					return parent;
-				}
-				unsigned char expected = 0;
-				if (node.phase.compare_exchange_strong(expected, 1,
-						std::memory_order_acq_rel, std::memory_order_acquire)) {
-					return std::noop_coroutine();
-				}
-
-				return parent;
-			}
-
-			void await_resume() {
-				if (state->error) {
-					const std::exception_ptr failure = state->error;
-					std::rethrow_exception(failure);
-				}
-			}
-		};
-
-		// @brief 叶子协程：把普通可调用对象包装成堆上协程帧。
 		template <typename T, typename Fn>
 		coro_task<T> make_leaf_coro(Fn fn) {
-			co_return std::invoke(fn);
-		}
-
-		template <typename Fn>
-		coro_task<void> make_leaf_coro_void(Fn fn) {
-			fn();
-
-			co_return;
+			if constexpr (std::is_void_v<T>) { std::invoke(fn); co_return; }
+			else { co_return std::invoke(fn); }
 		}
 
 		template <typename T, typename Fn>
 		std::shared_ptr<lazy_state<T>> make_task_state(Fn&& fn, std::shared_ptr<stop_control> stop) {
 			auto state = std::make_shared<lazy_state<T>>();
-
 			state->stop = std::move(stop);
-			auto coro = [&] {
-				if constexpr (std::is_void_v<T>) {
-					return make_leaf_coro_void(std::forward<Fn>(fn));
-				}
-				else {
-					return make_leaf_coro<T>(std::forward<Fn>(fn));
-				}
-			}();
-			auto handle = coro.release();
+			auto handle = make_leaf_coro<T>(std::forward<Fn>(fn)).release();
 			handle.promise().state = state.get();
 			state->handle = handle;
 			return state;
@@ -1662,172 +3003,112 @@ namespace common {
 			static lazy_task<T> make(Fn&& fn, std::shared_ptr<stop_control> stop);
 		};
 
-		template <typename X, typename U, typename Fn>
-		lazy_task<U> make_then_task(lazy_task<X> upstream, Fn fn);
+		template <typename T, typename U, typename Fn>
+		lazy_task<U> make_then_task(lazy_task<T> upstream, Fn fn);
 
-		template <typename Fn>
-		lazy_task<std::invoke_result_t<Fn&>> make_then_task_void(lazy_task<void> upstream, Fn fn);
+		template <typename State>
+		void drive_lazy_state(State& state) {
+			for (;;) {
+				if (state.is_done()) {
+					if (state.error) std::rethrow_exception(state.error);
+					return;
+				}
+				std::uintptr_t w = state.word.load(std::memory_order_acquire);
+				if (w == State::kIdle) {
+					if (state.word.compare_exchange_weak(w, State::kRunning,
+						std::memory_order_acq_rel, std::memory_order_acquire)) break;
+					continue;
+				}
+				wait_state_done(state, false);
+			}
+			if (state.handle) {
+				sync_context local_ctx;
+				local_ctx.owner_pool = async::thread_pool::current();
+				sync_context* const prev = active_sync_context;
+				active_sync_context = &local_ctx;
+				scope_exit restore{ [prev]() noexcept { active_sync_context = prev; } };
+				local_ctx.add_ref();
+				state.handle.promise().sync_ctx = &local_ctx;
+				state.handle.resume();
+				wait_state_done(state, true);
+				wait_context_quiescent(local_ctx);
+			} else {
+				wait_state_done(state, false);
+			}
+			if (state.error) std::rethrow_exception(state.error);
+		}
 	}
 
-	// @brief 惰性任务：首次 get() 求值并缓存结果，拷贝共享同一内部状态。
-	// then 链使用堆上协程帧 + 对称转移，任意深度调用栈保持 O(1)。
+	// @brief 惰性任务：首次 get() 求值并缓存结果，拷贝共享状态，then 链对称转移。
 	export template <typename T>
 	class lazy_task {
 	public:
 		using value_type = T;
-
 	private:
-		static_assert(std::copy_constructible<T>,
-			"lazy_task<T>: T must be copy constructible (get() returns a cached copy)");
-
+		static_assert(std::copy_constructible<T>, "lazy_task<T>: T must be copy constructible");
 		std::shared_ptr<detail::lazy_state<T>> state_;
-
-		explicit lazy_task(std::shared_ptr<detail::lazy_state<T>> state)
-			: state_(std::move(state)) {
-		}
+		explicit lazy_task(std::shared_ptr<detail::lazy_state<T>> s) : state_(std::move(s)) {}
 
 		friend struct detail::lazy_task_factory;
-		template <typename U>
-		friend std::shared_ptr<detail::stop_control> detail::task_stop_control(const lazy_task<U>& task);
-		template <typename U>
-		friend std::shared_ptr<detail::lazy_state<U>> detail::task_state(const lazy_task<U>& task);
+		template <typename U> friend std::shared_ptr<detail::stop_control> detail::task_stop_control(const lazy_task<U>&);
+		template <typename U> friend std::shared_ptr<detail::lazy_state<U>> detail::task_state(const lazy_task<U>&);
 		friend struct detail::stop_combiner;
-		template <typename U>
-		friend lazy_task<U> detail::wrap_state(std::shared_ptr<detail::lazy_state<U>> state);
-
-		template <typename X, typename U, typename Fn>
-		friend lazy_task<U> detail::make_then_task(lazy_task<X> upstream, Fn fn);
+		template <typename U> friend lazy_task<U> detail::wrap_state(std::shared_ptr<detail::lazy_state<U>>);
+		template <typename X, typename U, typename Fn> friend lazy_task<U> detail::make_then_task(lazy_task<X>, Fn);
 
 	public:
-		// @brief 包装惰性函数；构造时不执行，首次 get() 时执行并缓存结果。
 		template <typename Fn>
 			requires std::invocable<Fn&> && std::same_as<std::invoke_result_t<Fn&>, T>
-		explicit lazy_task(Fn&& fn)
-			: state_(detail::make_task_state<T>(std::forward<Fn>(fn), nullptr)) {
-		}
+		explicit lazy_task(Fn&& fn) : state_(detail::make_task_state<T>(std::forward<Fn>(fn), nullptr)) {}
 
 		lazy_task(const lazy_task&) = default;
 		lazy_task& operator=(const lazy_task&) = default;
 		lazy_task(lazy_task&&) noexcept = default;
 		lazy_task& operator=(lazy_task&&) noexcept = default;
 
-		// @brief 首次执行并缓存；并发安全且只执行一次，后续返回同一结果的副本。
 		T get() {
 			aver::verify(state_ != nullptr, "lazy_task: get() called on an invalid (moved-from) task");
-			detail::lazy_state<T>& state = *state_;
-			for (;;) {
-				if (state.is_done()) {
-					if (state.error) {
-						const std::exception_ptr failure = state.error;
-						std::rethrow_exception(failure);
-					}
-					return *state.value;
-				}
-				std::uintptr_t w = state.word.load(std::memory_order_acquire);
-				if (w == detail::lazy_state<T>::kIdle) {
-					if (state.word.compare_exchange_weak(w, detail::lazy_state<T>::kRunning,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						break;
-					}
-					continue;
-				}
-				detail::wait_state_done(state, false);
-			}
-			if (state.handle) {
-				detail::sync_context local_context;
-				local_context.owner_pool = async::thread_pool::current();
-				detail::sync_context* const previous_context = detail::active_sync_context;
-				detail::active_sync_context = &local_context;
-				local_context.add_ref();
-				state.handle.promise().sync_ctx = &local_context;
-				state.handle.resume();
-				detail::wait_state_done(state, true);
-				detail::wait_context_quiescent(local_context);
-				detail::active_sync_context = previous_context;
-			}
-			else {
-				detail::wait_state_done(state, false);
-			}
-			if (state.error) {
-				const std::exception_ptr failure = state.error;
-				std::rethrow_exception(failure);
-			}
-			return *state.value;
+			detail::drive_lazy_state(*state_);
+			return *state_->value;
 		}
-
 		[[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
+		[[nodiscard]] bool ready() const noexcept { return state_ && state_->is_done(); }
 
-		// @brief 非阻塞查询：仅当 get() 已成功完成（或缓存了异常）时返回 true；执行中返回 false。
-		[[nodiscard]] bool ready() const noexcept {
-			return state_ && state_->is_done();
-		}
-
-		// @brief 链式组合：上游以 co_await 挂起/对称转移的方式驱动，闭包不嵌套。
 		template <typename Fn>
-		requires std::invocable<Fn&, T> &&
-		         (std::is_void_v<std::invoke_result_t<Fn&, T>> ||
-		          std::copy_constructible<std::invoke_result_t<Fn&, T>>)
+			requires std::invocable<Fn&, T> && (std::is_void_v<std::invoke_result_t<Fn&, T>> || std::copy_constructible<std::invoke_result_t<Fn&, T>>)
 		auto then(Fn&& fn) -> lazy_task<std::invoke_result_t<Fn&, T>> {
-			return detail::make_then_task<T, std::invoke_result_t<Fn&, T>>(
-				*this, std::forward<Fn>(fn));
+			return detail::make_then_task<T, std::invoke_result_t<Fn&, T>>(*this, std::forward<Fn>(fn));
 		}
 
-		// @brief 若内部持 stop_source 则触发并返回 true；否则返回 false。
 		bool request_stop() noexcept {
-			if (!state_ || !state_->stop) {
-				return false;
-			}
-			try {
-				return state_->stop->request();
-			}
-			catch (...) {
-				return false;
-			}
+			if (!state_ || !state_->stop) return false;
+			try { return state_->stop->request(); } catch (...) { return false; }
 		}
-
 		[[nodiscard]] std::stop_token get_stop_token() const noexcept {
-			if (!state_ || !state_->stop) {
-				return std::stop_token{};
-			}
-			return state_->stop->token();
+			return (state_ && state_->stop) ? state_->stop->token() : std::stop_token{};
 		}
-
-		[[nodiscard]] detail::lazy_awaiter<T> operator co_await() const noexcept {
-			return detail::lazy_awaiter<T>{ state_ };
-		}
+		[[nodiscard]] detail::lazy_awaiter<T> operator co_await() const noexcept { return detail::lazy_awaiter<T>{ state_ }; }
 	};
 
-	// @brief void 特化：get() 与 wait() 等价；同样缓存完成状态与异常。
 	template <>
 	class lazy_task<void> {
 	public:
 		using value_type = void;
-
 	private:
 		std::shared_ptr<detail::lazy_state<void>> state_;
-
-		explicit lazy_task(std::shared_ptr<detail::lazy_state<void>> state)
-			: state_(std::move(state)) {
-		}
+		explicit lazy_task(std::shared_ptr<detail::lazy_state<void>> s) : state_(std::move(s)) {}
 
 		friend struct detail::lazy_task_factory;
-		template <typename U>
-		friend std::shared_ptr<detail::stop_control> detail::task_stop_control(const lazy_task<U>& task);
-		template <typename U>
-		friend std::shared_ptr<detail::lazy_state<U>> detail::task_state(const lazy_task<U>& task);
+		template <typename U> friend std::shared_ptr<detail::stop_control> detail::task_stop_control(const lazy_task<U>&);
+		template <typename U> friend std::shared_ptr<detail::lazy_state<U>> detail::task_state(const lazy_task<U>&);
 		friend struct detail::stop_combiner;
-		template <typename U>
-		friend lazy_task<U> detail::wrap_state(std::shared_ptr<detail::lazy_state<U>> state);
-
-		template <typename Fn>
-		friend lazy_task<std::invoke_result_t<Fn&>> detail::make_then_task_void(lazy_task<void> upstream, Fn fn);
+		template <typename U> friend lazy_task<U> detail::wrap_state(std::shared_ptr<detail::lazy_state<U>>);
+		template <typename X, typename U, typename Fn> friend lazy_task<U> detail::make_then_task(lazy_task<X>, Fn);
 
 	public:
 		template <typename Fn>
 			requires std::invocable<Fn&> && std::same_as<std::invoke_result_t<Fn&>, void>
-		explicit lazy_task(Fn&& fn)
-			: state_(detail::make_task_state<void>(std::forward<Fn>(fn), nullptr)) {
-		}
+		explicit lazy_task(Fn&& fn) : state_(detail::make_task_state<void>(std::forward<Fn>(fn), nullptr)) {}
 
 		lazy_task(const lazy_task&) = default;
 		lazy_task& operator=(const lazy_task&) = default;
@@ -1836,397 +3117,161 @@ namespace common {
 
 		void get() {
 			aver::verify(state_ != nullptr, "lazy_task: get() called on an invalid (moved-from) task");
-			detail::lazy_state<void>& state = *state_;
-			for (;;) {
-				if (state.is_done()) {
-					if (state.error) {
-						const std::exception_ptr failure = state.error;
-						std::rethrow_exception(failure);
-					}
-					return;
-				}
-				std::uintptr_t w = state.word.load(std::memory_order_acquire);
-				if (w == detail::lazy_state<void>::kIdle) {
-					if (state.word.compare_exchange_weak(w, detail::lazy_state<void>::kRunning,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						break;
-					}
-					continue;
-				}
-				detail::wait_state_done(state, false);
-			}
-			if (state.handle) {
-				detail::sync_context local_context;
-				local_context.owner_pool = async::thread_pool::current();
-				detail::sync_context* const previous_context = detail::active_sync_context;
-				detail::active_sync_context = &local_context;
-				local_context.add_ref();
-				state.handle.promise().sync_ctx = &local_context;
-				state.handle.resume();
-				detail::wait_state_done(state, true);
-				detail::wait_context_quiescent(local_context);
-				detail::active_sync_context = previous_context;
-			}
-			else {
-				detail::wait_state_done(state, false);
-			}
-			if (state.error) {
-				const std::exception_ptr failure = state.error;
-				std::rethrow_exception(failure);
-			}
+			detail::drive_lazy_state(*state_);
 		}
-
-		// @brief 等价 get()，不额外求值。
 		void wait() { get(); }
-
 		[[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
-
-		[[nodiscard]] bool ready() const noexcept {
-			return state_ && state_->is_done();
-		}
+		[[nodiscard]] bool ready() const noexcept { return state_ && state_->is_done(); }
 
 		template <typename Fn>
-		requires std::invocable<Fn&> &&
-		         (std::is_void_v<std::invoke_result_t<Fn&>> ||
-		          std::copy_constructible<std::invoke_result_t<Fn&>>)
+			requires std::invocable<Fn&> && (std::is_void_v<std::invoke_result_t<Fn&>> || std::copy_constructible<std::invoke_result_t<Fn&>>)
 		auto then(Fn&& fn) -> lazy_task<std::invoke_result_t<Fn&>> {
-			return detail::make_then_task_void(*this, std::forward<Fn>(fn));
+			return detail::make_then_task<void, std::invoke_result_t<Fn&>>(*this, std::forward<Fn>(fn));
 		}
 
 		bool request_stop() noexcept {
-			if (!state_ || !state_->stop) {
-				return false;
-			}
-			try {
-				return state_->stop->request();
-			}
-			catch (...) {
-				return false;
-			}
+			if (!state_ || !state_->stop) return false;
+			try { return state_->stop->request(); } catch (...) { return false; }
 		}
-
 		[[nodiscard]] std::stop_token get_stop_token() const noexcept {
-			if (!state_ || !state_->stop) {
-				return std::stop_token{};
-			}
-			return state_->stop->token();
+			return (state_ && state_->stop) ? state_->stop->token() : std::stop_token{};
 		}
-
-		[[nodiscard]] detail::lazy_awaiter<void> operator co_await() const noexcept {
-			return detail::lazy_awaiter<void>{ state_ };
-		}
+		[[nodiscard]] detail::lazy_awaiter<void> operator co_await() const noexcept { return detail::lazy_awaiter<void>{ state_ }; }
 	};
 
 	namespace detail {
-		template <typename U>
-		lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> state) {
-			return lazy_task<U>(std::move(state));
-		}
-
-		template <typename T>
-		std::shared_ptr<stop_control> task_stop_control(const lazy_task<T>& task) {
-			return task.state_ ? task.state_->stop : nullptr;
-		}
-
-		template <typename T>
-		std::shared_ptr<lazy_state<T>> task_state(const lazy_task<T>& task) {
-			return task.state_;
-		}
-
-		template <typename T, typename Fn>
-		lazy_task<T> lazy_task_factory::make(Fn&& fn, std::shared_ptr<stop_control> stop) {
+		template <typename U> lazy_task<U> wrap_state(std::shared_ptr<lazy_state<U>> s) { return lazy_task<U>(std::move(s)); }
+		template <typename T> std::shared_ptr<stop_control> task_stop_control(const lazy_task<T>& t) { return t.state_ ? t.state_->stop : nullptr; }
+		template <typename T> std::shared_ptr<lazy_state<T>> task_state(const lazy_task<T>& t) { return t.state_; }
+		template <typename T, typename Fn> lazy_task<T> lazy_task_factory::make(Fn&& fn, std::shared_ptr<stop_control> stop) {
 			return wrap_state<T>(make_task_state<T>(std::forward<Fn>(fn), std::move(stop)));
 		}
 
-		// @brief 局部开销小的离开作用域守卫（异常路径也执行清理）。
-		template <typename Fn>
-		struct scope_exit {
-			Fn fn;
-			explicit scope_exit(Fn&& action) noexcept : fn(std::forward<Fn>(action)) {}
-			scope_exit(const scope_exit&) = delete;
-			scope_exit& operator=(const scope_exit&) = delete;
-			~scope_exit() { fn(); }
-		};
-		template <typename Fn>
-		scope_exit(Fn) -> scope_exit<Fn>;
-
-		// @brief 非 void 上游 + 非 void 结果：co_await 对称转移，不递归 get()。
-		// 以 optional 持有上游并在退出时立即释放，使深链构造/析构均为 O(1) 栈。
 		template <typename T, typename U, typename Fn>
 		coro_task<U> make_then_coro(std::optional<lazy_task<T>> upstream, Fn fn) {
-			scope_exit reset_upstream{ [&upstream]() noexcept { upstream.reset(); } };
-			T value = co_await *upstream;
-
-			upstream.reset();
-			co_return std::invoke(fn, std::move(value));
-		}
-
-		template <typename T, typename Fn>
-		requires std::is_void_v<std::invoke_result_t<Fn&, T>>
-		coro_task<void> make_then_coro(std::optional<lazy_task<T>> upstream, Fn fn) {
-			scope_exit reset_upstream{ [&upstream]() noexcept { upstream.reset(); } };
-			T value = co_await *upstream;
-			upstream.reset();
-			std::invoke(fn, std::move(value));
-			co_return;
-		}
-
-		template <typename Fn>
-		requires (!std::is_void_v<std::invoke_result_t<Fn&>>)
-		coro_task<std::invoke_result_t<Fn&>> make_then_coro_void(
-			std::optional<lazy_task<void>> upstream, Fn fn) {
-			scope_exit reset_upstream{ [&upstream]() noexcept { upstream.reset(); } };
-			co_await *upstream;
-			upstream.reset();
-			co_return std::invoke(fn);
-		}
-
-		template <typename Fn>
-		requires std::is_void_v<std::invoke_result_t<Fn&>>
-		coro_task<void> make_then_coro_void(
-			std::optional<lazy_task<void>> upstream, Fn fn) {
-			scope_exit reset_upstream{ [&upstream]() noexcept { upstream.reset(); } };
-			co_await *upstream;
-			upstream.reset();
-			std::invoke(fn);
-			co_return;
+			scope_exit reset_u{ [&upstream]() noexcept { upstream.reset(); } };
+			if constexpr (std::is_void_v<T>) {
+				co_await *upstream;
+				upstream.reset();
+				if constexpr (std::is_void_v<U>) { std::invoke(fn); co_return; }
+				else { co_return std::invoke(fn); }
+			} else {
+				T value = co_await *upstream;
+				upstream.reset();
+				if constexpr (std::is_void_v<U>) { std::invoke(fn, std::move(value)); co_return; }
+				else { co_return std::invoke(fn, std::move(value)); }
+			}
 		}
 
 		template <typename T, typename U, typename Fn>
 		lazy_task<U> make_then_task(lazy_task<T> upstream, Fn fn) {
 			auto state = std::make_shared<lazy_state<U>>();
-
 			state->stop = make_downstream_stop_control(upstream);
-			std::optional<lazy_task<T>> upstream_holder{ std::move(upstream) };
-			auto coro = [&] {
-				if constexpr (std::is_void_v<U>) {
-					return make_then_coro<T, Fn>(std::move(upstream_holder), std::move(fn));
-				}
-				else {
-					return make_then_coro<T, U, Fn>(std::move(upstream_holder), std::move(fn));
-				}
-			}();
-			auto handle = coro.release();
+			auto handle = make_then_coro<T, U, Fn>(std::optional<lazy_task<T>>{ std::move(upstream) }, std::move(fn)).release();
 			handle.promise().state = state.get();
 			state->handle = handle;
 			return wrap_state<U>(std::move(state));
 		}
 
-		template <typename Fn>
-		lazy_task<std::invoke_result_t<Fn&>> make_then_task_void(lazy_task<void> upstream, Fn fn) {
-			using U = std::invoke_result_t<Fn&>;
-			auto state = std::make_shared<lazy_state<U>>();
-
-			state->stop = make_downstream_stop_control(upstream);
-			auto coro = make_then_coro_void(
-				std::optional<lazy_task<void>>{ std::move(upstream) }, std::move(fn));
-			auto handle = coro.release();
-			handle.promise().state = state.get();
-			state->handle = handle;
-			return wrap_state<U>(std::move(state));
-		}
-
-		// @brief 为任务附加独立 stop_source 的 token/stop 控制。
 		template <typename T, typename Body>
 		lazy_task<T> make_stop_task(Body&& body, const std::shared_ptr<std::stop_source>& source) {
-			auto control = std::make_shared<stop_control>(source);
-			return lazy_task_factory::make<T>(std::forward<Body>(body), std::move(control));
+			return lazy_task_factory::make<T>(std::forward<Body>(body), std::make_shared<stop_control>(source));
 		}
 
-		// @brief 组合多个上游 stop_token：扁平收集叶 source，请求链深度恒为 1。
-		// 反向回调链由 control 自身持有，不随 combiner 析构断链。
 		struct stop_combiner {
 			std::shared_ptr<stop_control> control{ std::make_shared<stop_control>() };
-
-			void add_leaf(const std::shared_ptr<std::stop_source>& leaf) {
-				control->add_leaf(leaf, true);
+			void add_leaf(const std::shared_ptr<std::stop_source>& leaf) { control->add_leaf(leaf, true); }
+			template <typename Task> void add(Task task) {
+				if (!task.state_ || !task.state_->stop) return;
+				for (const auto& leaf : task.state_->stop->leaves) add_leaf(leaf);
 			}
-
-			template <typename Task>
-			void add(Task task) {
-				if (!task.state_ || !task.state_->stop) {
-					return;
-				}
-				std::vector<std::shared_ptr<std::stop_source>> leaves = task.state_->stop->leaves;
-				for (const auto& leaf : leaves) {
-					add_leaf(leaf);
-				}
-			}
-
-			[[nodiscard]] std::stop_token token() const noexcept {
-				return control->token();
-			}
-
-			bool request() noexcept {
-				try {
-					return control->request();
-				}
-				catch (...) {
-					return false;
-				}
-			}
+			[[nodiscard]] std::stop_token token() const noexcept { return control->token(); }
+			bool request() noexcept { try { return control->request(); } catch (...) { return false; } }
 		};
 
-		template <typename T>
-		struct is_lazy_task : std::false_type {};
-		template <typename T>
-		struct is_lazy_task<lazy_task<T>> : std::true_type {};
-		template <typename T>
-		inline constexpr bool is_lazy_task_v = is_lazy_task<std::decay_t<T>>::value;
+		template <typename T> struct is_lazy_task : std::false_type {};
+		template <typename T> struct is_lazy_task<lazy_task<T>> : std::true_type {};
+		template <typename T> inline constexpr bool is_lazy_task_v = is_lazy_task<std::decay_t<T>>::value;
 
-		template <typename T, bool = is_lazy_task_v<T>>
-		struct task_value {
-			using type = void;
-		};
-		template <typename T>
-		struct task_value<T, true> {
-			using type = typename std::decay_t<T>::value_type;
-		};
-		template <typename T>
-		using task_value_t = typename task_value<T>::type;
+		template <typename T, bool = is_lazy_task_v<T>> struct task_value { using type = void; };
+		template <typename T> struct task_value<T, true> { using type = typename std::decay_t<T>::value_type; };
+		template <typename T> using task_value_t = typename task_value<T>::type;
 
-		template <typename T>
-		struct nonvoid_slot {
-			using type = std::tuple<T>;
-		};
-		template <>
-		struct nonvoid_slot<void> {
-			using type = std::tuple<>;
-		};
-		template <typename... Ts>
-		using nonvoid_tuple_t =
-			decltype(std::tuple_cat(std::declval<typename nonvoid_slot<Ts>::type>()...));
+		template <typename T> struct nonvoid_slot { using type = std::tuple<T>; };
+		template <> struct nonvoid_slot<void> { using type = std::tuple<>; };
+		template <typename... Ts> using nonvoid_tuple_t = decltype(std::tuple_cat(std::declval<typename nonvoid_slot<Ts>::type>()...));
 
 		template <typename... Tasks>
 		struct when_all_result {
-			static constexpr bool all_void =
-				(std::is_void_v<task_value_t<Tasks>> && ...);
-			using tuple_type = nonvoid_tuple_t<task_value_t<Tasks>...>;
-			using type = std::conditional_t<all_void, void, tuple_type>;
+			static constexpr bool all_void = (std::is_void_v<task_value_t<Tasks>> && ...);
+			using type = std::conditional_t<all_void, void, nonvoid_tuple_t<task_value_t<Tasks>...>>;
 		};
-
-		template <typename T>
-		using variant_alt_t = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
-
+		template <typename T> using variant_alt_t = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
 		template <typename... Tasks>
 		struct when_any_result {
-			static constexpr bool all_void =
-				(std::is_void_v<task_value_t<Tasks>> && ...);
-			using variant_type = std::variant<std::monostate, variant_alt_t<task_value_t<Tasks>>...>;
-			using type = std::conditional_t<all_void, std::size_t, variant_type>;
+			static constexpr bool all_void = (std::is_void_v<task_value_t<Tasks>> && ...);
+			using type = std::conditional_t<all_void, std::size_t, std::variant<std::monostate, variant_alt_t<task_value_t<Tasks>>...>>;
 		};
 
-		template <typename T>
-		struct result_box {
-			using value_type = T;
-			std::optional<T> value;
-			std::exception_ptr error;
-		};
-		template <>
-		struct result_box<void> {
-			using value_type = void;
-			std::exception_ptr error;
-		};
-
-		template <typename T>
-		auto take_result(result_box<T>& box) {
-			if constexpr (std::is_void_v<T>) {
-				return std::tuple<>{};
-			}
-			else {
-				return std::tuple<T>(std::move(*box.value));
-			}
+		template <typename T> struct result_box { std::optional<value_storage_t<T>> value; std::exception_ptr error; };
+		template <typename T> auto take_result(result_box<T>& b) {
+			if constexpr (std::is_void_v<T>) return std::tuple<>{};
+			else return std::tuple<T>(std::move(*b.value));
 		}
-
 		template <typename Boxes, std::size_t... Is>
 		auto collect_results(Boxes& boxes, std::index_sequence<Is...>) {
 			return std::tuple_cat(take_result(std::get<Is>(boxes))...);
 		}
 
-		// @brief 组合子使用的线程池：worker 内复用当前池，否则使用共享默认池。
-		// 默认池至少 2 个 worker，避免 when_any 等组合子退化为单线程串行。
 		inline async::thread_pool& default_combinator_pool() {
-			auto min_workers = []() -> std::size_t {
-				const unsigned hc = std::thread::hardware_concurrency();
-				return hc < 2 ? std::size_t{ 2 } : static_cast<std::size_t>(hc);
-			};
-			static async::thread_pool pool(min_workers());
+			const unsigned hc = std::thread::hardware_concurrency();
+			static async::thread_pool pool(hc < 2 ? std::size_t{ 2 } : static_cast<std::size_t>(hc));
 			return pool;
 		}
-
 		inline async::thread_pool& combinator_pool() {
-			if (async::thread_pool* current = async::thread_pool::current()) {
-				return *current;
-			}
+			if (auto* cur = async::thread_pool::current()) return *cur;
 			return default_combinator_pool();
 		}
 
 		inline constexpr std::size_t kNoWinner = static_cast<std::size_t>(-1);
-
 		template <typename Result>
-		struct any_shared_state {
-			std::atomic<std::size_t> winner{ kNoWinner };
-			std::optional<Result> result;
-			std::exception_ptr error;
-		};
+		struct any_shared_state { std::atomic<std::size_t> winner{ kNoWinner }; std::optional<Result> result; std::exception_ptr error; };
 
 		template <bool IsAll, typename E, typename Adaptor>
 		lazy_task<bool> make_quantifier_task(Adaptor adaptor, E& exec) {
 			using traits = executor_traits<std::remove_cvref_t<E>>;
 			auto source = std::make_shared<std::stop_source>();
 			auto result = std::make_shared<std::atomic<bool>>(IsAll);
-			auto body = [adaptor = std::move(adaptor), exec = &exec, source,
-				result]() mutable -> bool {
-				if (traits::stop_requested(*exec)) {
-					throw std::runtime_error("executor: stopped before dispatch");
-				}
-				dispatch_range(*exec, adaptor.range,
-					[&pred = adaptor.pred, result, source](auto& element, std::stop_token token) {
-						constexpr bool short_value = !IsAll;
-						if (result->load(std::memory_order_relaxed) == short_value) {
-							return;
-						}
-						const bool value = static_cast<bool>(invoke_element(pred, element, token));
-						if constexpr (IsAll) {
-							if (!value) {
-								result->store(false, std::memory_order_relaxed);
-								source->request_stop();
-							}
-						}
-						else {
-							if (value) {
-								result->store(true, std::memory_order_relaxed);
-								source->request_stop();
-							}
-						}
-					}, source);
+			return make_stop_task<bool>([adaptor = std::move(adaptor), exec = &exec, source, result]() mutable {
+				if (traits::stop_requested(*exec)) throw std::runtime_error("executor: stopped before dispatch");
+				dispatch_range(*exec, adaptor.range, [&pred = adaptor.pred, result, source](auto& el, std::stop_token tok) {
+					constexpr bool short_val = !IsAll;
+					if (result->load(std::memory_order_relaxed) == short_val) return;
+					if (static_cast<bool>(invoke_element(pred, el, tok)) == short_val) {
+						result->store(short_val, std::memory_order_relaxed);
+						source->request_stop();
+					}
+				}, source);
 				return result->load(std::memory_order_relaxed);
-			};
-			return make_stop_task<bool>(std::move(body), std::move(source));
+			}, std::move(source));
 		}
 
-		// @brief 构造包含指定上游 stop 叶子的组合器。
-		template <typename Task>
-		std::shared_ptr<stop_combiner> make_stop_combiner_for(const Task& task) {
-			auto combiner = std::make_shared<stop_combiner>();
-			combiner->add(task);
-			return combiner;
+		template <typename Task> std::shared_ptr<stop_combiner> make_stop_combiner_for(const Task& task) {
+			auto c = std::make_shared<stop_combiner>();
+			c->add(task);
+			return c;
 		}
 
 		template <typename T>
 		std::shared_ptr<stop_control> make_downstream_stop_control(const lazy_task<T>& upstream) {
-			// 独立 token_source + 复制上游叶子：下游 A 停止只转发到上游叶子，不影响兄弟下游的 token。
 			auto control = std::make_shared<stop_control>();
-			const std::shared_ptr<stop_control> upstream_control = task_stop_control(upstream);
-			if (upstream_control) {
-				for (const auto& leaf : upstream_control->leaves) {
-					control->add_leaf(leaf, false);
-				}
+			if (auto uc = task_stop_control(upstream)) {
+				for (const auto& leaf : uc->leaves) control->add_leaf(leaf, false);
 			}
 			return control;
 		}
 
-		// @brief 单等待者异步事件：内嵌节点 + 单原子状态字握手，供组合子 co_await 挂起而不阻塞线程。
+		// @brief 单等待者异步事件。
 		class async_event {
 		public:
 			static constexpr std::uintptr_t kPending = 0;
@@ -2235,95 +3280,60 @@ namespace common {
 			struct awaiter {
 				async_event* event;
 				async_waiter_node node;
-
-				explicit awaiter(async_event& target) noexcept : event(&target) {}
+				explicit awaiter(async_event& t) noexcept : event(&t) {}
 				awaiter(const awaiter&) = delete;
 				awaiter& operator=(const awaiter&) = delete;
-				awaiter(awaiter&& other) noexcept : event(other.event) {}
-
-				[[nodiscard]] bool await_ready() const noexcept {
-					return event->word.load(std::memory_order_acquire) == kSignaled;
-				}
-
+				awaiter(awaiter&& o) noexcept : event(o.event) {}
+				[[nodiscard]] bool await_ready() const noexcept { return event->word.load(std::memory_order_acquire) == kSignaled; }
 				template <typename Promise>
 				std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
-					sync_context* context = nullptr;
-					if constexpr (requires(Promise& promise) { promise.sync_ctx; }) {
-						context = parent.promise().sync_ctx;
-					}
-					node.handle = parent;
-					node.context = context;
+					sync_context* ctx = nullptr;
+					if constexpr (requires(Promise& p) { p.sync_ctx; }) ctx = parent.promise().sync_ctx;
+					node.handle = parent; node.context = ctx;
 					node.phase.store(0, std::memory_order_release);
 					std::uintptr_t w = event->word.load(std::memory_order_acquire);
 					for (;;) {
-						if (w == kSignaled) {
-							return parent;
-						}
+						if (w == kSignaled) return parent;
 						if (w == kPending) {
-							const std::uintptr_t next =
-								reinterpret_cast<std::uintptr_t>(&node) | 1;
-							if (event->word.compare_exchange_weak(w, next,
-									std::memory_order_acq_rel, std::memory_order_acquire)) {
-								break;
-							}
+							if (event->word.compare_exchange_weak(w, reinterpret_cast<std::uintptr_t>(&node) | 1u,
+								std::memory_order_acq_rel, std::memory_order_acquire)) break;
 							continue;
 						}
-						// 单等待者事件不会出现第二个等待者：保守不挂起，由调用方继续。
 						return parent;
 					}
-					unsigned char expected = 0;
-					if (node.phase.compare_exchange_strong(expected, 1,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
+					unsigned char exp = 0;
+					if (node.phase.compare_exchange_strong(exp, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
 						return std::noop_coroutine();
 					}
 					return parent;
 				}
-
 				void await_resume() const noexcept {}
 			};
 
 			awaiter wait() noexcept { return awaiter{ *this }; }
-
 			void signal() noexcept {
 				std::uintptr_t w = word.load(std::memory_order_acquire);
 				for (;;) {
-					if (w == kSignaled) {
-						return;
-					}
+					if (w == kSignaled) return;
 					if (w == kPending) {
-						if (word.compare_exchange_weak(w, kSignaled,
-								std::memory_order_acq_rel, std::memory_order_acquire)) {
-							return;
-						}
+						if (word.compare_exchange_weak(w, kSignaled, std::memory_order_acq_rel, std::memory_order_acquire)) return;
 						continue;
 					}
 					auto* node = reinterpret_cast<async_waiter_node*>(w & ~std::uintptr_t(1));
-					if (word.compare_exchange_weak(w, kSignaled,
-							std::memory_order_acq_rel, std::memory_order_acquire)) {
-						const std::coroutine_handle<> handle = node->handle;
-						sync_context* context = node->context;
-						sync_post_node* post_node = &node->post_node;
-						const unsigned char previous =
-							node->phase.exchange(2, std::memory_order_acq_rel);
-						if (previous == 1) {
-							if (context) {
-								schedule_post(*context, post_node, handle);
-							}
-							else {
-								schedule_resume(node->resume_action, handle);
-							}
+					if (word.compare_exchange_weak(w, kSignaled, std::memory_order_acq_rel, std::memory_order_acquire)) {
+						if (node->phase.exchange(2, std::memory_order_acq_rel) == 1) {
+							if (node->context) schedule_post(*node->context, &node->post_node, node->handle);
+							else schedule_resume(node->resume_action, node->handle);
 							flush_deferred_actions();
 						}
 						return;
 					}
 				}
 			}
-
 		private:
 			std::atomic<std::uintptr_t> word{ kPending };
 		};
 
-		// @brief 运行 let_* 动态产生的下游任务，并把外层 stop_token 链接到下游 stop 控制。
 		template <typename U, typename Task>
 		coro_task<U> run_linked_task_coro(Task next, std::stop_token outer_token) {
 			auto inner_ctrl = task_stop_control(next);
@@ -2331,886 +3341,481 @@ namespace common {
 			if (inner_ctrl && outer_token.stop_possible()) {
 				link = std::make_unique<std::stop_callback<std::move_only_function<void()>>>(
 					outer_token, std::move_only_function<void()>([inner_ctrl]() noexcept {
-						try {
-							inner_ctrl->request();
-						}
-						catch (...) {
-						}
+						try { inner_ctrl->request(); } catch (...) {}
 					}));
 			}
 			std::optional<Task> holder{ std::move(next) };
-			scope_exit reset_next{ [&holder]() noexcept { holder.reset(); } };
-			if constexpr (std::is_void_v<U>) {
-				co_await *holder;
-				holder.reset();
-				co_return;
-			}
-			else {
-				U value = co_await *holder;
-				holder.reset();
-				co_return std::move(value);
-			}
+			scope_exit reset_n{ [&holder]() noexcept { holder.reset(); } };
+			if constexpr (std::is_void_v<U>) { co_await *holder; holder.reset(); co_return; }
+			else { U v = co_await *holder; holder.reset(); co_return std::move(v); }
 		}
 
-		// @brief schedule_from：上游完成后把结果投递到目标 executor 上发布；以事件挂起而非阻塞等待。
 		template <typename T, typename E>
 		coro_task<T> schedule_from_coro(lazy_task<T> upstream, E* exec) {
 			using traits = executor_traits<std::remove_cvref_t<E>>;
-			using storage = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
 			std::optional<lazy_task<T>> holder{ std::move(upstream) };
-			scope_exit reset_upstream{ [&holder]() noexcept { holder.reset(); } };
-			auto payload = std::make_shared<std::optional<storage>>();
+			scope_exit reset_u{ [&holder]() noexcept { holder.reset(); } };
+			auto payload = std::make_shared<std::optional<value_storage_t<T>>>();
 			auto failure = std::make_shared<std::exception_ptr>();
 			try {
-				if constexpr (std::is_void_v<T>) {
-					co_await *holder;
-					holder.reset();
-					payload->emplace();
-				}
-				else {
-					payload->emplace(co_await *holder);
-					holder.reset();
-				}
-			}
-			catch (...) {
-				*failure = std::current_exception();
-				holder.reset();
-			}
+				if constexpr (std::is_void_v<T>) { co_await *holder; payload->emplace(); }
+				else { payload->emplace(co_await *holder); }
+			} catch (...) { *failure = std::current_exception(); }
+			holder.reset();
 
-			struct delivery_box {
-				std::optional<storage> value;
-				std::exception_ptr error;
-			};
-			auto box = std::make_shared<delivery_box>();
+			auto box = std::make_shared<result_box<T>>();
 			auto event = std::make_shared<async_event>();
-			std::move_only_function<void()> job = [box, event, payload, failure]() noexcept {
+			if (!traits::submit(*exec, [box, event, payload, failure]() noexcept {
 				box->error = *failure;
-				if (!box->error) {
-					if constexpr (!std::is_void_v<T>) {
-						try {
-							box->value.emplace(std::move(**payload));
-						}
-						catch (...) {
-							box->error = std::current_exception();
-						}
-					}
+				if (!box->error && !std::is_void_v<T>) {
+					try { box->value.emplace(std::move(**payload)); }
+					catch (...) { box->error = std::current_exception(); }
 				}
 				event->signal();
-			};
-			if (!traits::submit(*exec, std::move(job))) {
-				throw std::runtime_error("schedule_from: executor rejected work");
-			}
+			})) throw std::runtime_error("schedule_from: executor rejected work");
 			co_await event->wait();
-			if (box->error) {
-				std::rethrow_exception(box->error);
-			}
-			if constexpr (std::is_void_v<T>) {
-				co_return;
-			}
-			else {
-				co_return std::move(*box->value);
-			}
+			if (box->error) std::rethrow_exception(box->error);
+			if constexpr (std::is_void_v<T>) co_return;
+			else co_return std::move(*box->value);
 		}
 
-		// @brief transfer：把上游整体求值投递到目标 executor 执行；以事件挂起等待完成。
 		template <typename T, typename E>
 		coro_task<T> transfer_coro(lazy_task<T> upstream, E* exec) {
 			using traits = executor_traits<std::remove_cvref_t<E>>;
-			if (traits::stop_requested(*exec)) {
-				throw std::runtime_error("transfer: executor stopped before dispatch");
-			}
+			if (traits::stop_requested(*exec)) throw std::runtime_error("transfer: executor stopped before dispatch");
 			auto box = std::make_shared<result_box<T>>();
 			auto event = std::make_shared<async_event>();
-			bool submitted = false;
-			{
-				std::move_only_function<void()> job = [upstream = std::move(upstream), box, event]() mutable noexcept {
-					try {
-						if constexpr (std::is_void_v<T>) {
-							upstream.get();
-						}
-						else {
-							box->value.emplace(upstream.get());
-						}
-					}
-					catch (...) {
-						box->error = std::current_exception();
-					}
-					event->signal();
-				};
-				submitted = traits::submit(*exec, std::move(job));
-			}
-			if (!submitted) {
-				throw std::runtime_error("transfer: executor rejected work");
-			}
+			if (!traits::submit(*exec, [u = std::move(upstream), box, event]() mutable noexcept {
+				try {
+					if constexpr (std::is_void_v<T>) u.get();
+					else box->value.emplace(u.get());
+				} catch (...) { box->error = std::current_exception(); }
+				event->signal();
+			})) throw std::runtime_error("transfer: executor rejected work");
 			co_await event->wait();
-			if (box->error) {
-				std::rethrow_exception(box->error);
-			}
-			if constexpr (std::is_void_v<T>) {
-				co_return;
-			}
-			else {
-				co_return std::move(*box->value);
-			}
+			if (box->error) std::rethrow_exception(box->error);
+			if constexpr (std::is_void_v<T>) co_return;
+			else co_return std::move(*box->value);
 		}
 
-		template <typename T, typename E>
-		lazy_task<T> make_schedule_from(lazy_task<T> upstream, E& exec) {
-			auto combiner = make_stop_combiner_for(upstream);
-			return adopt_coro_task<T>(
-				schedule_from_coro<T, E>(std::move(upstream), &exec),
-				combiner->control);
-		}
+		template <bool IsVoid, typename Fn, typename T> struct let_value_result { using type = std::invoke_result_t<Fn&, T>; };
+		template <typename Fn, typename T> struct let_value_result<true, Fn, T> { using type = std::invoke_result_t<Fn&>; };
+		template <typename R> struct lazy_task_result;
+		template <typename T> struct lazy_task_result<lazy_task<T>> { using type = T; };
+		template <typename R> using lazy_task_result_t = typename lazy_task_result<std::decay_t<R>>::type;
 
-		template <typename T, typename E>
-		lazy_task<T> make_transfer(lazy_task<T> upstream, E& exec) {
-			auto combiner = make_stop_combiner_for(upstream);
-			return adopt_coro_task<T>(
-				transfer_coro<T, E>(std::move(upstream), &exec),
-				combiner->control);
-		}
-
-		template <bool IsVoid, typename Fn, typename T>
-		struct let_value_result {
-			using type = std::invoke_result_t<Fn&, T>;
-		};
-		template <typename Fn, typename T>
-		struct let_value_result<true, Fn, T> {
-			using type = std::invoke_result_t<Fn&>;
-		};
-
-		template <typename R>
-		struct lazy_task_result;
-		template <typename T>
-		struct lazy_task_result<lazy_task<T>> {
-			using type = T;
-		};
-		template <typename R>
-		using lazy_task_result_t = typename lazy_task_result<std::decay_t<R>>::type;
-
-		// @brief let_value：把上游结果传给 fn 生成并运行下游任务；全程 co_await 对称转移。
 		template <typename T, typename U, typename Fn>
 		coro_task<U> let_value_coro(lazy_task<T> upstream, Fn fn, std::stop_token token) {
 			std::optional<lazy_task<T>> holder{ std::move(upstream) };
-			scope_exit reset_upstream{ [&holder]() noexcept { holder.reset(); } };
+			scope_exit reset_u{ [&holder]() noexcept { holder.reset(); } };
 			if constexpr (std::is_void_v<T>) {
-				co_await *holder;
-				holder.reset();
+				co_await *holder; holder.reset();
 				auto next = std::invoke(fn);
-				if constexpr (std::is_void_v<U>) {
-					co_await run_linked_task_coro<U>(std::move(next), token);
-					co_return;
-				}
-				else {
-					U value = co_await run_linked_task_coro<U>(std::move(next), token);
-					co_return std::move(value);
-				}
-			}
-			else {
-				T value = co_await *holder;
-				holder.reset();
-				auto next = std::invoke(fn, std::move(value));
-				if constexpr (std::is_void_v<U>) {
-					co_await run_linked_task_coro<U>(std::move(next), token);
-					co_return;
-				}
-				else {
-					U result = co_await run_linked_task_coro<U>(std::move(next), token);
-					co_return std::move(result);
-				}
+				if constexpr (std::is_void_v<U>) { co_await run_linked_task_coro<U>(std::move(next), token); co_return; }
+				else { co_return co_await run_linked_task_coro<U>(std::move(next), token); }
+			} else {
+				T v = co_await *holder; holder.reset();
+				auto next = std::invoke(fn, std::move(v));
+				if constexpr (std::is_void_v<U>) { co_await run_linked_task_coro<U>(std::move(next), token); co_return; }
+				else { co_return co_await run_linked_task_coro<U>(std::move(next), token); }
 			}
 		}
 
-		template <typename T, typename U, typename Fn>
-		lazy_task<U> make_let_value(lazy_task<T> upstream, Fn fn) {
-			auto combiner = make_stop_combiner_for(upstream);
-			return adopt_coro_task<U>(
-				let_value_coro<T, U, Fn>(std::move(upstream), std::move(fn), combiner->token()),
-				combiner->control);
-		}
-
-		// @brief let_error：上游异常时调用 fn 返回恢复任务；正常时原样返回结果。
 		template <typename T, typename Fn>
 		coro_task<T> let_error_coro(lazy_task<T> upstream, Fn fn, std::stop_token token) {
-			using storage = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
 			std::optional<lazy_task<T>> holder{ std::move(upstream) };
-			scope_exit reset_upstream{ [&holder]() noexcept { holder.reset(); } };
-			std::optional<storage> value;
-			std::exception_ptr failure;
+			scope_exit reset_u{ [&holder]() noexcept { holder.reset(); } };
+			std::optional<value_storage_t<T>> val;
+			std::exception_ptr err;
 			try {
-				if constexpr (std::is_void_v<T>) {
-					co_await *holder;
-					holder.reset();
-					value.emplace();
-				}
-				else {
-					value.emplace(co_await *holder);
-					holder.reset();
-				}
+				if constexpr (std::is_void_v<T>) { co_await *holder; val.emplace(); }
+				else { val.emplace(co_await *holder); }
+			} catch (...) { err = std::current_exception(); }
+			holder.reset();
+			if (!err) {
+				if constexpr (std::is_void_v<T>) co_return;
+				else co_return std::move(*val);
 			}
-			catch (...) {
-				failure = std::current_exception();
-				holder.reset();
-			}
-			if (!failure) {
-				if constexpr (std::is_void_v<T>) {
-					co_return;
-				}
-				else {
-					co_return std::move(*value);
-				}
-			}
-			auto next = std::invoke(fn, failure);
-			if constexpr (std::is_void_v<T>) {
-				co_await run_linked_task_coro<T>(std::move(next), token);
-				co_return;
-			}
-			else {
-				T result = co_await run_linked_task_coro<T>(std::move(next), token);
-				co_return std::move(result);
-			}
+			auto next = std::invoke(fn, err);
+			if constexpr (std::is_void_v<T>) { co_await run_linked_task_coro<T>(std::move(next), token); co_return; }
+			else { co_return co_await run_linked_task_coro<T>(std::move(next), token); }
 		}
 
-		template <typename T, typename Fn>
-		lazy_task<T> make_let_error(lazy_task<T> upstream, Fn fn) {
-			auto combiner = make_stop_combiner_for(upstream);
-			return adopt_coro_task<T>(
-				let_error_coro<T, Fn>(std::move(upstream), std::move(fn), combiner->token()),
-				combiner->control);
-		}
-
-		// @brief let_stopped：上游完成时 stop_token 已被请求，则运行 fn 返回的恢复任务。
 		template <typename T, typename Fn>
 		coro_task<T> let_stopped_coro(lazy_task<T> upstream, Fn fn, std::stop_token token) {
-			using storage = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
 			std::optional<lazy_task<T>> holder{ std::move(upstream) };
-			scope_exit reset_upstream{ [&holder]() noexcept { holder.reset(); } };
-			std::optional<storage> value;
-			std::exception_ptr failure;
+			scope_exit reset_u{ [&holder]() noexcept { holder.reset(); } };
+			std::optional<value_storage_t<T>> val;
+			std::exception_ptr err;
 			try {
-				if constexpr (std::is_void_v<T>) {
-					co_await *holder;
-					holder.reset();
-					value.emplace();
-				}
-				else {
-					value.emplace(co_await *holder);
-					holder.reset();
-				}
-			}
-			catch (...) {
-				failure = std::current_exception();
-				holder.reset();
-			}
+				if constexpr (std::is_void_v<T>) { co_await *holder; val.emplace(); }
+				else { val.emplace(co_await *holder); }
+			} catch (...) { err = std::current_exception(); }
+			holder.reset();
 			if (token.stop_requested()) {
 				auto next = std::invoke(fn);
-				if constexpr (std::is_void_v<T>) {
-					co_await run_linked_task_coro<T>(std::move(next), token);
-					co_return;
-				}
-				else {
-					T result = co_await run_linked_task_coro<T>(std::move(next), token);
-					co_return std::move(result);
-				}
+				if constexpr (std::is_void_v<T>) { co_await run_linked_task_coro<T>(std::move(next), token); co_return; }
+				else { co_return co_await run_linked_task_coro<T>(std::move(next), token); }
 			}
-			if (failure) {
-				std::rethrow_exception(failure);
-			}
-			if constexpr (!std::is_void_v<T>) {
-				co_return std::move(*value);
-			}
-			else {
-				co_return;
-			}
-		}
-
-		template <typename T, typename Fn>
-		lazy_task<T> make_let_stopped(lazy_task<T> upstream, Fn fn) {
-			auto combiner = make_stop_combiner_for(upstream);
-			return adopt_coro_task<T>(
-				let_stopped_coro<T, Fn>(std::move(upstream), std::move(fn), combiner->token()),
-				combiner->control);
+			if (err) std::rethrow_exception(err);
+			if constexpr (std::is_void_v<T>) co_return;
+			else co_return std::move(*val);
 		}
 
 		template <typename Fn, typename T>
-		void invoke_bulk_value(Fn& fn, std::size_t index, T& value, std::stop_token token) {
-			if constexpr (std::invocable<Fn&, std::size_t, T&, std::stop_token>) {
-				std::invoke(fn, index, value, token);
-			}
-			else if constexpr (std::invocable<Fn&, std::size_t, T&>) {
-				std::invoke(fn, index, value);
-			}
-			else {
-				static_assert(dependent_false_v<Fn>,
-					"bulk callback must be invocable as fn(index, value) or fn(index, value, std::stop_token)");
-			}
-		}
-
-		template <typename Fn>
-		void invoke_bulk_void(Fn& fn, std::size_t index, std::stop_token token) {
-			if constexpr (std::invocable<Fn&, std::size_t, std::stop_token>) {
-				std::invoke(fn, index, token);
-			}
-			else if constexpr (std::invocable<Fn&, std::size_t>) {
-				std::invoke(fn, index);
-			}
-			else {
-				static_assert(dependent_false_v<Fn>,
-					"bulk callback must be invocable as fn(index) or fn(index, std::stop_token)");
+		void invoke_bulk(Fn& fn, std::size_t idx, [[maybe_unused]] T& val, std::stop_token tok) {
+			if constexpr (std::is_void_v<T>) {
+				if constexpr (std::invocable<Fn&, std::size_t, std::stop_token>) std::invoke(fn, idx, tok);
+				else if constexpr (std::invocable<Fn&, std::size_t>) std::invoke(fn, idx);
+				else static_assert(dependent_false_v<Fn>, "bulk callback must be fn(i) or fn(i, stop_token)");
+			} else {
+				if constexpr (std::invocable<Fn&, std::size_t, T&, std::stop_token>) std::invoke(fn, idx, val, tok);
+				else if constexpr (std::invocable<Fn&, std::size_t, T&>) std::invoke(fn, idx, val);
+				else static_assert(dependent_false_v<Fn>, "bulk callback must be fn(i, value) or fn(i, value, stop_token)");
 			}
 		}
 
-		// @brief bulk：上游值就绪后按 [0, count) 并行调用 fn(index, value)，全部完成后返回原值。
 		template <typename T, typename E, typename Fn>
-		coro_task<T> bulk_coro(lazy_task<T> upstream, std::size_t count, Fn fn, E* exec,
-			std::shared_ptr<std::stop_source> source) {
-			using storage = std::conditional_t<std::is_void_v<T>, std::monostate, T>;
+		coro_task<T> bulk_coro(lazy_task<T> upstream, std::size_t count, Fn fn, E* exec, std::shared_ptr<std::stop_source> source) {
 			std::optional<lazy_task<T>> holder{ std::move(upstream) };
-			scope_exit reset_upstream{ [&holder]() noexcept { holder.reset(); } };
-			std::optional<storage> value;
-			if constexpr (std::is_void_v<T>) {
-				co_await *holder;
-				holder.reset();
-				value.emplace();
-			}
-			else {
-				value.emplace(co_await *holder);
-				holder.reset();
-			}
+			scope_exit reset_u{ [&holder]() noexcept { holder.reset(); } };
+			std::optional<value_storage_t<T>> val;
+			if constexpr (std::is_void_v<T>) { co_await *holder; val.emplace(); }
+			else { val.emplace(co_await *holder); }
+			holder.reset();
 			if (count > 0) {
-				auto work = [&fn, &value](std::size_t start, std::size_t stop_index,
-					std::stop_token token) {
-					for (std::size_t i = start; i < stop_index; ++i) {
-						if (token.stop_requested()) {
-							return;
-						}
+				parallel_dispatch_with_source(*exec, count, [&fn, &val](std::size_t s, std::size_t e, std::stop_token tok) {
+					for (std::size_t i = s; i < e; ++i) {
+						if (tok.stop_requested()) return;
 						if constexpr (std::is_void_v<T>) {
-							invoke_bulk_void(fn, i, token);
-						}
-						else {
-							invoke_bulk_value(fn, i, *value, token);
+							if constexpr (std::invocable<Fn&, std::size_t, std::stop_token>) std::invoke(fn, i, tok);
+							else std::invoke(fn, i);
+						} else {
+							invoke_bulk(fn, i, *val, tok);
 						}
 					}
-				};
-				parallel_dispatch_with_source(*exec, count, std::move(work), source);
+				}, source);
 			}
-			if constexpr (std::is_void_v<T>) {
-				co_return;
-			}
-			else {
-				co_return std::move(*value);
-			}
+			if constexpr (std::is_void_v<T>) co_return;
+			else co_return std::move(*val);
 		}
 
-		template <typename T, typename E, typename Fn>
-		lazy_task<T> make_bulk(lazy_task<T> upstream, std::size_t count, Fn fn, E& exec) {
-			auto source = std::make_shared<std::stop_source>();
-			auto combiner = make_stop_combiner_for(upstream);
-			combiner->control->add_leaf(source, true);
-			return adopt_coro_task<T>(
-				bulk_coro<T, E, Fn>(std::move(upstream), count, std::move(fn), &exec, source),
-				combiner->control);
-		}
-
-		// @brief 提交工作；executor 拒绝时在当前线程内联执行。
-		// 共享可调用保证提交后仍可回退执行，move-only 可调用避免复制语义。
-		template <typename E>
-		void submit_work_or_run(E& exec, std::move_only_function<void()> job) noexcept {
-			using traits = executor_traits<std::remove_cvref_t<E>>;
-			auto callable = std::make_shared<std::move_only_function<void()>>(std::move(job));
-			auto run = [callable]() noexcept {
-				try {
-					if (*callable) {
-						(*callable)();
-					}
-				}
-				catch (...) {
-				}
-			};
-			if (traits::submit(exec, std::move_only_function<void()>(run))) {
-				return;
-			}
-			run();
-		}
-
-		// @brief 一次性异步驱动 lazy_task 根协程：抢占 idle -> running 后 resume 一次。
-		// 不阻塞调用 worker；若协程挂起，由完成回调继续驱动。
 		template <typename T>
 		void resume_task_root_once(const std::shared_ptr<lazy_state<T>>& state) noexcept {
-			if (!state || !state->handle) {
-				return;
-			}
-			std::uintptr_t expected = lazy_state<T>::kIdle;
-			if (state->word.compare_exchange_strong(expected,
-					lazy_state<T>::kRunning,
-					std::memory_order_acq_rel, std::memory_order_acquire)) {
-				state->handle.resume();
-			}
+			if (!state || !state->handle) return;
+			std::uintptr_t exp = lazy_state<T>::kIdle;
+			if (state->word.compare_exchange_strong(exp, lazy_state<T>::kRunning,
+				std::memory_order_acq_rel, std::memory_order_acquire)) state->handle.resume();
 		}
 
 		template <typename E, typename T>
 		void submit_task_async(E& exec, lazy_task<T> task) {
-			auto state = task_state(task);
-			if (!state) {
-				return;
-			}
+			auto st = task_state(task);
+			if (!st) return;
 			using traits = executor_traits<std::remove_cvref_t<E>>;
-			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
-			if (!traits::submit(exec, std::move(job))) {
-				resume_task_root_once(state);
-			}
-		}
-
-		// @brief 自持有协程根：promise.self_owner 持 state，完成时由 final_awaiter 的 handoff 释放。
-		template <typename T>
-		std::shared_ptr<lazy_state<T>> make_detached_coro_state(coro_task<T> coro) {
-			auto state = std::make_shared<lazy_state<T>>();
-
-			auto handle = coro.release();
-			handle.promise().state = state.get();
-			handle.promise().self_owner = state;
-			state->handle = handle;
-			return state;
+			if (!traits::submit(exec, [st]() noexcept { resume_task_root_once(st); })) resume_task_root_once(st);
 		}
 
 		template <typename E, typename T>
 		void launch_detached_coro(E& exec, coro_task<T> coro) {
-			auto state = make_detached_coro_state<T>(std::move(coro));
+			auto st = std::make_shared<lazy_state<T>>();
+			auto h = coro.release();
+			h.promise().state = st.get();
+			h.promise().self_owner = st;
+			st->handle = h;
 			using traits = executor_traits<std::remove_cvref_t<E>>;
-			std::move_only_function<void()> job = [state]() noexcept { resume_task_root_once(state); };
-			if (!traits::submit(exec, std::move(job))) {
-				resume_task_root_once(state);
-			}
+			if (!traits::submit(exec, [st]() noexcept { resume_task_root_once(st); })) resume_task_root_once(st);
 		}
 
-		// @brief 把 coro_task 适配成 lazy_task（根协程 + 状态缓存）。
 		template <typename T>
 		lazy_task<T> adopt_coro_task(coro_task<T> coro, std::shared_ptr<stop_control> stop) {
-			auto state = std::make_shared<lazy_state<T>>();
-
-			state->stop = std::move(stop);
-			auto handle = coro.release();
-			handle.promise().state = state.get();
-			state->handle = handle;
-			return wrap_state<T>(std::move(state));
+			auto st = std::make_shared<lazy_state<T>>();
+			st->stop = std::move(stop);
+			auto h = coro.release();
+			h.promise().state = st.get();
+			st->handle = h;
+			return wrap_state<T>(std::move(st));
 		}
 
-		// @brief 一个子任务的收集 awaiter：异常写入 box，完成后立即释放子状态。
 		template <typename Tuple, typename Boxes, std::size_t I>
 		struct collect_child_awaiter {
-			using Task = std::tuple_element_t<I, Tuple>;
-			using V = task_value_t<Task>;
-
-			Tuple& children;
+			using V = task_value_t<std::tuple_element_t<I, Tuple>>;
 			Boxes& boxes;
 			lazy_awaiter<V> inner;
-
-			collect_child_awaiter(Tuple& tuple, Boxes& box_tuple) noexcept
-				: children(tuple),
-				  boxes(box_tuple),
-				  inner(std::get<I>(tuple).operator co_await()) {
-			}
+			collect_child_awaiter(Tuple& tuple, Boxes& b) noexcept : boxes(b), inner(std::get<I>(tuple).operator co_await()) {}
 			collect_child_awaiter(const collect_child_awaiter&) = delete;
 			collect_child_awaiter& operator=(const collect_child_awaiter&) = delete;
 			collect_child_awaiter(collect_child_awaiter&&) = default;
-
 			bool await_ready() { return inner.await_ready(); }
-
-			template <typename Promise>
-			std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> parent) noexcept {
-				return inner.await_suspend(parent);
-			}
-
+			template <typename P> std::coroutine_handle<> await_suspend(std::coroutine_handle<P> p) noexcept { return inner.await_suspend(p); }
 			void await_resume() noexcept {
 				try {
-					if constexpr (std::is_void_v<V>) {
-						inner.await_resume();
-						inner.state.reset();
-					}
-					else {
-						std::get<I>(boxes).value.emplace(inner.await_resume());
-						inner.state.reset();
-					}
-				}
-				catch (...) {
-					inner.state.reset();
-					std::get<I>(boxes).error = std::current_exception();
-				}
+					if constexpr (std::is_void_v<V>) inner.await_resume();
+					else std::get<I>(boxes).value.emplace(inner.await_resume());
+				} catch (...) { std::get<I>(boxes).error = std::current_exception(); }
+				inner.state.reset();
 			}
 		};
 
-		// @brief 折叠展开式串行 co_await 全部子任务：堆上同时仅一个等待帧。
 		template <typename Tuple, typename Boxes, std::size_t... Is>
-		coro_task<void> collect_children_fold(Tuple& children, Boxes& boxes,
-			std::index_sequence<Is...>) {
+		coro_task<void> collect_children_fold(Tuple& children, Boxes& boxes, std::index_sequence<Is...>) {
 			((co_await collect_child_awaiter<Tuple, Boxes, Is>(children, boxes)), ...);
 			co_return;
 		}
 
-		// @brief when_all 协程协调器：异步启动子任务并折叠 co_await 收集结果/异常。
-		// 完成后立即释放子任务与结果子命令帧。
 		template <typename ResultType, typename... Tasks>
 		coro_task<ResultType> when_all_coro(std::tuple<Tasks...> children) {
 			using Tuple = std::tuple<Tasks...>;
 			using Boxes = std::tuple<result_box<task_value_t<Tasks>>...>;
 			auto boxes = std::make_shared<Boxes>();
 			std::optional<Tuple> holder{ std::move(children) };
-			scope_exit release_children{ [&holder]() noexcept { holder.reset(); } };
-			async::thread_pool& pool = combinator_pool();
-			std::apply([&pool](auto&... child) {
-				(submit_task_async(pool, child), ...);
-			}, *holder);
-			co_await collect_children_fold(*holder, *boxes,
-				std::make_index_sequence<sizeof...(Tasks)>{});
+			scope_exit rel{ [&holder]() noexcept { holder.reset(); } };
+			auto& pool = combinator_pool();
+			std::apply([&pool](auto&... c) { (submit_task_async(pool, c), ...); }, *holder);
+			co_await collect_children_fold(*holder, *boxes, std::make_index_sequence<sizeof...(Tasks)>{});
 			holder.reset();
 
-			std::exception_ptr error;
-			auto scan = [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-				((([&] {
-					if (!error) {
-						const std::exception_ptr candidate = std::get<Is>(*boxes).error;
-						if (candidate) {
-							error = candidate;
-						}
-					}
-				}())), ...);
-			};
-			scan(std::make_index_sequence<sizeof...(Tasks)>{});
-			if (error) {
-				std::rethrow_exception(error);
-			}
-			if constexpr (std::is_void_v<ResultType>) {
-				co_return;
-			}
-			else {
-				co_return collect_results(*boxes, std::make_index_sequence<sizeof...(Tasks)>{});
-			}
+			std::exception_ptr err;
+			[&]<std::size_t... Is>(std::index_sequence<Is...>) {
+				((void)(!err && (err = std::get<Is>(*boxes).error, false)), ...);
+			}(std::make_index_sequence<sizeof...(Tasks)>{});
+			if (err) std::rethrow_exception(err);
+			if constexpr (std::is_void_v<ResultType>) co_return;
+			else co_return collect_results(*boxes, std::make_index_sequence<sizeof...(Tasks)>{});
 		}
 
-		template <typename ResultType, typename... Tasks>
-		lazy_task<ResultType> make_when_all_coro(std::tuple<Tasks...> children,
-			std::shared_ptr<stop_combiner> stop_info) {
-			return adopt_coro_task<ResultType>(
-				when_all_coro<ResultType>(std::move(children)), stop_info->control);
-		}
-
-		// @brief when_any 单个子任务观察协程：co_await 子任务，首个完成者写结果并触发停止/信号。
 		template <std::size_t I, typename Result, typename Task, typename Shared, typename StopInfo>
 		coro_task<void> when_any_watch_coro(Task child, std::shared_ptr<Shared> shared,
 			std::shared_ptr<lazy_state<void>> gate_state, std::shared_ptr<StopInfo> stop_info) {
 			using V = task_value_t<Task>;
-
-			if (shared->winner.load(std::memory_order_acquire) != kNoWinner) {
-				co_return;
-			}
+			if (shared->winner.load(std::memory_order_acquire) != kNoWinner) co_return;
 			std::optional<Result> local;
-			std::exception_ptr error;
+			std::exception_ptr err;
 			try {
 				if constexpr (std::is_void_v<V>) {
 					co_await child;
-					if constexpr (std::is_same_v<Result, std::size_t>) {
-						local.emplace(I);
-					}
-					else {
-						local.emplace(std::in_place_index<I + 1>, std::monostate{});
-					}
+					if constexpr (std::is_same_v<Result, std::size_t>) local.emplace(I);
+					else local.emplace(std::in_place_index<I + 1>, std::monostate{});
+				} else {
+					V v = co_await child;
+					if constexpr (std::is_same_v<Result, std::size_t>) local.emplace(I);
+					else local.emplace(std::in_place_index<I + 1>, std::move(v));
 				}
-				else {
-					V value = co_await child;
-					if constexpr (std::is_same_v<Result, std::size_t>) {
-						local.emplace(I);
-					}
-					else {
-						local.emplace(std::in_place_index<I + 1>, std::move(value));
-					}
-				}
-			}
-			catch (...) {
-				error = std::current_exception();
-			}
+			} catch (...) { err = std::current_exception(); }
 
-			std::size_t expected = kNoWinner;
-			if (shared->winner.compare_exchange_strong(expected, I, std::memory_order_acq_rel)) {
-				std::exception_ptr stored = error;
+			std::size_t exp = kNoWinner;
+			if (shared->winner.compare_exchange_strong(exp, I, std::memory_order_acq_rel)) {
 				if (local) {
-					try {
-						shared->result.emplace(std::move(*local));
-					}
-					catch (...) {
-						stored = std::current_exception();
-					}
+					try { shared->result.emplace(std::move(*local)); }
+					catch (...) { err = std::current_exception(); }
 				}
-				shared->error = stored;
-				try {
-					stop_info->request();
-				}
-				catch (...) {
-				}
-
+				shared->error = err;
+				try { stop_info->request(); } catch (...) {}
 				signal_gate_state(*gate_state);
 			}
-
 			co_return;
 		}
 
-		template <typename Result, typename Shared, typename StopInfo, typename Tuple, std::size_t... Is>
-		void spawn_when_any_watchers(async::thread_pool& pool, Tuple& children,
-			const std::shared_ptr<Shared>& shared,
-			const std::shared_ptr<lazy_state<void>>& gate_state,
-			const std::shared_ptr<StopInfo>& stop_info,
-			std::index_sequence<Is...>) {
-			(launch_detached_coro(pool,
-				when_any_watch_coro<Is, Result>(std::get<Is>(children), shared, gate_state, stop_info)),
-				...);
-		}
-
-		// @brief when_any 协程协调器：启动子任务观察协程并 co_await 无帧信号门。
-		// 子任务已按值拷贝给 watcher，启动后立即释放 children 元组。
 		template <typename Result, typename... Tasks>
-		coro_task<Result> when_any_coro(std::tuple<Tasks...> children,
-			std::shared_ptr<stop_combiner> stop_info) {
-			using Tuple = std::tuple<Tasks...>;
+		coro_task<Result> when_any_coro(std::tuple<Tasks...> children, std::shared_ptr<stop_combiner> stop_info) {
 			auto shared = std::make_shared<any_shared_state<Result>>();
 			auto gate_state = std::make_shared<lazy_state<void>>();
 			gate_state->word.store(lazy_state<void>::kRunning, std::memory_order_release);
 			lazy_task<void> gate = wrap_state<void>(gate_state);
-
-			async::thread_pool& pool = combinator_pool();
-			std::optional<Tuple> holder{ std::move(children) };
-			scope_exit release_children{ [&holder]() noexcept { holder.reset(); } };
-			spawn_when_any_watchers<Result>(pool, *holder, shared, gate_state, stop_info,
-				std::make_index_sequence<sizeof...(Tasks)>{});
+			std::optional<std::tuple<Tasks...>> holder{ std::move(children) };
+			scope_exit rel{ [&holder]() noexcept { holder.reset(); } };
+			auto& pool = combinator_pool();
+			[&]<std::size_t... Is>(std::index_sequence<Is...>) {
+				(launch_detached_coro(pool, when_any_watch_coro<Is, Result>(std::get<Is>(*holder), shared, gate_state, stop_info)), ...);
+			}(std::make_index_sequence<sizeof...(Tasks)>{});
 			holder.reset();
-
 			co_await gate;
-
-			std::optional<Result> outcome;
-			std::exception_ptr error;
-			if (shared->result) {
-				outcome.emplace(std::move(*shared->result));
-			}
-			error = shared->error;
-			if (error) {
-				std::rethrow_exception(error);
-			}
-			co_return std::move(*outcome);
-		}
-
-		template <typename Result, typename... Tasks>
-		lazy_task<Result> make_when_any_coro(std::tuple<Tasks...> children,
-			std::shared_ptr<stop_combiner> stop_info) {
-			std::shared_ptr<stop_control> control = stop_info->control;
-			return adopt_coro_task<Result>(
-				when_any_coro<Result>(std::move(children), std::move(stop_info)),
-				std::move(control));
+			if (shared->error) std::rethrow_exception(shared->error);
+			co_return std::move(*shared->result);
 		}
 	}
 
-	// @brief 惰性 adaptor：持有范围与回调，不执行；与 executor 通过 operator| 绑定。
-	template <typename Range, typename Fn>
-	struct for_each_adaptor {
-		Range range;
-		Fn fn;
-	};
+	template <typename Range, typename Fn> struct for_each_adaptor { Range range; Fn fn; };
+	template <typename Range, typename Pred> struct all_adaptor { Range range; Pred pred; };
+	template <typename Range, typename Pred> struct any_adaptor { Range range; Pred pred; };
 
-	template <typename Range, typename Pred>
-	struct all_adaptor {
-		Range range;
-		Pred pred;
-	};
-
-	template <typename Range, typename Pred>
-	struct any_adaptor {
-		Range range;
-		Pred pred;
-	};
-
-	export template <typename Range, typename Fn>
-	[[nodiscard]] auto for_each(Range&& range, Fn&& fn) {
-		return for_each_adaptor<Range, std::decay_t<Fn>>{
-			std::forward<Range>(range), std::forward<Fn>(fn)};
+	export template <typename Range, typename Fn> [[nodiscard]] auto for_each(Range&& r, Fn&& fn) {
+		return for_each_adaptor<Range, std::decay_t<Fn>>{ std::forward<Range>(r), std::forward<Fn>(fn) };
 	}
-
-	export template <typename Range, typename Pred>
-	[[nodiscard]] auto all(Range&& range, Pred&& pred) {
-		return all_adaptor<Range, std::decay_t<Pred>>{
-			std::forward<Range>(range), std::forward<Pred>(pred)};
+	export template <typename Range, typename Pred> [[nodiscard]] auto all(Range&& r, Pred&& p) {
+		return all_adaptor<Range, std::decay_t<Pred>>{ std::forward<Range>(r), std::forward<Pred>(p) };
 	}
-
-	export template <typename Range, typename Pred>
-	[[nodiscard]] auto any(Range&& range, Pred&& pred) {
-		return any_adaptor<Range, std::decay_t<Pred>>{
-			std::forward<Range>(range), std::forward<Pred>(pred)};
+	export template <typename Range, typename Pred> [[nodiscard]] auto any(Range&& r, Pred&& p) {
+		return any_adaptor<Range, std::decay_t<Pred>>{ std::forward<Range>(r), std::forward<Pred>(p) };
 	}
 
 	export template <typename Range, typename Fn, executor E>
 	auto operator|(for_each_adaptor<Range, Fn> adaptor, E& exec) -> lazy_task<void> {
 		using traits = executor_traits<std::remove_cvref_t<E>>;
 		auto source = std::make_shared<std::stop_source>();
-		auto body = [adaptor = std::move(adaptor), exec = &exec, source]() mutable -> void {
-			if (traits::stop_requested(*exec)) {
-				throw std::runtime_error("executor: stopped before dispatch");
-			}
-			detail::dispatch_range(*exec, adaptor.range,
-				[&fn = adaptor.fn](auto& element, std::stop_token token) {
-					detail::invoke_element(fn, element, token);
-				}, source);
-		};
-		return detail::make_stop_task<void>(std::move(body), std::move(source));
+		return detail::make_stop_task<void>([adaptor = std::move(adaptor), exec = &exec, source]() mutable {
+			if (traits::stop_requested(*exec)) throw std::runtime_error("executor: stopped before dispatch");
+			detail::dispatch_range(*exec, adaptor.range, [&fn = adaptor.fn](auto& el, std::stop_token tok) {
+				detail::invoke_element(fn, el, tok);
+			}, source);
+		}, std::move(source));
 	}
-
 	export template <typename Range, typename Pred, executor E>
 	auto operator|(all_adaptor<Range, Pred> adaptor, E& exec) -> lazy_task<bool> {
 		return detail::make_quantifier_task<true>(std::move(adaptor), exec);
 	}
-
 	export template <typename Range, typename Pred, executor E>
 	auto operator|(any_adaptor<Range, Pred> adaptor, E& exec) -> lazy_task<bool> {
 		return detail::make_quantifier_task<false>(std::move(adaptor), exec);
 	}
 
-	// @brief 并行等待全部任务，按参数顺序返回 tuple（跳过 void）或 void。
-	// 子任务异常不取消其他任务，全部完成后重抛第一个；stop_token 合并所有上游。
 	export template <typename... Tasks>
 	auto when_all(Tasks&&... tasks) {
-		static_assert(sizeof...(Tasks) > 0, "when_all: at least one task is required");
-		static_assert((detail::is_lazy_task_v<Tasks> && ...),
-			"when_all: all arguments must be lazy_task");
-		using result_type = typename detail::when_all_result<Tasks...>::type;
+		static_assert(sizeof...(Tasks) > 0 && (detail::is_lazy_task_v<Tasks> && ...));
+		using R = typename detail::when_all_result<Tasks...>::type;
 		auto children = std::tuple<std::decay_t<Tasks>...>(std::forward<Tasks>(tasks)...);
 		auto stop_info = std::make_shared<detail::stop_combiner>();
-		std::apply([&stop_info](const auto&... child) {
-			(stop_info->add(child), ...);
-		}, children);
-		return detail::make_when_all_coro<result_type>(std::move(children), std::move(stop_info));
+		std::apply([&](const auto&... c) { (stop_info->add(c), ...); }, children);
+		return detail::adopt_coro_task<R>(detail::when_all_coro<R>(std::move(children)), stop_info->control);
 	}
-
-	// @brief 首个任务完成即返回，混合结果用 variant<monostate, ...>。
-	// 首个完成后自动 request_stop 其余子任务，异常由首个完成者传播。
 	export template <typename... Tasks>
 	auto when_any(Tasks&&... tasks) {
-		static_assert(sizeof...(Tasks) > 0, "when_any: at least one task is required");
-		static_assert((detail::is_lazy_task_v<Tasks> && ...),
-			"when_any: all arguments must be lazy_task");
-		using result_type = typename detail::when_any_result<Tasks...>::type;
+		static_assert(sizeof...(Tasks) > 0 && (detail::is_lazy_task_v<Tasks> && ...));
+		using R = typename detail::when_any_result<Tasks...>::type;
 		auto children = std::tuple<std::decay_t<Tasks>...>(std::forward<Tasks>(tasks)...);
 		auto stop_info = std::make_shared<detail::stop_combiner>();
-		std::apply([&stop_info](const auto&... child) {
-			(stop_info->add(child), ...);
-		}, children);
-		return detail::make_when_any_coro<result_type>(std::move(children), std::move(stop_info));
+		std::apply([&](const auto&... c) { (stop_info->add(c), ...); }, children);
+		auto ctrl = stop_info->control;
+		return detail::adopt_coro_task<R>(detail::when_any_coro<R>(std::move(children), std::move(stop_info)), std::move(ctrl));
 	}
-
-	// @brief 同 when_any，但无论子任务结果类型均返回首个完成任务的索引。
 	export template <typename... Tasks>
 	auto when_any_index(Tasks&&... tasks) -> lazy_task<std::size_t> {
-		static_assert(sizeof...(Tasks) > 0, "when_any_index: at least one task is required");
-		static_assert((detail::is_lazy_task_v<Tasks> && ...),
-			"when_any_index: all arguments must be lazy_task");
+		static_assert(sizeof...(Tasks) > 0 && (detail::is_lazy_task_v<Tasks> && ...));
 		auto children = std::tuple<std::decay_t<Tasks>...>(std::forward<Tasks>(tasks)...);
 		auto stop_info = std::make_shared<detail::stop_combiner>();
-		std::apply([&stop_info](const auto&... child) {
-			(stop_info->add(child), ...);
-		}, children);
-		return detail::make_when_any_coro<std::size_t>(std::move(children), std::move(stop_info));
+		std::apply([&](const auto&... c) { (stop_info->add(c), ...); }, children);
+		auto ctrl = stop_info->control;
+		return detail::adopt_coro_task<std::size_t>(detail::when_any_coro<std::size_t>(std::move(children), std::move(stop_info)), std::move(ctrl));
 	}
 
-	// @brief schedule_from：上游完成后把结果投递到 executor 上发布，再返回给调用方。
-	export template <typename T, typename E>
-		requires executor<std::remove_cvref_t<E>>
+	export template <typename T, typename E> requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> schedule_from(lazy_task<T> upstream, E& exec) {
-		return detail::make_schedule_from<T, E>(std::move(upstream), exec);
+		auto c = detail::make_stop_combiner_for(upstream);
+		return detail::adopt_coro_task<T>(detail::schedule_from_coro<T, E>(std::move(upstream), &exec), c->control);
 	}
-
-	// @brief transfer：把上游求值切换到 executor 上执行；then 等后续仍回到调用线程。
-	export template <typename T, typename E>
-		requires executor<std::remove_cvref_t<E>>
+	export template <typename T, typename E> requires executor<std::remove_cvref_t<E>>
+	[[nodiscard]] lazy_task<T> continues_on(lazy_task<T> upstream, E& exec) { return schedule_from(std::move(upstream), exec); }
+	export template <typename T, typename E> requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> transfer(lazy_task<T> upstream, E& exec) {
-		return detail::make_transfer<T, E>(std::move(upstream), exec);
+		auto c = detail::make_stop_combiner_for(upstream);
+		return detail::adopt_coro_task<T>(detail::transfer_coro<T, E>(std::move(upstream), &exec), c->control);
 	}
+	export template <typename T, typename E> requires executor<std::remove_cvref_t<E>>
+	[[nodiscard]] lazy_task<T> starts_on(lazy_task<T> upstream, E& exec) { return transfer(std::move(upstream), exec); }
 
-	// @brief let_value：上游结果作为参数调用 fn 生成下游 lazy_task 并继续求值。
 	export template <typename T, typename Fn>
 		requires (std::is_void_v<T> ? std::invocable<Fn&> : std::invocable<Fn&, T>)
 	[[nodiscard]] auto let_value(lazy_task<T> upstream, Fn&& fn) {
-		using fn_type = std::decay_t<Fn>;
-		using result_task = typename detail::let_value_result<std::is_void_v<T>, fn_type, T>::type;
-		static_assert(detail::is_lazy_task_v<result_task>,
-			"let_value: fn must return lazy_task<U>");
-		using U = detail::lazy_task_result_t<result_task>;
-		return detail::make_let_value<T, U, fn_type>(std::move(upstream), std::forward<Fn>(fn));
+		using fn_t = std::decay_t<Fn>;
+		using res_task = typename detail::let_value_result<std::is_void_v<T>, fn_t, T>::type;
+		static_assert(detail::is_lazy_task_v<res_task>);
+		using U = detail::lazy_task_result_t<res_task>;
+		auto c = detail::make_stop_combiner_for(upstream);
+		return detail::adopt_coro_task<U>(detail::let_value_coro<T, U, fn_t>(std::move(upstream), std::forward<Fn>(fn), c->token()), c->control);
 	}
-
-	// @brief let_error：上游异常时调用 fn(exception_ptr) 生成恢复任务；成功时透传结果。
-	export template <typename T, typename Fn>
-		requires std::invocable<Fn&, std::exception_ptr>
+	export template <typename T, typename Fn> requires std::invocable<Fn&, std::exception_ptr>
 	[[nodiscard]] lazy_task<T> let_error(lazy_task<T> upstream, Fn&& fn) {
-		using fn_type = std::decay_t<Fn>;
-		using result_task = std::invoke_result_t<fn_type&, std::exception_ptr>;
-		static_assert(detail::is_lazy_task_v<result_task>,
-			"let_error: fn must return lazy_task<T>");
-		static_assert(std::is_same_v<detail::lazy_task_result_t<result_task>, T>,
-			"let_error: fn must return lazy_task<T> with the same value type");
-		return detail::make_let_error<T, fn_type>(std::move(upstream), std::forward<Fn>(fn));
+		auto c = detail::make_stop_combiner_for(upstream);
+		return detail::adopt_coro_task<T>(detail::let_error_coro<T, std::decay_t<Fn>>(std::move(upstream), std::forward<Fn>(fn), c->token()), c->control);
 	}
-
-	// @brief let_stopped：上游完成时若 stop_token 已被请求，则调用 fn() 生成恢复任务。
-	export template <typename T, typename Fn>
-		requires std::invocable<Fn&>
+	export template <typename T, typename Fn> requires std::invocable<Fn&>
 	[[nodiscard]] lazy_task<T> let_stopped(lazy_task<T> upstream, Fn&& fn) {
-		using fn_type = std::decay_t<Fn>;
-		using result_task = std::invoke_result_t<fn_type&>;
-		static_assert(detail::is_lazy_task_v<result_task>,
-			"let_stopped: fn must return lazy_task<T>");
-		static_assert(std::is_same_v<detail::lazy_task_result_t<result_task>, T>,
-			"let_stopped: fn must return lazy_task<T> with the same value type");
-		return detail::make_let_stopped<T, fn_type>(std::move(upstream), std::forward<Fn>(fn));
+		auto c = detail::make_stop_combiner_for(upstream);
+		return detail::adopt_coro_task<T>(detail::let_stopped_coro<T, std::decay_t<Fn>>(std::move(upstream), std::forward<Fn>(fn), c->token()), c->control);
 	}
 
-	// @brief split：转为可多播任务；所有副本共享同一状态，并发求值也只执行一次。
-	export template <typename T>
-	[[nodiscard]] lazy_task<T> split(lazy_task<T> task) {
-		return task;
+	export template <typename T, typename Fn> requires std::invocable<Fn&, std::exception_ptr>
+	[[nodiscard]] lazy_task<T> upon_error(lazy_task<T> upstream, Fn&& fn) {
+		return let_error(std::move(upstream), [f = std::forward<Fn>(fn)](std::exception_ptr e) mutable {
+			return lazy_task<T>([f, e]() mutable { return std::invoke(f, e); });
+		});
+	}
+	export template <typename T, typename Fn> requires std::invocable<Fn&>
+	[[nodiscard]] lazy_task<T> upon_stopped(lazy_task<T> upstream, Fn&& fn) {
+		return let_stopped(std::move(upstream), [f = std::forward<Fn>(fn)]() mutable {
+			return lazy_task<T>([f]() mutable { return std::invoke(f); });
+		});
 	}
 
-	// @brief bulk：上游完成后按 [0, count) 并行调用 fn(index, value)，返回上游值。
-	export template <typename T, typename Fn, typename E>
-		requires executor<std::remove_cvref_t<E>>
+	export template <typename T> [[nodiscard]] lazy_task<T> split(lazy_task<T> task) { return task; }
+
+	export template <typename T, typename Fn, typename E> requires executor<std::remove_cvref_t<E>>
 	[[nodiscard]] lazy_task<T> bulk(lazy_task<T> upstream, std::size_t count, Fn&& fn, E& exec) {
-		return detail::make_bulk<T, E, std::decay_t<Fn>>(
-			std::move(upstream), count, std::forward<Fn>(fn), exec);
+		auto src = std::make_shared<std::stop_source>();
+		auto c = detail::make_stop_combiner_for(upstream);
+		c->control->add_leaf(src, true);
+		return detail::adopt_coro_task<T>(detail::bulk_coro<T, E, std::decay_t<Fn>>(std::move(upstream), count, std::forward<Fn>(fn), &exec, src), c->control);
 	}
-
-	// @brief bulk（未指定 executor）：使用当前 worker 池或默认线程池。
 	export template <typename T, typename Fn>
 	[[nodiscard]] lazy_task<T> bulk(lazy_task<T> upstream, std::size_t count, Fn&& fn) {
-		return detail::make_bulk<T, async::thread_pool, std::decay_t<Fn>>(
-			std::move(upstream), count, std::forward<Fn>(fn), detail::combinator_pool());
+		return bulk(std::move(upstream), count, std::forward<Fn>(fn), detail::combinator_pool());
 	}
 
-	// @brief 异步启动任务：把 task.get() 投递到 executor 后台执行；配合 co_await / get() 等待。
-	export template <typename T, typename E>
-		requires executor<std::remove_cvref_t<E>>
+	export template <typename T, typename E> requires executor<std::remove_cvref_t<E>>
 	bool start_on(lazy_task<T> task, E& exec) noexcept {
 		using traits = executor_traits<std::remove_cvref_t<E>>;
 		try {
-			std::move_only_function<void()> work = [task = std::move(task)]() mutable noexcept {
+			return traits::submit(exec, [t = std::move(task)]() mutable noexcept { try { t.get(); } catch (...) {} });
+		} catch (...) { return false; }
+	}
+
+	// @brief P2300 桥接：把 lazy_task<T> 转为 exec::sender。
+	export template <typename T>
+	struct lazy_task_sender {
+		using sender_concept = exec::sender_t;
+		using completion_signatures = std::conditional_t<std::is_void_v<T>,
+			exec::completion_signatures<exec::set_value_t(), exec::set_error_t(std::exception_ptr), exec::set_stopped_t()>,
+			exec::completion_signatures<exec::set_value_t(T), exec::set_error_t(std::exception_ptr), exec::set_stopped_t()>>;
+		lazy_task<T> task;
+
+		template <typename R>
+		struct op {
+			using operation_state_concept = exec::operation_state_t;
+			lazy_task<T> task;
+			[[no_unique_address]] R rcvr;
+			void start() noexcept {
+				if (exec::get_stop_token(exec::get_env(rcvr)).stop_requested()) {
+					exec::set_stopped(std::move(rcvr));
+					return;
+				}
 				try {
-					if constexpr (std::is_void_v<T>) {
-						task.get();
-					}
-					else {
-						task.get();
-					}
-				}
-				catch (...) {
-				}
-			};
-			return traits::submit(exec, std::move(work));
-		}
-		catch (...) {
-			return false;
-		}
+					if constexpr (std::is_void_v<T>) { task.get(); exec::set_value(std::move(rcvr)); }
+					else { exec::set_value(std::move(rcvr), task.get()); }
+				} catch (...) { exec::set_error(std::move(rcvr), std::current_exception()); }
+			}
+		};
+		template <exec::receiver R> auto connect(R&& r) && { return op<std::decay_t<R>>{ std::move(task), std::forward<R>(r) }; }
+		template <exec::receiver R> auto connect(R&& r) const& { return op<std::decay_t<R>>{ task, std::forward<R>(r) }; }
+	};
+
+	export template <typename T>
+	[[nodiscard]] auto as_sender(lazy_task<T> task) { return lazy_task_sender<T>{ std::move(task) }; }
+
+	// @brief P2300 桥接：把任意 exec::sender 包装为 lazy_task。
+	export template <exec::sender S>
+	[[nodiscard]] auto from_sender(S&& sndr) {
+		using val_t = typename exec::detail::first_value_tuple<exec::completion_signatures_of_t<S, exec::empty_env>>::type;
+		using T = std::conditional_t<std::tuple_size_v<val_t> == 0, void,
+			std::conditional_t<std::tuple_size_v<val_t> == 1,
+				std::tuple_element_t<0, std::conditional_t<std::tuple_size_v<val_t> == 0, std::tuple<std::monostate>, val_t>>,
+				val_t>>;
+		return lazy_task<T>([s = std::forward<S>(sndr)]() mutable -> T {
+			auto opt = exec::sync_wait(std::move(s));
+			if (!opt) throw std::runtime_error("from_sender: sender stopped");
+			if constexpr (std::tuple_size_v<val_t> == 0) return;
+			else if constexpr (std::tuple_size_v<val_t> == 1) return std::get<0>(std::move(*opt));
+			else return std::move(*opt);
+		});
 	}
 } // namespace common
 
@@ -4923,6 +5528,245 @@ void test_deep_nested_combinators() {
 	common::detail::default_combinator_pool().wait_for_idle();
 }
 
+struct p2300_coro_frame {
+	struct promise_type : exec::with_awaitable_senders<promise_type> {
+		int value{ 0 };
+		p2300_coro_frame get_return_object() { return { std::coroutine_handle<promise_type>::from_promise(*this) }; }
+		std::suspend_always initial_suspend() noexcept { return {}; }
+		std::suspend_always final_suspend() noexcept { return {}; }
+		void return_value(int v) noexcept { value = v; }
+		void unhandled_exception() noexcept { std::terminate(); }
+	};
+	std::coroutine_handle<promise_type> h;
+	~p2300_coro_frame() { if (h) h.destroy(); }
+};
+
+inline p2300_coro_frame coro_await_inline_and_when_all() {
+	const int a = co_await (exec::just(20) | exec::then([](int x) { return x + 1; }));
+	const auto [b, c] = co_await exec::when_all(exec::just(10), exec::just(11));
+	co_return a + b + c;
+}
+
+inline p2300_coro_frame coro_await_async_pool(exec::thread_pool_scheduler sch, std::atomic<bool>& done) {
+	const int a = co_await (exec::schedule(sch) | exec::then([] { return 19; }));
+	const int b = co_await (exec::just(23) | exec::continues_on(sch));
+	done.store(true, std::memory_order_release);
+	done.notify_all();
+	co_return a + b;
+}
+
+// @brief P2300 停止令牌、回调自销毁、跨线程注销与环境属性查询。
+void test_p2300_stop_tokens_and_env() {
+	static_assert(exec::unstoppable_token<exec::never_stop_token>);
+	static_assert(exec::stoppable_token<exec::inplace_stop_token>);
+	static_assert(exec::forwarding_query(exec::get_stop_token));
+	static_assert(exec::forwarding_query(exec::get_allocator));
+	static_assert(exec::forwarding_query(exec::get_domain));
+
+	exec::never_stop_token never_tok;
+	aver::verify(!never_tok.stop_possible() && !never_tok.stop_requested(), "never_stop_token 不可停止");
+
+	exec::inplace_stop_source src;
+	auto tok = src.get_token();
+	aver::verify(tok.stop_possible() && !tok.stop_requested(), "初始 inplace_stop_token 未停止");
+
+	// 注销未触发的回调不执行。
+	int cancelled_hits = 0;
+	{ exec::inplace_stop_callback cb(tok, [&cancelled_hits] { ++cancelled_hits; }); }
+	int h1 = 0, h2 = 0;
+	exec::inplace_stop_callback cb1(tok, [&h1] { ++h1; });
+	exec::inplace_stop_callback cb2(tok, [&h2] { ++h2; });
+	aver::verify(src.request_stop() && !src.request_stop(), "request_stop 幂等");
+	aver::verify(cancelled_hits == 0 && h1 == 1 && h2 == 1 && tok.stop_requested(), "多回调触发且已注销不触发");
+
+	// 回调内自销毁不死锁。
+	exec::inplace_stop_source s2;
+	using cb_t = exec::inplace_stop_callback<std::move_only_function<void()>>;
+	std::optional<cb_t> self_cb;
+	self_cb.emplace(s2.get_token(), [&] { self_cb.reset(); });
+	s2.request_stop();
+	aver::verify(!self_cb.has_value(), "回调内自销毁不死锁");
+
+	// 已停止令牌上注册回调立即执行。
+	int late_hits = 0;
+	exec::inplace_stop_callback late(s2.get_token(), [&late_hits] { ++late_hits; });
+	aver::verify(late_hits == 1, "已停止令牌注册回调立即执行");
+
+	// 跨线程注册与注销竞争。
+	exec::inplace_stop_source s3;
+	std::atomic<int> race_hits{ 0 };
+	std::thread requester([&] {
+		std::this_thread::yield();
+		s3.request_stop();
+	});
+	{
+		exec::inplace_stop_callback rcb(s3.get_token(), [&race_hits] { race_hits.fetch_add(1, std::memory_order_relaxed); });
+	}
+	requester.join();
+	aver::verify(race_hits.load(std::memory_order_relaxed) <= 1, "跨线程注销与触发至多执行一次");
+
+	// env / prop 单属性与多属性查询。
+	auto e = exec::env{ exec::prop{ exec::get_stop_token, tok } };
+	static_assert(std::same_as<decltype(exec::get_stop_token(e)), exec::inplace_stop_token>);
+	aver::verify(exec::get_stop_token(e).stop_requested(), "单属性 env 查询");
+
+	auto e2 = exec::env{ exec::prop{ exec::get_domain, exec::default_domain{} }, exec::prop{ exec::get_stop_token, tok } };
+	aver::verify(exec::get_stop_token(e2).stop_requested(), "多属性 env 查询");
+
+	exec::inline_scheduler isch;
+	aver::verify(exec::get_forward_progress_guarantee(isch) == exec::forward_progress_guarantee::concurrent,
+		"inline_scheduler 前进保证");
+}
+
+// @brief P2300 工厂、转换算子、错误处理与停止语义。
+void test_p2300_factories_and_transforms() {
+	static_assert(exec::sender<decltype(exec::just(1))>);
+	static_assert(exec::sender<decltype(exec::just_error(1))>);
+	static_assert(exec::sender<decltype(exec::just_stopped())>);
+	static_assert(exec::sends_stopped<decltype(exec::just_stopped()), exec::empty_env>);
+
+	auto v0 = exec::sync_wait(exec::just());
+	aver::verify(v0.has_value(), "just() 空值完成");
+
+	auto vm = exec::sync_wait(exec::just(1, 2.5, std::string("ok")));
+	aver::verify(vm && std::get<0>(*vm) == 1 && std::get<1>(*vm) == 2.5 && std::get<2>(*vm) == "ok", "just 多值完成");
+
+	auto v_then = exec::sync_wait(exec::just(10) | exec::then([](int x) { return x * 3 + 1; }));
+	aver::verify(v_then && std::get<0>(*v_then) == 31, "just | then");
+
+	// void then。
+	int side = 0;
+	auto v_void = exec::sync_wait(exec::just(5) | exec::then([&side](int x) { side = x * 2; }));
+	aver::verify(v_void.has_value() && side == 10, "then 返回 void");
+
+	// then 抛出异常传播到 upon_error 与 sync_wait。
+	bool caught = false;
+	try {
+		[[maybe_unused]] auto r = exec::sync_wait(exec::just(1) | exec::then([](int) -> int { throw std::runtime_error("boom"); }));
+	} catch (const std::runtime_error&) {
+		caught = true;
+	}
+	aver::verify(caught, "then 异常传播至 sync_wait");
+
+	auto v_ue = exec::sync_wait(exec::just_error(std::runtime_error("e")) | exec::upon_error([](const std::runtime_error&) { return 7; }));
+	aver::verify(v_ue && std::get<0>(*v_ue) == 7, "upon_error 按具体异常类型恢复");
+
+	auto v_ue_pass = exec::sync_wait(exec::just(55) | exec::upon_error([](auto&&) { return -1; }));
+	aver::verify(v_ue_pass && std::get<0>(*v_ue_pass) == 55, "upon_error 值通道透传");
+
+	auto v_us = exec::sync_wait(exec::just_stopped() | exec::upon_stopped([] { return 9; }));
+	aver::verify(v_us && std::get<0>(*v_us) == 9, "upon_stopped 恢复");
+
+	auto v_us_pass = exec::sync_wait(exec::just(66) | exec::upon_stopped([] { return -1; }));
+	aver::verify(v_us_pass && std::get<0>(*v_us_pass) == 66, "upon_stopped 值通道透传");
+
+	auto v_opt_s = exec::sync_wait(exec::just_stopped() | exec::stopped_as_optional());
+	aver::verify(v_opt_s && !std::get<0>(*v_opt_s).has_value(), "stopped_as_optional 停止转空 optional");
+
+	auto v_opt_v = exec::sync_wait(exec::just(12) | exec::stopped_as_optional());
+	aver::verify(v_opt_v && std::get<0>(*v_opt_v) == 12, "stopped_as_optional 值保留");
+
+	bool stopped_err = false;
+	try {
+		[[maybe_unused]] auto r = exec::sync_wait(exec::just_stopped() | exec::stopped_as_error(std::runtime_error("stopped")));
+	} catch (const std::runtime_error&) {
+		stopped_err = true;
+	}
+	aver::verify(stopped_err, "stopped_as_error 将停止转为错误");
+
+	auto v_var = exec::sync_wait(exec::just(42) | exec::into_variant());
+	aver::verify(v_var.has_value(), "into_variant 包装成功");
+}
+
+// @brief P2300 let_*、bulk、无锁 run_loop 与 thread_pool_scheduler。
+void test_p2300_let_bulk_and_schedulers() {
+	static_assert(exec::scheduler<exec::inline_scheduler>);
+	static_assert(exec::scheduler<exec::run_loop::scheduler_type>);
+	static_assert(exec::scheduler<exec::thread_pool_scheduler>);
+
+	aver::verify(std::get<0>(*exec::sync_wait(exec::just(5) | exec::let_value([](int x) { return exec::just(x + 3); }))) == 8, "let_value");
+	aver::verify(std::get<0>(*exec::sync_wait(exec::just_error(42) | exec::let_error([](int er) { return exec::just(er + 1); }))) == 43, "let_error");
+	aver::verify(std::get<0>(*exec::sync_wait(exec::just_stopped() | exec::let_stopped([] { return exec::just(99); }))) == 99, "let_stopped");
+
+	int bsum = 0;
+	auto v_bulk = exec::sync_wait(
+		exec::just(10)
+		| exec::then([](int x) { return x * 2; })
+		| exec::bulk(4, [&bsum](int i, int& v) { bsum += i + v; })
+		| exec::then([](int x) { return x + 1; }));
+	aver::verify(v_bulk && std::get<0>(*v_bulk) == 21 && bsum == 86, "bulk 索引与值累加");
+
+	// 无锁 run_loop 多生产者投递与 FIFO 排空。
+	exec::run_loop loop;
+	std::thread runner([&loop] { loop.run(); });
+	auto v_rl = exec::sync_wait(exec::starts_on(loop.get_scheduler(), exec::just(12) | exec::then([](int x) { return x * 3; })));
+	auto v_co = exec::sync_wait(exec::just(6) | exec::continues_on(loop.get_scheduler()) | exec::then([](int x) { return x + 1; }));
+	loop.finish();
+	runner.join();
+	aver::verify(v_rl && std::get<0>(*v_rl) == 36 && v_co && std::get<0>(*v_co) == 7, "run_loop starts_on/continues_on");
+
+	// thread_pool_scheduler 跨线程调度。
+	async::thread_pool pool(2);
+	auto psch = exec::get_scheduler_for(pool);
+	auto main_id = std::this_thread::get_id();
+	auto v_tp = exec::sync_wait(exec::schedule(psch) | exec::then([&] { return std::this_thread::get_id() != main_id ? 42 : 0; }));
+	aver::verify(v_tp && std::get<0>(*v_tp) == 42, "thread_pool_scheduler 在 worker 执行");
+
+	auto v_on = exec::sync_wait(exec::starts_on(psch, exec::just(7) | exec::then([](int x) { return x * 6; })));
+	aver::verify(v_on && std::get<0>(*v_on) == 42, "thread_pool_scheduler starts_on");
+
+	auto v_sf = exec::sync_wait(exec::schedule_from(psch, exec::just(10)) | exec::then([](int x) { return x + 5; }));
+	aver::verify(v_sf && std::get<0>(*v_sf) == 15, "thread_pool_scheduler schedule_from");
+}
+
+// @brief P2300 split、when_all、sync_wait、协程互通与 lazy_task 双向桥接。
+void test_p2300_split_when_all_and_coro_bridge() {
+	// split 单次执行与错误/停止传播。
+	int sruns = 0;
+	auto shared = exec::just(21) | exec::then([&sruns](int x) { ++sruns; return x * 2; }) | exec::split();
+	aver::verify(std::get<0>(*exec::sync_wait(shared)) == 42 && std::get<0>(*exec::sync_wait(shared)) == 42 && sruns == 1, "split 仅执行一次");
+
+	auto shared_stop = exec::just_stopped() | exec::split();
+	aver::verify(!exec::sync_wait(shared_stop).has_value(), "split 传播停止");
+
+	// when_all 多类型汇聚与 when_all_with_variant。
+	auto wall = exec::sync_wait(exec::when_all(exec::just(1), exec::just(2.5), exec::just(3)));
+	aver::verify(wall && std::get<0>(*wall) == 1 && std::get<1>(*wall) == 2.5 && std::get<2>(*wall) == 3, "when_all 多类型结果");
+
+	auto wallv = exec::sync_wait_with_variant(exec::just(77));
+	aver::verify(wallv.has_value(), "sync_wait_with_variant 成功");
+
+	auto wall_stop = exec::sync_wait(exec::when_all(exec::just(1), exec::just_stopped()));
+	aver::verify(!wall_stop.has_value(), "when_all 停止传播");
+
+	// 同步与异步 with_awaitable_senders 协程互通。
+	auto c_sync = coro_await_inline_and_when_all();
+	c_sync.h.resume();
+	aver::verify(c_sync.h.done() && c_sync.h.promise().value == 42, "with_awaitable_senders 同步恢复无二次恢复崩溃");
+
+	async::thread_pool pool(2);
+	std::atomic<bool> async_done{ false };
+	auto c_async = coro_await_async_pool(exec::get_scheduler_for(pool), async_done);
+	c_async.h.resume();
+	while (!async_done.load(std::memory_order_acquire)) {
+		async_done.wait(false, std::memory_order_acquire);
+	}
+	aver::verify(c_async.h.done() && c_async.h.promise().value == 42, "with_awaitable_senders 异步线程池恢复");
+
+	// lazy_task <-> exec::sender 双向桥接与补齐算子。
+	auto bridged_out = exec::sync_wait(common::as_sender(common::lazy_task<int>([] { return 100; })) | exec::then([](int x) { return x + 23; }));
+	aver::verify(bridged_out && std::get<0>(*bridged_out) == 123, "as_sender 桥接");
+	auto bridged_in = common::from_sender(exec::just(7) | exec::then([](int x) { return x * 6; }));
+	aver::verify(bridged_in.get() == 42, "from_sender 桥接");
+
+	auto ue = common::upon_error(common::lazy_task<int>([]() -> int { throw std::runtime_error("x"); }), [](std::exception_ptr) { return 77; });
+	aver::verify(ue.get() == 77, "common::upon_error");
+	auto src = std::make_shared<std::stop_source>();
+	src->request_stop();
+	auto us = common::upon_stopped(common::detail::make_stop_task<int>([] { return 1; }, src), [] { return 88; });
+	aver::verify(us.get() == 88, "common::upon_stopped");
+}
+
 export void run() {
 	test_lazy_task_core();
 	test_lazy_task_then_and_exceptions();
@@ -4945,6 +5789,10 @@ export void run() {
 	test_cross_pool_then_order();
 	test_fanout_waiters_and_stop_isolation();
 	test_deep_nested_combinators();
+	test_p2300_stop_tokens_and_env();
+	test_p2300_factories_and_transforms();
+	test_p2300_let_bulk_and_schedulers();
+	test_p2300_split_when_all_and_coro_bridge();
 }
 } // namespace lazy
 } // namespace Test

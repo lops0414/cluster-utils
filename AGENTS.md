@@ -20,6 +20,10 @@
 - 线程池接口命名：返 future 的投递为 `enqueue`（原 `submit`），带取消句柄的为 `enqueue_cancellable`；无结果投递统一为 `enqueue_detach`（不再使用与 C++ 新标准预备关键字冲突的 `post`），并用 `requires void_task<F>` 强制任务返回类型为 `void`（支持可选 `std::stop_token` 首参）；调度双路径 `pop()` / `pop_tail()` 的计数需有独立回归测试。
 - 无锁结构内存序按最小充分序：发布/领取用 `release`/`acquire`（CAS 成功 `acq_rel` 或 `acquire`、仅用于重试判定的失败用 `relaxed`），引用计数自增用 `relaxed`、可能触发回收的递减用 `acq_rel`；禁止无依据使用 `seq_cst`，且 `mpmc_queue::pop()` 的 `tail.load(acquire)` 不得弱化（它保证 `at_tail == false` 时 `next` 已可见）。
 
+## 同步原语
+
+- 禁止使用重量级同步原语（`std::mutex`、`std::shared_mutex`、`std::condition_variable`）：所有等待/唤醒与轻量互斥一律优先使用 `std::atomic::wait` / `notify_one` / `notify_all` 与 `std::binary_semaphore` / `std::counting_semaphore`（超时等待使用 `std::binary_semaphore::try_acquire_until`，轻量互斥使用基于 `std::atomic::wait` 的三态原子锁或 `std::binary_semaphore`，无争用路径零内核开销）。
+
 ## 无锁结构与内存回收
 
 - **基底是 16 字节无锁 DCAS**（`common::atomic16` / `cmpxchg16b`）：指针与计数必须打包进同一个 16 字节原子字，用一次 CAS 同时完成「指针发布/摘除 + 计数结算」；禁止「先 CAS 指针、再单独加减计数」的两步协议，也禁止用互斥锁、自旋锁或单指针 + 旁路计数替代（如 `property.hpp` 的 `split_detail::Ref<T>`：对象指针 + 64 位外部计数）。之所以必须自带 DCAS 而不用标准库：`std::atomic<std::shared_ptr<T>>` 的标准只要求“可原子访问”，不保证无锁实现（库实现可用内部锁/自旋锁），无法满足本项目的无锁与回收时机要求，也会把锁和额外开销带进热路径。

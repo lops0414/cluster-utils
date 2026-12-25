@@ -1,4 +1,4 @@
-// @brief utils.timer —— 线程级定时器：超时/周期任务、句柄取消与 Windows 高精度设置。
+// @brief utils.timer —— 线程级定时器：thread_pool 驱动、索引最小堆、句柄取消与 Windows 高精度设置。
 module;
 
 #if defined(_WIN32)
@@ -15,7 +15,8 @@ export module utils.timer;
 
 import std;
 import utils.aver;
-import utils.console;
+import utils.primitives;
+import utils.concurrency;
 
 namespace common {
 
@@ -26,36 +27,89 @@ enum class TryPopStatus {
 	Success
 };
 
-// @brief 可唤醒工作线程的事件：唤醒标记加二元信号量。
+using AtomicLock = atomic_lock;
+using AtomicLockGuard = std::lock_guard<atomic_lock>;
+
+// @brief 可唤醒工作线程的事件：三态原子标志 + binary_semaphore 消除丢失唤醒且无 mutex/cv 开销。
 class WakeEvent {
-	std::binary_semaphore sem{ 0 };
-	std::atomic<bool> signaled{ false };
+	static constexpr std::uint8_t kIdle = 0;
+	static constexpr std::uint8_t kSignaled = 1;
+	static constexpr std::uint8_t kWaiting = 2;
+
+	std::atomic<std::uint8_t> state_{ kIdle };
+	std::binary_semaphore sem_{ 0 };
+
 public:
-	// @brief 唤醒等待方；已置位时走 TTAS 快速路径。
-	void wake() {
-		if (signaled.load(std::memory_order_relaxed)) {
-			return;
-		}
-		bool expected = false;
-		if (signaled.compare_exchange_strong(expected, true, std::memory_order_release, std::memory_order_relaxed)) {
-			sem.release();
+	// @brief 唤醒等待方。
+	void wake() noexcept {
+		std::uint8_t s = state_.load(std::memory_order_acquire);
+		for (;;) {
+			if (s == kSignaled) return;
+			if (s == kWaiting) {
+				if (state_.compare_exchange_weak(s, kIdle, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					sem_.release();
+					return;
+				}
+				continue;
+			}
+			if (state_.compare_exchange_weak(s, kSignaled, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				return;
+			}
 		}
 	}
 
 	// @brief 最多等待到指定时间点，收到唤醒返回 true。
 	template<class Rep, class Per>
 	bool wait_until(const std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<Rep, Per>>& tp) {
-		if (sem.try_acquire_until(tp)) {
-			signaled.store(false, std::memory_order_relaxed);
+		std::uint8_t s = state_.load(std::memory_order_acquire);
+		for (;;) {
+			if (s == kSignaled) {
+				if (state_.compare_exchange_weak(s, kIdle, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					return true;
+				}
+				continue;
+			}
+			if (s == kIdle) {
+				if (state_.compare_exchange_weak(s, kWaiting, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					break;
+				}
+				continue;
+			}
+			state_.wait(s, std::memory_order_acquire);
+			s = state_.load(std::memory_order_acquire);
+		}
+		if (sem_.try_acquire_until(tp)) {
 			return true;
 		}
-		return false;
+		std::uint8_t expected = kWaiting;
+		if (state_.compare_exchange_strong(expected, kIdle, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			return false;
+		}
+		// wake() 已抢先将状态从 kWaiting 改出并即将 release，吞掉该信号返回 true。
+		sem_.acquire();
+		return true;
 	}
 
 	// @brief 阻塞等待一次唤醒。
-	void wait() {
-		sem.acquire();
-		signaled.store(false, std::memory_order_relaxed);
+	void wait() noexcept {
+		std::uint8_t s = state_.load(std::memory_order_acquire);
+		for (;;) {
+			if (s == kSignaled) {
+				if (state_.compare_exchange_weak(s, kIdle, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					return;
+				}
+				continue;
+			}
+			if (s == kIdle) {
+				if (state_.compare_exchange_weak(s, kWaiting, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					sem_.acquire();
+					return;
+				}
+				continue;
+			}
+			state_.wait(s, std::memory_order_acquire);
+			s = state_.load(std::memory_order_acquire);
+		}
 	}
 };
 
@@ -64,243 +118,250 @@ struct TimeoutTag {};
 // @brief 周期定时器标签类型。
 struct IntervalTag {};
 
-// @brief 定时事件：回调、周期、到期时间与取消标记。
+// @brief 定时事件：回调、周期、到期时间、堆索引与取消标记。
 struct TimerEvent {
-	std::function<void()> fn;
+	static constexpr std::size_t kNoIndex = static_cast<std::size_t>(-1);
+
+	std::move_only_function<void()> fn;
 	std::chrono::steady_clock::duration interval;
 	std::chrono::steady_clock::time_point tp;
 	bool is_interval;
+	std::size_t heap_index{ kNoIndex };
 	std::atomic<bool> cancelled{ false };
 
 	template <typename F>
 	TimerEvent(F&& _fn, std::chrono::steady_clock::duration _interval,
 		std::chrono::steady_clock::time_point _tp, bool _is_interval)
-		: fn(std::forward<F>(_fn)), interval(_interval), tp(_tp), is_interval(_is_interval) {
-	}
+		: fn(std::forward<F>(_fn)), interval(_interval), tp(_tp), is_interval(_is_interval) {}
 };
 
 // @brief 按触发时间升序、同时间按对象地址升序的严格全序比较器。
 struct TimerEventCompare {
 	using is_transparent = void;
 	bool operator()(const std::shared_ptr<TimerEvent>& lhs, const std::shared_ptr<TimerEvent>& rhs) const noexcept {
-		if (lhs->tp != rhs->tp) {
-			return lhs->tp < rhs->tp;
-		}
+		if (lhs->tp != rhs->tp) return lhs->tp < rhs->tp;
 		return std::less<const TimerEvent*>{}(lhs.get(), rhs.get());
 	}
 };
 
-// @brief 线程安全定时事件队列：读写锁保护的按到期时间排序集合。
-template <class Mutex = std::shared_mutex>
+// @brief 线程安全定时事件索引最小堆：O(1) 窥探、O(log N) 插入与按索引删除、零红黑树节点分配。
+template <class Mutex = AtomicLock>
 class ConcurrentTimerQueue {
 public:
 	using value_type = std::shared_ptr<TimerEvent>;
-	using size_type = typename std::set<value_type, TimerEventCompare>::size_type;
-
-	ConcurrentTimerQueue() = default;
-	~ConcurrentTimerQueue() = default;
+	using size_type = std::size_t;
 
 	// @brief 插入事件，返回其是否成为最早到期项。
 	bool push(value_type val) {
-		std::unique_lock lock(mtx_);
-		bool is_new_earliest = tree_.empty() || comp_(val, *tree_.begin());
-		tree_.insert(std::move(val));
-		return is_new_earliest;
+		std::lock_guard lock(mtx_);
+		const TimerEvent* raw = val.get();
+		const std::size_t idx = heap_.size();
+		val->heap_index = idx;
+		heap_.push_back(std::move(val));
+		sift_up(idx);
+		return heap_.front().get() == raw;
 	}
 
-	// @brief 物理移除指定事件，返回其是否为最早到期项。
+	// @brief 在持锁下重新设置周期事件下次到期时间并入堆，消除 tp 数据竞争。
+	bool requeue_interval(value_type val, std::chrono::steady_clock::time_point next_tp) {
+		std::lock_guard lock(mtx_);
+		if (!val || val->cancelled.load(std::memory_order_acquire)) return false;
+		val->tp = next_tp;
+		TimerEvent* raw = val.get();
+		const std::size_t idx = heap_.size();
+		val->heap_index = idx;
+		heap_.push_back(std::move(val));
+		sift_up(idx);
+		return heap_.front().get() == raw;
+	}
+
+	// @brief 按索引 O(log N) 物理移除指定事件，返回其是否为最早到期项。
 	bool erase(const value_type& val) {
-		std::unique_lock lock(mtx_);
-		if (tree_.empty() || !val) {
+		std::lock_guard lock(mtx_);
+		if (!val || val->heap_index == TimerEvent::kNoIndex || val->heap_index >= heap_.size()) {
 			return false;
 		}
-		auto it = tree_.find(val);
-		if (it != tree_.end()) {
-			bool was_earliest = (it == tree_.begin());
-			tree_.erase(it);
-			return was_earliest;
-		}
-		return false;
+		const std::size_t idx = val->heap_index;
+		if (heap_[idx].get() != val.get()) return false;
+		const bool was_earliest = (idx == 0);
+		remove_at(idx);
+		return was_earliest;
 	}
 
-	// @brief 对最早事件做条件出队；成功时通过节点提取移交所有权。
+	// @brief 对最早事件做条件出队。
 	template <typename Pred, typename OnConditionFalse>
 	TryPopStatus try_pop_if(Pred&& pred, value_type& out_result, OnConditionFalse&& on_cond_false) {
-		std::unique_lock lock(mtx_);
-		if (tree_.empty()) {
-			return TryPopStatus::Empty;
-		}
-
-		auto it = tree_.begin();
-		const auto& earliest = *it;
-		if (pred(earliest)) {
-			auto node = tree_.extract(it);
-			out_result = std::move(node.value());
+		std::lock_guard lock(mtx_);
+		if (heap_.empty()) return TryPopStatus::Empty;
+		if (pred(heap_.front())) {
+			out_result = heap_.front();
+			remove_at(0);
 			return TryPopStatus::Success;
 		}
-
-		on_cond_false(earliest);
+		on_cond_false(heap_.front());
 		return TryPopStatus::ConditionFalse;
 	}
 
-	// @brief 清空全部事件。
 	void clear() {
-		std::unique_lock lock(mtx_);
-		tree_.clear();
+		std::lock_guard lock(mtx_);
+		for (auto& e : heap_) e->heap_index = TimerEvent::kNoIndex;
+		heap_.clear();
 	}
 
-	// @brief 读取最早到期事件快照。
 	bool peek_front(value_type& result) const {
-		std::shared_lock lock(mtx_);
-		if (tree_.empty()) {
-			return false;
-		}
-		result = *tree_.begin();
+		std::lock_guard lock(mtx_);
+		if (heap_.empty()) return false;
+		result = heap_.front();
 		return true;
 	}
 
-	// @brief 队列是否为空。
 	[[nodiscard]] bool empty() const {
-		std::shared_lock lock(mtx_);
-		return tree_.empty();
+		std::lock_guard lock(mtx_);
+		return heap_.empty();
 	}
 
-	// @brief 队列中的事件数量。
 	[[nodiscard]] size_type size() const {
-		std::shared_lock lock(mtx_);
-		return tree_.size();
+		std::lock_guard lock(mtx_);
+		return heap_.size();
 	}
 
 private:
-	std::set<value_type, TimerEventCompare> tree_;
+	void swap_nodes(std::size_t a, std::size_t b) noexcept {
+		std::swap(heap_[a], heap_[b]);
+		heap_[a]->heap_index = a;
+		heap_[b]->heap_index = b;
+	}
+
+	void sift_up(std::size_t idx) noexcept {
+		while (idx > 0) {
+			const std::size_t parent = (idx - 1) >> 1;
+			if (!comp_(heap_[idx], heap_[parent])) break;
+			swap_nodes(idx, parent);
+			idx = parent;
+		}
+	}
+
+	void sift_down(std::size_t idx) noexcept {
+		const std::size_t n = heap_.size();
+		for (;;) {
+			const std::size_t left = (idx << 1) + 1;
+			const std::size_t right = left + 1;
+			std::size_t smallest = idx;
+			if (left < n && comp_(heap_[left], heap_[smallest])) smallest = left;
+			if (right < n && comp_(heap_[right], heap_[smallest])) smallest = right;
+			if (smallest == idx) break;
+			swap_nodes(idx, smallest);
+			idx = smallest;
+		}
+	}
+
+	void remove_at(std::size_t idx) noexcept {
+		const std::size_t last = heap_.size() - 1;
+		heap_[idx]->heap_index = TimerEvent::kNoIndex;
+		if (idx == last) {
+			heap_.pop_back();
+			return;
+		}
+		heap_[idx] = std::move(heap_[last]);
+		heap_[idx]->heap_index = idx;
+		heap_.pop_back();
+		if (idx > 0 && comp_(heap_[idx], heap_[(idx - 1) >> 1])) sift_up(idx);
+		else sift_down(idx);
+	}
+
+	std::vector<value_type> heap_;
 	[[no_unique_address]] TimerEventCompare comp_{};
 	mutable Mutex mtx_;
 };
 
-// @brief timer 内部平台细节：工作线程调优与定时器精度守卫。
+// @brief timer 内部平台细节：工作线程调优与进程级高精度引用计数守卫。
 namespace timer_detail {
 
 #if defined(_WIN32)
 using zw_set_timer_resolution_fn = NTSTATUS(__stdcall*)(ULONG, BOOLEAN, PULONG);
 
-// @brief 解析 ntdll 的 ZwSetTimerResolution 入口，失败返回空指针。
-static zw_set_timer_resolution_fn zw_set_timer_resolution() noexcept {
+inline zw_set_timer_resolution_fn zw_set_timer_resolution() noexcept {
 	static const auto fn = reinterpret_cast<zw_set_timer_resolution_fn>(
 		GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "ZwSetTimerResolution"));
 	return fn;
 }
 
-// @brief 进程定时器分辨率的 RAII 守卫：构造请求精度，析构恢复。
-class timer_resolution_guard {
-public:
-	explicit timer_resolution_guard(float milliseconds = 1.0f) noexcept {
-		const auto set_resolution = zw_set_timer_resolution();
-		if (!set_resolution) {
-			return;
-		}
-		resolution_100ns_ = static_cast<ULONG>(milliseconds * 10000.0f);
-		ULONG current = 0;
-		if (set_resolution(resolution_100ns_, TRUE, &current) >= 0) {
-			active_ = true;
-		}
-	}
+inline std::atomic<int> g_active_timer_tuners{ 0 };
+inline AtomicLock g_timer_process_lock{};
+inline PROCESS_POWER_THROTTLING_STATE g_saved_throttling{};
+inline bool g_throttling_saved = false;
 
-	~timer_resolution_guard() noexcept {
-		if (!active_) {
-			return;
-		}
-		const auto set_resolution = zw_set_timer_resolution();
-		if (set_resolution) {
-			ULONG current = 0;
-			set_resolution(resolution_100ns_, FALSE, &current);
-		}
-	}
-
-	timer_resolution_guard(const timer_resolution_guard&) = delete;
-	timer_resolution_guard& operator=(const timer_resolution_guard&) = delete;
-	timer_resolution_guard(timer_resolution_guard&&) = delete;
-	timer_resolution_guard& operator=(timer_resolution_guard&&) = delete;
-
-private:
-	ULONG resolution_100ns_ = 0;
-	bool active_ = false;
-};
-
-// @brief 定时器精度调优 RAII 守卫：构造时提升分辨率、线程优先级、亲和性与功耗策略，析构时逐项还原。
+// @brief 定时器精度调优 RAII 守卫：进程级分辨率与功耗策略按活跃实例引用计数共享。
 class timer_tuning_guard {
 public:
-	timer_tuning_guard() noexcept : resolution_(1.0f) {
+	timer_tuning_guard() noexcept {
+		{
+			AtomicLockGuard lock(g_timer_process_lock);
+			if (g_active_timer_tuners.fetch_add(1, std::memory_order_acq_rel) == 0) {
+				if (const auto set_res = zw_set_timer_resolution()) {
+					ULONG cur = 0;
+					set_res(10000, TRUE, &cur);
+				}
+				g_saved_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+				if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+					&g_saved_throttling, sizeof(g_saved_throttling))) {
+					PROCESS_POWER_THROTTLING_STATE state{};
+					state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+					state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+					state.StateMask = 0;
+					if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+						&state, sizeof(state))) {
+						g_throttling_saved = true;
+					}
+				}
+			}
+		}
+
 		HANDLE thread = GetCurrentThread();
-
-		DWORD_PTR process_mask = 0;
-		DWORD_PTR system_mask = 0;
-		if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)
-			&& process_mask != 0) {
-			DWORD_PTR desired = process_mask & ~static_cast<DWORD_PTR>(1);
-			if (desired == 0) {
-				desired = process_mask;
-			}
+		DWORD_PTR proc_mask = 0, sys_mask = 0;
+		if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+			DWORD_PTR desired = proc_mask & ~static_cast<DWORD_PTR>(1);
+			if (desired == 0) desired = proc_mask;
 			const DWORD_PTR old = SetThreadAffinityMask(thread, desired);
-			if (old != 0) {
-				old_affinity_mask_ = old;
-				affinity_changed_ = true;
-			}
+			if (old != 0) { old_affinity_ = old; affinity_changed_ = true; }
 		}
-
-		const int old_priority = GetThreadPriority(thread);
-		if (old_priority != THREAD_PRIORITY_ERROR_RETURN
-			&& SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL)) {
-			old_priority_ = old_priority;
-			priority_changed_ = true;
-		}
-
-		old_throttling_.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-		if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-			&old_throttling_, sizeof(old_throttling_))) {
-			PROCESS_POWER_THROTTLING_STATE state{};
-			state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-			state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-			state.StateMask = 0;
-			if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-				&state, sizeof(state))) {
-				throttling_changed_ = true;
-			}
+		const int old_prio = GetThreadPriority(thread);
+		if (old_prio != THREAD_PRIORITY_ERROR_RETURN && SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL)) {
+			old_priority_ = old_prio; priority_changed_ = true;
 		}
 	}
 
 	~timer_tuning_guard() noexcept {
-		if (throttling_changed_) {
-			SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-				&old_throttling_, sizeof(old_throttling_));
-		}
-		if (priority_changed_) {
-			SetThreadPriority(GetCurrentThread(), old_priority_);
-		}
-		if (affinity_changed_) {
-			SetThreadAffinityMask(GetCurrentThread(), old_affinity_mask_);
+		if (priority_changed_) SetThreadPriority(GetCurrentThread(), old_priority_);
+		if (affinity_changed_) SetThreadAffinityMask(GetCurrentThread(), old_affinity_);
+
+		AtomicLockGuard lock(g_timer_process_lock);
+		if (g_active_timer_tuners.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+			if (g_throttling_saved) {
+				SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+					&g_saved_throttling, sizeof(g_saved_throttling));
+				g_throttling_saved = false;
+			}
+			if (const auto set_res = zw_set_timer_resolution()) {
+				ULONG cur = 0;
+				set_res(10000, FALSE, &cur);
+			}
 		}
 	}
 
 	timer_tuning_guard(const timer_tuning_guard&) = delete;
 	timer_tuning_guard& operator=(const timer_tuning_guard&) = delete;
-	timer_tuning_guard(timer_tuning_guard&&) = delete;
-	timer_tuning_guard& operator=(timer_tuning_guard&&) = delete;
 
 private:
-	timer_resolution_guard resolution_;
-	DWORD_PTR old_affinity_mask_ = 0;
+	DWORD_PTR old_affinity_ = 0;
 	bool affinity_changed_ = false;
 	int old_priority_ = THREAD_PRIORITY_NORMAL;
 	bool priority_changed_ = false;
-	PROCESS_POWER_THROTTLING_STATE old_throttling_{};
-	bool throttling_changed_ = false;
 };
 #endif
 
-// @brief 非 Windows 平台的空守卫占位。
 struct no_settle_guard {};
 
-// @brief 构造当前线程的系统调优守卫，随作用域结束自动还原。
 inline auto apply_timer_tuning() noexcept {
 #if defined(_WIN32)
 	return timer_tuning_guard{};
@@ -314,180 +375,140 @@ inline auto apply_timer_tuning() noexcept {
 // @brief 统一计时器句柄：可持有超时或周期事件，支持跨类型重新赋值。
 export struct TimerHandle {
 	std::shared_ptr<TimerEvent> event;
-	// @brief 句柄当前是否有效。
 	[[nodiscard]] bool valid() const noexcept { return event != nullptr; }
-	// @brief 是否指向一次性超时事件。
 	[[nodiscard]] bool is_timeout() const noexcept { return event != nullptr && !event->is_interval; }
-	// @brief 是否指向周期事件。
 	[[nodiscard]] bool is_interval() const noexcept { return event != nullptr && event->is_interval; }
 };
 
 export using TimeoutHandle = TimerHandle;
 export using IntervalHandle = TimerHandle;
 
-// @brief 线程级定时器：后台线程按到期时间执行超时与周期任务。
+// @brief 线程级定时器：基于 async::thread_pool 与索引最小堆执行超时和周期任务。
 export class ThreadTimer {
 private:
 	struct Prop {
-		ConcurrentTimerQueue<std::shared_mutex> timer_queue;
+		ConcurrentTimerQueue<AtomicLock> timer_queue;
 		WakeEvent worker_event;
-		std::function<void()> initial;
+		std::move_only_function<void()> initial;
 	};
 
 	std::shared_ptr<Prop> prop;
-	std::jthread worker_thread;
+	async::thread_pool worker_pool_{ 1 };
 
 	template<class DefaultDur = std::chrono::milliseconds, class TimeType, class F, class... Args>
 	std::shared_ptr<TimerEvent> create_timer(bool is_interval, F&& f, TimeType time, Args&&... args) {
-		auto resolved_time = [&]() {
+		auto resolved_time = [&]() -> std::chrono::steady_clock::duration {
 			if constexpr (std::is_arithmetic_v<std::decay_t<TimeType>>) {
-				return DefaultDur(static_cast<std::size_t>(time));
+				const auto clamped = time < 0 ? static_cast<TimeType>(0) : time;
+				return DefaultDur(static_cast<long long>(clamped));
+			} else {
+				return time < std::chrono::steady_clock::duration::zero()
+					? std::chrono::steady_clock::duration::zero()
+					: std::chrono::duration_cast<std::chrono::steady_clock::duration>(time);
 			}
-			else {
-				return time;
-			}
-			}();
+		}();
 
-		auto tp = std::chrono::steady_clock::now() + resolved_time;
-
+		const auto tp = std::chrono::steady_clock::now() + resolved_time;
 		auto fn = [f = std::forward<F>(f), ...args = std::forward<Args>(args)]() mutable {
 			std::invoke(f, args...);
-			};
-
+		};
 		auto ev = std::make_shared<TimerEvent>(std::move(fn), resolved_time, tp, is_interval);
-		auto ev_ret = ev;
-
-		if (prop->timer_queue.push(std::move(ev))) {
+		if (prop->timer_queue.push(ev)) {
 			prop->worker_event.wake();
 		}
-
-		return ev_ret;
+		return ev;
 	}
 
-	template<typename HandleType>
-	void cancel_timer(HandleType& handle) {
+	void cancel_timer(TimerHandle& handle) {
 		if (handle.valid()) {
 			handle.event->cancelled.store(true, std::memory_order_release);
-
 			if (prop->timer_queue.erase(handle.event)) {
 				prop->worker_event.wake();
 			}
-
 			handle.event.reset();
 		}
 	}
 
-	// @brief 工作线程主循环：守卫随线程存活，到期执行回调并按需重排。
 	static void worker_main(std::shared_ptr<Prop> p, std::stop_token st) {
 		[[maybe_unused]] auto tuning = timer_detail::apply_timer_tuning();
-		p->initial();
-
+		if (p->initial) {
+			try { p->initial(); } catch (...) {}
+		}
 		while (!st.stop_requested()) {
-			auto now = std::chrono::steady_clock::now();
+			const auto now = std::chrono::steady_clock::now();
 			std::chrono::steady_clock::time_point next_tp{};
 			std::shared_ptr<TimerEvent> item;
 
-			auto status = p->timer_queue.try_pop_if(
-				[now](const std::shared_ptr<TimerEvent>& elem) noexcept {
-					return elem->tp <= now;
-				},
+			const auto status = p->timer_queue.try_pop_if(
+				[now](const std::shared_ptr<TimerEvent>& elem) noexcept { return elem->tp <= now; },
 				item,
-				[&next_tp](const std::shared_ptr<TimerEvent>& elem) noexcept {
-					next_tp = elem->tp;
-				}
-			);
+				[&next_tp](const std::shared_ptr<TimerEvent>& elem) noexcept { next_tp = elem->tp; });
 
 			if (status == TryPopStatus::Empty) {
 				p->worker_event.wait();
 				continue;
 			}
-
 			if (status == TryPopStatus::ConditionFalse) {
 				p->worker_event.wait_until(next_tp);
 				continue;
 			}
+			if (st.stop_requested()) break;
+			if (item->cancelled.load(std::memory_order_acquire)) continue;
 
-			if (st.stop_requested()) {
-				break;
-			}
-
-			if (item->cancelled.load(std::memory_order_acquire)) {
-				continue;
-			}
-
-			utils::console("passed time: {}    expected: {}\n",
-				std::chrono::duration_cast<std::chrono::milliseconds>(now - (item->tp - item->interval)),
-				std::chrono::duration_cast<std::chrono::milliseconds>(item->interval)
-			);
-
-			item->fn();
+			try {
+				item->fn();
+			} catch (...) {}
 
 			if (item->is_interval && !item->cancelled.load(std::memory_order_acquire)) {
-				item->tp = std::chrono::steady_clock::now() + item->interval;
-				p->timer_queue.push(std::move(item));
+				p->timer_queue.requeue_interval(std::move(item), std::chrono::steady_clock::now() + item->interval);
 			}
 		}
-
 		p->timer_queue.clear();
 	}
 
 public:
 	template<class F>
-	explicit ThreadTimer(F&& f) {
-		prop = std::make_shared<Prop>();
+	explicit ThreadTimer(F&& f) : prop(std::make_shared<Prop>()) {
 		prop->initial = std::forward<F>(f);
-
-		worker_thread = std::jthread([p = prop](std::stop_token st) {
-			ThreadTimer::worker_main(p, st);
-			});
+		worker_pool_.enqueue_detach([p = prop](std::stop_token st) {
+			ThreadTimer::worker_main(std::move(p), st);
+		});
 	}
 
-	// @brief 默认构造：空初始化回调，并关闭彩色日志。
-	ThreadTimer() : ThreadTimer([]() {}) { utils::log().cout_color = ""; }
+	ThreadTimer() : ThreadTimer([] {}) {}
 
 	~ThreadTimer() {
 		if (prop) {
-			worker_thread.request_stop();
+			worker_pool_.request_stop();
 			prop->worker_event.wake();
 		}
+		worker_pool_.shutdown(async::thread_pool::shutdown_policy::cancel_pending);
 	}
 
-	// @brief 注册一次性超时任务。
 	template<class DefaultDur = std::chrono::milliseconds, class TimeType, class F, class... Args>
 	TimeoutHandle setTimeout(F&& f, TimeType time, Args&&... args) {
 		return TimeoutHandle{ create_timer<DefaultDur>(false, std::forward<F>(f), time, std::forward<Args>(args)...) };
 	}
 
-	// @brief 注册周期任务。
 	template<class DefaultDur = std::chrono::milliseconds, class TimeType, class F, class... Args>
 	IntervalHandle setInterval(F&& f, TimeType time, Args&&... args) {
 		return IntervalHandle{ create_timer<DefaultDur>(true, std::forward<F>(f), time, std::forward<Args>(args)...) };
 	}
 
-	// @brief setInterval 的同义方法。
 	template<class DefaultDur = std::chrono::milliseconds, class TimeType, class F, class... Args>
 	IntervalHandle setTimerInterval(F&& f, TimeType time, Args&&... args) {
 		return setInterval<DefaultDur>(std::forward<F>(f), time, std::forward<Args>(args)...);
 	}
 
-	// @brief 只取消超时句柄；句柄指向周期事件时抛出 std::logic_error，空句柄直接返回。
 	void clearTimeout(TimerHandle& handle) {
-		if (!handle.valid()) {
-			return;
-		}
-		if (!handle.is_timeout()) {
-			throw std::logic_error("clearTimeout: handle refers to an interval timer");
-		}
+		if (!handle.valid()) return;
+		if (!handle.is_timeout()) throw std::logic_error("clearTimeout: handle refers to an interval timer");
 		cancel_timer(handle);
 	}
-	// @brief 只取消周期句柄；句柄指向超时事件时抛出 std::logic_error，空句柄直接返回。
+
 	void clearInterval(TimerHandle& handle) {
-		if (!handle.valid()) {
-			return;
-		}
-		if (!handle.is_interval()) {
-			throw std::logic_error("clearInterval: handle refers to a timeout timer");
-		}
+		if (!handle.valid()) return;
+		if (!handle.is_interval()) throw std::logic_error("clearInterval: handle refers to a timeout timer");
 		cancel_timer(handle);
 	}
 };
@@ -764,6 +785,51 @@ void test_destructor_stops_promptly() {
 	aver::verify(elapsed < std::chrono::seconds(1), "ThreadTimer 析构在一秒内完成");
 }
 
+// @brief 负时长钳制为 0、回调抛异常不杀死工作循环、WakeEvent 并发唤醒不丢失。
+void test_negative_duration_and_exception_isolation() {
+	ThreadTimer timer;
+	std::atomic<bool> neg_fired{ false };
+	aver::verify(timer.setTimeout([&neg_fired] {
+		neg_fired.store(true, std::memory_order_release);
+	}, -25).valid(), "负时长定时任务注册成功");
+	aver::verify(wait_until([&neg_fired] { return neg_fired.load(std::memory_order_acquire); }),
+		"负时长钳制为 0 后立即触发");
+
+	std::atomic<bool> threw{ false }, after_throw{ false };
+	timer.setTimeout([&threw] {
+		threw.store(true, std::memory_order_release);
+		throw std::runtime_error("timer callback failure");
+	}, 5);
+	aver::verify(wait_until([&threw] { return threw.load(std::memory_order_acquire); }),
+		"抛异常回调已执行");
+	timer.setTimeout([&after_throw] {
+		after_throw.store(true, std::memory_order_release);
+	}, 15);
+	aver::verify(wait_until([&after_throw] { return after_throw.load(std::memory_order_acquire); }),
+		"回调异常不终止 timer 工作循环");
+
+	WakeEvent ev;
+	std::atomic<int> woke{ 0 };
+	std::atomic<bool> stop{ false };
+	std::thread waker([&] {
+		for (int i = 0; i < 200; ++i) {
+			ev.wake();
+			std::this_thread::yield();
+		}
+		stop.store(true, std::memory_order_release);
+		ev.wake();
+	});
+	while (!stop.load(std::memory_order_acquire)) {
+		if (ev.wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(1))) {
+			woke.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	waker.join();
+	ev.wake();
+	ev.wait();
+	aver::verify(woke.load(std::memory_order_relaxed) >= 1, "WakeEvent 并发唤醒与超时竞争无死锁");
+}
+
 // @brief timer 模块自测入口。
 export void run() {
 	test_wake_event();
@@ -776,6 +842,7 @@ export void run() {
 	test_unified_handle_switch_and_clear_tags();
 	test_timer_arguments_and_durations();
 	test_destructor_stops_promptly();
+	test_negative_duration_and_exception_isolation();
 }
 
 } // namespace timer

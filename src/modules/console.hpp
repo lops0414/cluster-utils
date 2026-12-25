@@ -1,13 +1,13 @@
-// @brief utils.console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
+// @brief utils.console —— 异步格式化控制台：零协程同步日志句柄、DCAS 配置槽、mpmc_queue 与溢写回放。
 export module utils.console;
 
-// @brief 文件流是否过滤 ANSI 转义码（可用编译定义覆盖）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
 #define UTILS_CONSOLE_STRIP_ANSI_FOR_FILE 1
 #endif
 
 import std;
 import utils.aver;
+import utils.primitives;
 import utils.property;
 import utils.concurrency;
 
@@ -16,9 +16,8 @@ namespace utils {
 	inline constexpr bool strip_ansi_for_file_stream =
 		(UTILS_CONSOLE_STRIP_ANSI_FOR_FILE != 0);
 
-	// @brief 按 1024 进制缩放容量数值。
 	template <std::size_t N, typename T>
-	constexpr T scale(T v) {
+	constexpr T scale(T v) noexcept {
 		if constexpr (N == 0) return v;
 		else return scale<N - 1>(v * static_cast<T>(1024));
 	}
@@ -30,318 +29,166 @@ namespace utils {
 	// @brief 把数值按指定单位换算成字节数。
 	export template <unit U, typename T>
 		requires std::is_arithmetic_v<T>
-	constexpr std::uint64_t usage(T v) {
+	constexpr std::uint64_t usage(T v) noexcept {
 		if constexpr (std::is_floating_point_v<T>) {
-			return static_cast<std::uint64_t>(
-				scale<static_cast<std::size_t>(U)>(static_cast<long double>(v))
-				);
-		}
-		else {
-			return static_cast<std::uint64_t>(
-				scale<static_cast<std::size_t>(U)>(static_cast<unsigned long long>(v))
-				);
+			return static_cast<std::uint64_t>(scale<static_cast<std::size_t>(U)>(static_cast<long double>(v)));
+		} else {
+			return static_cast<std::uint64_t>(scale<static_cast<std::size_t>(U)>(static_cast<unsigned long long>(v)));
 		}
 	}
 
-	inline std::string timestamp_prefix() {
-		auto now = std::chrono::system_clock::now();
-		auto ms = std::chrono::time_point_cast<std::chrono::milliseconds>(now);
-		std::chrono::zoned_time zt{ std::chrono::current_zone(), ms };
-		return std::format("[{:%Y-%m-%d %H:%M:%S}] ", zt);
-	}
-
-	template <typename T>
-	void drain_chunk(common::mpmc_queue<T>& queue, std::vector<T>& chunk, std::size_t limit) {
-		for (std::size_t i = 0; i < limit; ++i) {
-			auto item = queue.pop();
-			if (!item) break;
-			chunk.push_back(std::move(*item));
-		}
-	}
-
-	template <typename T>
-	void drain_all(common::mpmc_queue<T>& queue, std::vector<T>& batch) {
-		while (auto item = queue.pop()) batch.push_back(std::move(*item));
-	}
-
-	// @brief 协程日志的同步状态节点（可侵入复用）。
+	// @brief 日志同步状态：侵入式引用计数（归零即 delete）+ 三态原子等待（0=pending, 1=waiting, 2=done）。
 	struct log_sync_state {
-		std::atomic<void*> coro_handle{ nullptr };
-		std::atomic<void*> pending_handle{ nullptr };
-		std::atomic<bool> suspended{ false };
-		std::atomic<bool> printed{ false }, caller_waiting{ false };
-		std::size_t coro_frame_size = 0;
-		std::atomic<int> ref_count{ 0 };
-		log_sync_state* next = nullptr;
+		static constexpr std::uint8_t kPending = 0;
+		static constexpr std::uint8_t kWaiting = 1;
+		static constexpr std::uint8_t kDone = 2;
+
+		std::atomic<std::uint8_t> state{ kPending };
+		std::atomic<bool> caller_waiting{ false };
+		std::atomic<int> ref_count{ 1 };
+
+		void retain() noexcept { ref_count.fetch_add(1, std::memory_order_relaxed); }
+		void release() noexcept {
+			if (ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+				delete this;
+			}
+		}
+
+		void wait() noexcept {
+			caller_waiting.store(true, std::memory_order_relaxed);
+			std::uint8_t s = state.load(std::memory_order_acquire);
+			if (s == kDone) return;
+			if (s == kPending) {
+				state.compare_exchange_strong(s, kWaiting, std::memory_order_acq_rel, std::memory_order_acquire);
+				if (s == kDone) return;
+			}
+			while (state.load(std::memory_order_acquire) != kDone) {
+				state.wait(kWaiting, std::memory_order_acquire);
+			}
+		}
+
+		void complete() noexcept {
+			if (state.exchange(kDone, std::memory_order_acq_rel) == kWaiting) {
+				state.notify_all();
+			}
+		}
 	};
 
-	// @brief 侵入式智能指针：对象池与引用计数隐藏在内部。
+	// @brief 侵入式同步状态智能指针：无对象池滞留，归零即就地 delete。
 	class sync_state_ptr {
-	private:
-		class sync_state_pool {
-		private:
-
-			struct alignas(16) tagged_head {
-				log_sync_state* ptr{ nullptr };
-				std::uint64_t tag{ 0 };
-			};
-			static_assert(sizeof(tagged_head) == 2 * sizeof(void*));
-			static_assert(alignof(tagged_head) == 16);
-			static_assert(std::is_trivially_copyable_v<tagged_head>);
-
-			common::atomic16<tagged_head> head_{};
-
-		public:
-			sync_state_pool() = default;
-			~sync_state_pool() {
-				tagged_head current = head_.load(std::memory_order_acquire);
-				while (current.ptr) {
-					log_sync_state* next = current.ptr->next;
-					delete current.ptr;
-					current.ptr = next;
-				}
-			}
-
-			sync_state_pool(const sync_state_pool&) = delete;
-			sync_state_pool& operator=(const sync_state_pool&) = delete;
-
-			log_sync_state* acquire() {
-				tagged_head old = head_.load(std::memory_order_acquire);
-				for (;;) {
-					if (old.ptr == nullptr) {
-						auto* p = new log_sync_state();
-						p->ref_count.store(1, std::memory_order_relaxed);
-						return p;
-					}
-					tagged_head desired{ old.ptr->next, old.tag + 1 };
-					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
-						log_sync_state* p = old.ptr;
-						p->printed.store(false, std::memory_order_relaxed);
-						p->caller_waiting.store(false, std::memory_order_relaxed);
-						p->coro_handle.store(nullptr, std::memory_order_relaxed);
-						p->pending_handle.store(nullptr, std::memory_order_relaxed);
-						p->suspended.store(false, std::memory_order_relaxed);
-						p->ref_count.store(1, std::memory_order_relaxed);
-						p->next = nullptr;
-						return p;
-					}
-				}
-			}
-
-			void release(log_sync_state* p) {
-				tagged_head old = head_.load(std::memory_order_acquire);
-				for (;;) {
-					p->next = old.ptr;
-					tagged_head desired{ p, old.tag + 1 };
-					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) return;
-				}
-			}
-		};
-
-		static sync_state_pool& pool() {
-			static sync_state_pool instance;
-			return instance;
-		}
+		log_sync_state* m_ptr{ nullptr };
 
 		struct adopt_t {};
-		explicit sync_state_ptr(log_sync_state* p, adopt_t) : m_ptr(p) {}
-
-		log_sync_state* m_ptr = nullptr;
+		explicit sync_state_ptr(log_sync_state* p, adopt_t) noexcept : m_ptr(p) {}
 
 	public:
-		sync_state_ptr() = default;
-		explicit sync_state_ptr(log_sync_state* p) : m_ptr(p) {
-			if (m_ptr) m_ptr->ref_count.fetch_add(1, std::memory_order_relaxed);
+		sync_state_ptr() noexcept = default;
+		explicit sync_state_ptr(log_sync_state* p) noexcept : m_ptr(p) {
+			if (m_ptr) m_ptr->retain();
 		}
-		~sync_state_ptr() { reset(); }
+		~sync_state_ptr() noexcept { reset(); }
 
-		sync_state_ptr(const sync_state_ptr& other) : m_ptr(other.m_ptr) {
-			if (m_ptr) m_ptr->ref_count.fetch_add(1, std::memory_order_relaxed);
+		sync_state_ptr(const sync_state_ptr& other) noexcept : m_ptr(other.m_ptr) {
+			if (m_ptr) m_ptr->retain();
 		}
+		sync_state_ptr(sync_state_ptr&& other) noexcept : m_ptr(std::exchange(other.m_ptr, nullptr)) {}
 
-		sync_state_ptr(sync_state_ptr&& other) noexcept : m_ptr(other.m_ptr) {
-			other.m_ptr = nullptr;
-		}
-
-		sync_state_ptr& operator=(const sync_state_ptr& other) {
+		sync_state_ptr& operator=(const sync_state_ptr& other) noexcept {
 			if (this != &other) {
 				reset();
 				m_ptr = other.m_ptr;
-				if (m_ptr) m_ptr->ref_count.fetch_add(1, std::memory_order_relaxed);
+				if (m_ptr) m_ptr->retain();
 			}
 			return *this;
 		}
-
 		sync_state_ptr& operator=(sync_state_ptr&& other) noexcept {
 			if (this != &other) {
 				reset();
-				m_ptr = other.m_ptr;
-				other.m_ptr = nullptr;
+				m_ptr = std::exchange(other.m_ptr, nullptr);
 			}
 			return *this;
 		}
 
-		static sync_state_ptr acquire() {
-			return sync_state_ptr(pool().acquire(), adopt_t{});
+		static sync_state_ptr make() {
+			return sync_state_ptr(new log_sync_state(), adopt_t{});
 		}
 
-		log_sync_state* get() const noexcept { return m_ptr; }
+		[[nodiscard]] log_sync_state* get() const noexcept { return m_ptr; }
 		log_sync_state& operator*() const noexcept { return *m_ptr; }
 		log_sync_state* operator->() const noexcept { return m_ptr; }
 		explicit operator bool() const noexcept { return m_ptr != nullptr; }
 
-		void reset() {
-			if (m_ptr) {
-				if (m_ptr->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-					pool().release(m_ptr);
-				}
-				m_ptr = nullptr;
+		void reset() noexcept {
+			if (log_sync_state* p = std::exchange(m_ptr, nullptr)) {
+				p->release();
 			}
 		}
-
-		int use_count() const noexcept {
+		[[nodiscard]] int use_count() const noexcept {
 			return m_ptr ? m_ptr->ref_count.load(std::memory_order_acquire) : 0;
 		}
 	};
 
+	// @brief 零拷贝源码位置：热路径直接借用 static 字符字面量视图，仅溢写反序列化时使用 owned 缓冲。
 	struct LogLocation {
-		std::string file_name, function_name;
-		std::uint32_t line = 0, column = 0;
+		std::string_view file_name;
+		std::string_view function_name;
+		std::string owned_file;
+		std::string owned_func;
+		std::uint32_t line = 0;
+		std::uint32_t column = 0;
 	};
 
-	// @brief 队列中的日志记录。
 	struct LogRecord {
 		std::uint64_t seq = 0;
 		std::ostream* os = nullptr;
 		LogLocation loc;
-		std::string prefix, message;
+		std::string prefix;
+		std::string message;
 		sync_state_ptr sync;
 		std::size_t allocated_bytes = 0;
 	};
 
 	class lock_free_pid {
-	private:
 		std::atomic<std::int64_t> m_integral{ 0 }, m_last_error{ 0 }, m_last_time_us{ 0 };
 		static constexpr double Kp = 32000.0, Ki = 1800.0, Kd = 6000.0, MAX_INTEGRAL = 10.0, MIN_INTEGRAL = -10.0;
 
 	public:
-		lock_free_pid() = default;
-
-		std::int64_t update(std::int64_t current_bytes, std::int64_t target_bytes) {
+		std::int64_t update(std::int64_t current_bytes, std::int64_t target_bytes) noexcept {
 			if (current_bytes <= target_bytes || target_bytes <= 0) {
-				m_integral.store(
-					static_cast<std::int64_t>(m_integral.load(std::memory_order_relaxed) * 0.90),
-					std::memory_order_relaxed
-				);
+				m_integral.store(static_cast<std::int64_t>(m_integral.load(std::memory_order_relaxed) * 0.90),
+					std::memory_order_relaxed);
 				m_last_error.store(0, std::memory_order_relaxed);
 				return 0;
 			}
-
-			auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()
-			).count();
-			std::int64_t last_time = m_last_time_us.exchange(now_us, std::memory_order_acq_rel);
+			const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			const std::int64_t last_time = m_last_time_us.exchange(now_us, std::memory_order_acq_rel);
 			if (last_time == 0) return 0;
 
-			double dt = static_cast<double>(now_us - last_time) / 1000000.0,
-				error = static_cast<double>(current_bytes - target_bytes) / static_cast<double>(target_bytes);
+			const double dt = static_cast<double>(now_us - last_time) / 1000000.0;
+			const double error = static_cast<double>(current_bytes - target_bytes) / static_cast<double>(target_bytes);
 			if (dt < 0.001) {
-				double output_us = Kp * error;
-				return static_cast<std::int64_t>(std::clamp(output_us, 0.0, 100000.0));
+				return static_cast<std::int64_t>(std::clamp(Kp * error, 0.0, 100000.0));
 			}
-
-			double p_out = Kp * error,
-				old_integral = static_cast<double>(m_integral.load(std::memory_order_relaxed)) / 1000.0,
-				new_integral = std::clamp(old_integral + error * dt, MIN_INTEGRAL, MAX_INTEGRAL);
+			const double old_integral = static_cast<double>(m_integral.load(std::memory_order_relaxed)) / 1000.0;
+			const double new_integral = std::clamp(old_integral + error * dt, MIN_INTEGRAL, MAX_INTEGRAL);
 			m_integral.store(static_cast<std::int64_t>(new_integral * 1000.0), std::memory_order_relaxed);
-
-			double i_out = Ki * new_integral,
-				old_error = static_cast<double>(
-					m_last_error.exchange(
-						static_cast<std::int64_t>(error * 1000.0),
-						std::memory_order_acq_rel
-					)
-					) / 1000.0,
-				derivative = (error - old_error) / dt,
-				d_out = Kd * derivative,
-				output_us = p_out + i_out + d_out;
-
-			return static_cast<std::int64_t>(std::clamp(output_us, 0.0, 100000.0));
+			const double old_error = static_cast<double>(
+				m_last_error.exchange(static_cast<std::int64_t>(error * 1000.0), std::memory_order_acq_rel)) / 1000.0;
+			const double out = Kp * error + Ki * new_integral + Kd * ((error - old_error) / dt);
+			return static_cast<std::int64_t>(std::clamp(out, 0.0, 100000.0));
 		}
 	};
 
-	// @brief 协程 awaitable：等待后台打印完成。
-	struct log_awaiter {
-		sync_state_ptr state;
-
-		bool await_ready() const noexcept {
-			return state->printed.load(std::memory_order_acquire);
-		}
-
-		bool await_suspend(std::coroutine_handle<> h) noexcept {
-			if (state->printed.load(std::memory_order_acquire)) return false;
-			state->pending_handle.store(h.address(), std::memory_order_release);
-			state->suspended.store(true, std::memory_order_release);
-			return true;
-		}
-
-		void await_resume() const noexcept {}
-	};
-
-	template <typename Promise>
-	struct promise_awaiter {
-		Promise* promise = nullptr;
-		bool await_ready() noexcept { return false; }
-		bool await_suspend(std::coroutine_handle<Promise> h) noexcept {
-			promise = &h.promise();
-			return false;
-		}
-		Promise* await_resume() noexcept { return promise; }
-	};
-
-	// @brief 异步日志句柄，可等待后台打印完成。
+	// @brief 异步日志句柄：零协程开销，可阻塞等待后台打印完成。
 	export class log_future {
 	public:
-		struct promise_type {
-			sync_state_ptr state = sync_state_ptr::acquire();
-
-			void* operator new(std::size_t sz) {
-				coro_frame_alloc_size() = sz;
-				return ::operator new(sz);
-			}
-
-			void operator delete(void* ptr) noexcept { ::operator delete(ptr); }
-			promise_type() { state->coro_frame_size = coro_frame_alloc_size(); }
-			log_future get_return_object() { return log_future(state); }
-			std::suspend_never initial_suspend() noexcept { return {}; }
-			std::suspend_never final_suspend() noexcept { return {}; }
-			void return_void() noexcept {
-				state->printed.store(true, std::memory_order_release);
-				state->printed.notify_all();
-			}
-			void unhandled_exception() { std::terminate(); }
-
-		private:
-			static std::size_t& coro_frame_alloc_size() {
-				static thread_local std::size_t size = 0;
-				return size;
-			}
-		};
-
-		log_future() = default;
-		explicit log_future(sync_state_ptr s) : m_state(std::move(s)) {}
+		log_future() noexcept = default;
+		explicit log_future(sync_state_ptr s) noexcept : m_state(std::move(s)) {}
 
 		[[nodiscard]] const sync_state_ptr& state() const noexcept { return m_state; }
-
-		// @brief 阻塞等待本条日志打印完成。
-		void wait() const {
-			if (m_state) {
-				m_state->caller_waiting.store(true, std::memory_order_release);
-				m_state->printed.wait(false, std::memory_order_acquire);
-			}
-		}
-
-		bool is_active_wait() const noexcept { return m_state && m_state.use_count() > 1; }
+		void wait() const noexcept { if (m_state) m_state->wait(); }
+		[[nodiscard]] bool is_active_wait() const noexcept { return m_state && m_state.use_count() > 1; }
 
 	private:
 		sync_state_ptr m_state;
@@ -349,53 +196,47 @@ namespace utils {
 
 	struct async_print_access;
 
-	// @brief 异步打印器：热队列入队、批量打印、超预算溢写并回放。
+	// @brief 异步打印器：热队列入队、批量打印、超预算溢写并回放（运行于 thread_pool）。
 	export class async_print : public std::enable_shared_from_this<async_print> {
 	private:
 		inline static std::atomic<std::uint64_t> seq_counter{ 0 };
 		friend struct async_print_access;
 
-		static LogLocation decompose(const std::source_location& loc) {
-			std::string_view full_path = loc.file_name();
-			auto pos = full_path.find_last_of("\\/");
-			std::string_view file_name = (pos == std::string_view::npos) ? full_path : full_path.substr(pos + 1);
-			return { std::string(file_name), loc.function_name(), loc.line(), loc.column() };
+		static LogLocation decompose(const std::source_location& loc) noexcept {
+			const std::string_view full_path = loc.file_name();
+			const auto pos = full_path.find_last_of("\\/");
+			const std::string_view file_name = (pos == std::string_view::npos) ? full_path : full_path.substr(pos + 1);
+			return { file_name, loc.function_name(), {}, {}, loc.line(), loc.column() };
 		}
 
-		static void append_to_buf(std::vector<char>& buf, const void* data, std::size_t sz) {
-			const char* p = reinterpret_cast<const char*>(data);
+		static void append_bytes(std::vector<char>& buf, const void* data, std::size_t sz) {
+			const char* p = static_cast<const char*>(data);
 			buf.insert(buf.end(), p, p + sz);
 		}
-
-		static void append_string_to_buf(std::vector<char>& buf, const std::string& s) {
-			std::uint32_t len = static_cast<std::uint32_t>(s.size());
-			append_to_buf(buf, &len, sizeof(len));
-			if (len > 0) append_to_buf(buf, s.data(), len);
+		static void append_sv(std::vector<char>& buf, std::string_view s) {
+			const std::uint32_t len = static_cast<std::uint32_t>(s.size());
+			append_bytes(buf, &len, sizeof(len));
+			if (len > 0) append_bytes(buf, s.data(), len);
 		}
-
-		static void serialize_record_to_memory(std::vector<char>& buf, const LogRecord& r) {
-			append_to_buf(buf, &r.seq, sizeof(r.seq));
-			std::uint64_t stream_id = (r.os == &std::cout) ? 1 : ((r.os == &std::cerr) ? 2 : 0);
-			append_to_buf(buf, &stream_id, sizeof(stream_id));
-			append_to_buf(buf, &r.loc.line, sizeof(r.loc.line));
-			append_to_buf(buf, &r.loc.column, sizeof(r.loc.column));
-			append_string_to_buf(buf, r.loc.file_name);
-			append_string_to_buf(buf, r.loc.function_name);
-			append_string_to_buf(buf, r.prefix);
-			append_string_to_buf(buf, r.message);
+		static void serialize_record(std::vector<char>& buf, const LogRecord& r) {
+			append_bytes(buf, &r.seq, sizeof(r.seq));
+			const std::uint64_t stream_id = (r.os == &std::cout) ? 1 : ((r.os == &std::cerr) ? 2 : 0);
+			append_bytes(buf, &stream_id, sizeof(stream_id));
+			append_bytes(buf, &r.loc.line, sizeof(r.loc.line));
+			append_bytes(buf, &r.loc.column, sizeof(r.loc.column));
+			append_sv(buf, r.loc.file_name);
+			append_sv(buf, r.loc.function_name);
+			append_sv(buf, r.prefix);
+			append_sv(buf, r.message);
 		}
-
 		static std::string read_string(std::ifstream& in) {
 			std::uint32_t len = 0;
 			in.read(reinterpret_cast<char*>(&len), sizeof(len));
-			if (len > 0) {
-				std::string s(len, '\0');
-				in.read(s.data(), len);
-				return s;
-			}
-			return "";
+			if (!in || len == 0) return {};
+			std::string s(len, '\0');
+			in.read(s.data(), len);
+			return s;
 		}
-
 		static LogRecord deserialize_record(std::ifstream& in) {
 			LogRecord r;
 			in.read(reinterpret_cast<char*>(&r.seq), sizeof(r.seq));
@@ -404,19 +245,19 @@ namespace utils {
 			r.os = (stream_id == 1) ? &std::cout : ((stream_id == 2) ? &std::cerr : nullptr);
 			in.read(reinterpret_cast<char*>(&r.loc.line), sizeof(r.loc.line));
 			in.read(reinterpret_cast<char*>(&r.loc.column), sizeof(r.loc.column));
-			r.loc.file_name = read_string(in);
-			r.loc.function_name = read_string(in);
+			r.loc.owned_file = read_string(in);
+			r.loc.owned_func = read_string(in);
+			r.loc.file_name = r.loc.owned_file;
+			r.loc.function_name = r.loc.owned_func;
 			r.prefix = read_string(in);
 			r.message = read_string(in);
-			r.sync.reset();
-			r.allocated_bytes = 0;
 			return r;
 		}
 
-		static std::size_t estimate_string_heap(const std::string& s) {
-			const char* s_start = reinterpret_cast<const char*>(&s),
-				* s_end = s_start + sizeof(std::string),
-				* data_ptr = s.data();
+		static std::size_t estimate_string_heap(const std::string& s) noexcept {
+			const char* s_start = reinterpret_cast<const char*>(&s);
+			const char* s_end = s_start + sizeof(std::string);
+			const char* data_ptr = s.data();
 			std::less<const char*> compare;
 			if (compare(data_ptr, s_start) || !compare(data_ptr, s_end)) return s.capacity() + 1;
 			return 0;
@@ -424,49 +265,46 @@ namespace utils {
 
 		static constexpr std::size_t queue_node_overhead = sizeof(void*) * 2 + 16 + 16 + 16;
 
-		static std::size_t calculate_record_footprint(const LogRecord& r, std::size_t coro_frame_sz) {
-			std::size_t total = queue_node_overhead;
-			total += estimate_string_heap(r.message) +
-				estimate_string_heap(r.prefix) +
-				estimate_string_heap(r.loc.file_name) +
-				estimate_string_heap(r.loc.function_name) +
-				coro_frame_sz;
+		static std::size_t calculate_record_footprint(const LogRecord& r) noexcept {
+			std::size_t total = queue_node_overhead + estimate_string_heap(r.message) + estimate_string_heap(r.prefix);
+			total += estimate_string_heap(r.loc.owned_file) + estimate_string_heap(r.loc.owned_func);
 			if (r.sync) total += sizeof(log_sync_state);
 			return total;
 		}
 
-		async_print() {
-			update_watermarks_from_budget(usage<mb>(128));
-			std::remove(spill_filename.c_str());
-			batch.reserve(1024);
+		static void notify_epoch(std::atomic<std::uint64_t>& epoch) noexcept {
+			epoch.fetch_add(1, std::memory_order_acq_rel);
+			epoch.notify_one();
 		}
 
 		static void strip_ansi_sequences(std::string& text) {
-			if (text.find('\033') == std::string::npos) {
-				return;
-			}
+			if (text.find('\033') == std::string::npos) return;
 			std::string filtered;
 			filtered.reserve(text.size());
 			for (std::size_t i = 0; i < text.size();) {
-				if (static_cast<unsigned char>(text[i]) != 0x1B) {
-					filtered.push_back(text[i++]);
-					continue;
-				}
+				if (static_cast<unsigned char>(text[i]) != 0x1B) { filtered.push_back(text[i++]); continue; }
 				std::size_t j = i + 1;
 				if (j < text.size() && text[j] == '[') {
 					++j;
 					while (j < text.size()) {
-						const auto ch = static_cast<unsigned char>(text[j]);
-						++j;
+						const auto ch = static_cast<unsigned char>(text[j++]);
 						if (ch >= 0x40 && ch <= 0x7E) break;
 					}
-				}
-				else if (j < text.size()) {
+				} else if (j < text.size()) {
 					++j;
 				}
 				i = j;
 			}
 			text.swap(filtered);
+		}
+
+		async_print() {
+			cout_color_.store("\033[93m");
+			cerr_color_.store("\033[91m");
+			static_prefix_.store("");
+			update_watermarks_from_budget(usage<mb>(128));
+			std::remove(spill_filename.c_str());
+			batch.reserve(1024);
 		}
 
 		static void deleter(async_print* ptr) { delete ptr; }
@@ -480,107 +318,70 @@ namespace utils {
 		using PrefixFunc = std::string(*)();
 		using PostPrintFunc = void(*)();
 
-		// @brief 静态前缀。
 		common::Property<std::string&> prefix{
-			[this] {
-				const auto sp = static_prefix_.load(std::memory_order_acquire);
-				return sp ? *sp : std::string{};
-			},
-			[this](const std::string& v) {
-				static_prefix_.store(std::make_shared<std::string>(v), std::memory_order_release);
-			}
+			[this] { auto l = static_prefix_.take(); return l ? *l : std::string{}; },
+			[this](const std::string& v) { static_prefix_.store(v); }
 		};
-
-		// @brief 动态前缀回调（优先于静态前缀）。
 		common::Property<PrefixFunc&> prefix_callback{
 			[this] { return prefix_func_.load(std::memory_order_acquire); },
 			[this](const PrefixFunc& v) { prefix_func_.store(v, std::memory_order_release); }
 		};
-
-		// @brief std::cout 颜色转义序列。
 		common::Property<std::string&> cout_color{
-			[this] {
-				const auto sp = cout_color_.load(std::memory_order_acquire);
-				return sp ? *sp : std::string{};
-			},
-			[this](const std::string& v) {
-				cout_color_.store(std::make_shared<std::string>(v), std::memory_order_release);
-			}
+			[this] { auto l = cout_color_.take(); return l ? *l : std::string{}; },
+			[this](const std::string& v) { cout_color_.store(v); }
 		};
-
-		// @brief std::cerr 颜色转义序列。
 		common::Property<std::string&> cerr_color{
-			[this] {
-				const auto sp = cerr_color_.load(std::memory_order_acquire);
-				return sp ? *sp : std::string{};
-			},
-			[this](const std::string& v) {
-				cerr_color_.store(std::make_shared<std::string>(v), std::memory_order_release);
-			}
+			[this] { auto l = cerr_color_.take(); return l ? *l : std::string{}; },
+			[this](const std::string& v) { cerr_color_.store(v); }
 		};
-
-		// @brief 是否打印源码位置前缀。
 		common::Property<bool&> source_location{
 			[this] { return print_source_location_.load(std::memory_order_acquire); },
 			[this](const bool& v) { print_source_location_.store(v, std::memory_order_release); }
 		};
-
-		// @brief 每条日志打印后的回调。
 		common::Property<PostPrintFunc&> post_print{
 			[this] { return post_print_func_.load(std::memory_order_acquire); },
 			[this](const PostPrintFunc& v) { post_print_func_.store(v, std::memory_order_release); }
 		};
-
-		// @brief 内存预算（字节），超限触发溢写。
 		common::Property<std::uint64_t&> memory_budget{
 			[this] { return memory_budget_.load(std::memory_order_acquire); },
 			[this](const std::uint64_t& v) { update_watermarks_from_budget(v); }
 		};
 
 	private:
-
 		struct instance_holder {
 			std::shared_ptr<async_print> ptr;
 			~instance_holder() {
 				if (ptr) {
-					constexpr bool sync_exit = true;
 					auto crew_ptr = ptr->crew_;
 					ptr->stop_daemon();
 					if (crew_ptr) {
-						if constexpr (sync_exit) {
-							// 后台循环协作退出后回收 worker，最后做一次兜底 flush。
-							crew_ptr->shutdown(async::thread_pool::shutdown_policy::cancel_pending);
-							ptr->on_thread_exit();
-						}
+						crew_ptr->shutdown(async::thread_pool::shutdown_policy::cancel_pending);
+						ptr->on_thread_exit();
 					}
 				}
 			}
 		};
 
 	public:
-
 		// @brief 全局单例，首次访问时启动后台线程。
 		static async_print& get() {
 			static instance_holder holder = []() {
 				auto p = std::shared_ptr<async_print>(new async_print(), &async_print::deleter);
 				p->start_threads();
 				return instance_holder{ p };
-				}();
+			}();
 			return *(holder.ptr);
 		}
 
 	private:
-
-		void stop_daemon() {
-			if (crew_) {
-				crew_->request_stop();
-			}
-			spill_needed.store(1, std::memory_order_release);
-			spill_needed.notify_all();
-			replay_needed.store(1, std::memory_order_release);
-			replay_needed.notify_all();
-			work_available.store(1, std::memory_order_release);
-			work_available.notify_all();
+		void stop_daemon() noexcept {
+			if (crew_) crew_->request_stop();
+			spill_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			spill_epoch_.notify_all();
+			replay_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			replay_epoch_.notify_all();
+			work_epoch_.fetch_add(1, std::memory_order_acq_rel);
+			work_epoch_.notify_all();
 		}
 
 		void start_threads() {
@@ -596,14 +397,13 @@ namespace utils {
 			std::remove(spill_filename.c_str());
 		}
 
-		void update_watermarks_from_budget(std::uint64_t budget_bytes) {
-			std::uint64_t critical = budget_bytes,
-				high = static_cast<std::uint64_t>(critical * 0.618),
-				low = static_cast<std::uint64_t>(high * 0.382);
+		void update_watermarks_from_budget(std::uint64_t budget_bytes) noexcept {
+			std::uint64_t critical = budget_bytes;
+			std::uint64_t high = static_cast<std::uint64_t>(critical * 0.618);
+			std::uint64_t low = static_cast<std::uint64_t>(high * 0.382);
 			if (low < 1024 * 1024) low = 1024 * 1024;
 			if (high <= low) high = low + 2 * 1024 * 1024;
 			if (critical <= high) critical = high + 4 * 1024 * 1024;
-
 			memory_budget_.store(budget_bytes, std::memory_order_release);
 			low_watermark.store(low, std::memory_order_release);
 			high_watermark.store(high, std::memory_order_release);
@@ -611,203 +411,152 @@ namespace utils {
 		}
 
 		void enqueue_internal(std::ostream* os, std::string msg) {
-			std::uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed);
-			LogRecord record{ seq, os, LogLocation{}, "", std::move(msg), sync_state_ptr(), 0 };
-
-			std::size_t footprint = calculate_record_footprint(record, 0);
+			const std::uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed);
+			LogRecord record{ seq, os, LogLocation{}, "", std::move(msg), sync_state_ptr{}, 0 };
+			const std::size_t footprint = calculate_record_footprint(record);
 			record.allocated_bytes = footprint;
 			allocated_memory.fetch_add(footprint, std::memory_order_relaxed);
 			hot_queue.push(std::move(record));
-
-			int expected = 0;
-			if (work_available.compare_exchange_strong(
-				expected, 1, std::memory_order_release, std::memory_order_relaxed
-			)) {
-				work_available.notify_one();
-			}
+			notify_epoch(work_epoch_);
 		}
 
-		log_awaiter enqueue(
-			std::ostream* os,
-			std::source_location loc,
-			std::string msg,
-			sync_state_ptr sync_state
-		) {
+		log_future enqueue(std::ostream* os, std::source_location loc, std::string msg) {
 			std::string pfx;
-			if (auto func = prefix_func_.load(std::memory_order_acquire)) pfx = func();
-			else if (auto sp = static_prefix_.load(std::memory_order_acquire); sp && !sp->empty()) pfx = *sp;
-
-			std::uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed);
-			std::size_t coro_sz = sync_state ? sync_state->coro_frame_size : 0;
-			LogRecord record{ seq, os, decompose(loc), std::move(pfx), std::move(msg), sync_state, 0 };
-
-			std::size_t footprint = calculate_record_footprint(record, coro_sz),
-				total_allocated = allocated_memory.fetch_add(footprint, std::memory_order_relaxed) + footprint;
+			if (auto func = prefix_func_.load(std::memory_order_acquire)) {
+				pfx = func();
+			} else if (auto l = static_prefix_.take(); l && !l->empty()) {
+				pfx = *l;
+			}
+			sync_state_ptr sync = sync_state_ptr::make();
+			const std::uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed);
+			LogRecord record{ seq, os, decompose(loc), std::move(pfx), std::move(msg), sync, 0 };
+			const std::size_t footprint = calculate_record_footprint(record);
+			const std::uint64_t total_allocated = allocated_memory.fetch_add(footprint, std::memory_order_relaxed) + footprint;
 			record.allocated_bytes = footprint;
 			hot_queue.push(std::move(record));
 
-			std::uint64_t current_high_wm = high_watermark.load(std::memory_order_acquire),
-				current_critical_wm = critical_watermark.load(std::memory_order_acquire);
+			const std::uint64_t current_high_wm = high_watermark.load(std::memory_order_acquire);
+			const std::uint64_t current_critical_wm = critical_watermark.load(std::memory_order_acquire);
+			if (total_allocated > current_high_wm) notify_epoch(spill_epoch_);
 
-			if (total_allocated > current_high_wm) {
-				int expected = 0;
-				if (spill_needed.compare_exchange_strong(
-					expected, 1, std::memory_order_release, std::memory_order_relaxed
-				)) {
-					spill_needed.notify_one();
-				}
-			}
-
-			if ((total_allocated > current_critical_wm) || has_spilled_data()) {
-				int expected = 0;
-				if (spill_needed.compare_exchange_strong(
-					expected, 1, std::memory_order_release, std::memory_order_relaxed
-				)) {
-					spill_needed.notify_one();
-				}
-
-				while (true) {
-					auto cur_mem = allocated_memory.load(std::memory_order_acquire);
-					bool spilled = has_spilled_data();
-					std::uint64_t dynamic_critical_wm = critical_watermark.load(std::memory_order_acquire),
-						dynamic_high_wm = high_watermark.load(std::memory_order_acquire);
-
-					if (cur_mem <= dynamic_critical_wm && !spilled) break;
-
-					std::int64_t effective_size = static_cast<std::int64_t>(cur_mem) + (spilled ? static_cast<std::int64_t>(dynamic_critical_wm) : 0),
-						backoff_us = pid_controller.update(effective_size, static_cast<std::int64_t>(dynamic_high_wm));
-
+			if (total_allocated > current_critical_wm || has_spilled_data()) {
+				notify_epoch(spill_epoch_);
+				for (;;) {
+					const auto cur_mem = allocated_memory.load(std::memory_order_acquire);
+					const bool spilled = has_spilled_data();
+					const std::uint64_t dyn_crit = critical_watermark.load(std::memory_order_acquire);
+					const std::uint64_t dyn_high = high_watermark.load(std::memory_order_acquire);
+					if (cur_mem <= dyn_crit && !spilled) break;
+					const std::int64_t eff = static_cast<std::int64_t>(cur_mem) + (spilled ? static_cast<std::int64_t>(dyn_crit) : 0);
+					const std::int64_t backoff_us = pid_controller.update(eff, static_cast<std::int64_t>(dyn_high));
 					if (backoff_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
 					else std::this_thread::yield();
 				}
 			}
-
-			int expected = 0;
-			if (work_available.compare_exchange_strong(
-				expected, 1, std::memory_order_release, std::memory_order_relaxed
-			)) {
-				work_available.notify_one();
-			}
-			return log_awaiter{ sync_state };
+			notify_epoch(work_epoch_);
+			return log_future(std::move(sync));
 		}
 
-	private:
-		bool has_spilled_data() const { return file_read_pos.load(std::memory_order_acquire) < committed_write_pos.load(std::memory_order_acquire); }
-		bool has_printable_work() const { return !replay_queue.empty() || (!hot_queue.empty() && !has_spilled_data() && !is_spilling.load(std::memory_order_acquire)); }
+		bool has_spilled_data() const noexcept {
+			return file_read_pos.load(std::memory_order_acquire) < committed_write_pos.load(std::memory_order_acquire);
+		}
+		bool has_printable_work() const noexcept {
+			return !replay_queue.empty() || (!hot_queue.empty() && !has_spilled_data() && !is_spilling.load(std::memory_order_acquire));
+		}
 
 		void print_loop(std::stop_token stop) {
 			while (!stop.stop_requested()) {
-				work_available.wait(0, std::memory_order_acquire);
+				const std::uint64_t observed = work_epoch_.load(std::memory_order_acquire);
+				while (!stop.stop_requested()) {
+					const bool printed = drain_and_print();
+					if (allocated_memory.load(std::memory_order_acquire) < low_watermark.load(std::memory_order_acquire)
+						&& has_spilled_data()) {
+						notify_epoch(replay_epoch_);
+					}
+					if (!printed && !has_printable_work()) break;
+				}
 				if (stop.stop_requested()) break;
-
-				while (true) {
-					if (stop.stop_requested()) break;
-					bool printed = drain_and_print();
-
-					if (allocated_memory.load(std::memory_order_acquire) < low_watermark.load(std::memory_order_acquire)) {
-						int expected = 0;
-						if (replay_needed.compare_exchange_strong(
-							expected, 1, std::memory_order_release, std::memory_order_relaxed
-						)) {
-							replay_needed.notify_one();
-						}
-					}
-
-					if (!printed) {
-						work_available.store(0, std::memory_order_release);
-						if (!has_printable_work()) break;
-						work_available.store(1, std::memory_order_release);
-					}
+				if (!has_printable_work() && work_epoch_.load(std::memory_order_acquire) == observed) {
+					work_epoch_.wait(observed, std::memory_order_acquire);
 				}
 			}
 		}
 
 		void spill_loop(std::stop_token stop) {
 			while (!stop.stop_requested()) {
-				spill_needed.wait(0, std::memory_order_acquire);
-				if (stop.stop_requested()) break;
-
-				while (hot_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
-					if (stop.stop_requested()) break;
+				const std::uint64_t observed = spill_epoch_.load(std::memory_order_acquire);
+				while (!stop.stop_requested() && hot_queue.size() > 0
+					&& allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
 					spill_batch();
 				}
-				spill_needed.store(0, std::memory_order_release);
+				if (stop.stop_requested()) break;
+				if (spill_epoch_.load(std::memory_order_acquire) == observed) {
+					spill_epoch_.wait(observed, std::memory_order_acquire);
+				}
 			}
 		}
 
 		void replay_loop(std::stop_token stop) {
 			while (!stop.stop_requested()) {
-				replay_needed.wait(0, std::memory_order_acquire);
-				if (stop.stop_requested()) break;
-
+				const std::uint64_t observed = replay_epoch_.load(std::memory_order_acquire);
 				while (has_spilled_data() && !stop.stop_requested()) {
-					if (replay_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
+					if (replay_queue.size() > 0
+						&& allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
 						std::this_thread::sleep_for(std::chrono::milliseconds(5));
 						continue;
 					}
 					if (!replay_next_batch()) break;
 				}
-				replay_needed.store(0, std::memory_order_release);
+				if (stop.stop_requested()) break;
+				if (replay_epoch_.load(std::memory_order_acquire) == observed) {
+					replay_epoch_.wait(observed, std::memory_order_acquire);
+				}
 			}
 		}
 
-		std::size_t calculate_dynamic_chunk_size() const {
-			std::uint64_t current_mem = allocated_memory.load(std::memory_order_relaxed),
-				hi_wm = high_watermark.load(std::memory_order_relaxed),
-				cri_wm = critical_watermark.load(std::memory_order_relaxed);
-			std::size_t backlog = hot_queue.size(), chunk_size = 64;
-
-			if (current_mem > hi_wm) {
-				double severity = static_cast<double>(current_mem - hi_wm) / static_cast<double>((std::max)(std::uint64_t(1), cri_wm - hi_wm));
-				chunk_size += static_cast<std::size_t>(severity * 2048);
+		std::size_t calculate_dynamic_chunk_size() const noexcept {
+			const std::uint64_t cur = allocated_memory.load(std::memory_order_relaxed);
+			const std::uint64_t hi = high_watermark.load(std::memory_order_relaxed);
+			const std::uint64_t cri = critical_watermark.load(std::memory_order_relaxed);
+			const std::size_t backlog = hot_queue.size();
+			std::size_t chunk = 64;
+			if (cur > hi) {
+				const double severity = static_cast<double>(cur - hi) / static_cast<double>((std::max)(std::uint64_t(1), cri - hi));
+				chunk += static_cast<std::size_t>(severity * 2048);
 			}
-			return std::clamp(chunk_size + backlog / 200, std::size_t(64), std::size_t(4096));
+			return std::clamp(chunk + backlog / 200, std::size_t(64), std::size_t(4096));
 		}
 
 		void spill_batch() {
 			is_spilling.store(true, std::memory_order_release);
-			std::size_t dynamic_chunk_size = calculate_dynamic_chunk_size();
-
 			std::vector<LogRecord> popped_batch, disk_batch;
-			drain_chunk(hot_queue, popped_batch, dynamic_chunk_size);
-
+			common::pop_chunk(hot_queue, popped_batch, calculate_dynamic_chunk_size());
 			if (popped_batch.empty()) {
 				is_spilling.store(false, std::memory_order_release);
 				return;
 			}
 			disk_batch.reserve(popped_batch.size());
-
 			for (auto& r : popped_batch) {
 				if (r.sync && r.sync->caller_waiting.load(std::memory_order_acquire)) {
 					replay_queue.push(std::move(r));
-				}
-				else {
-					if (r.sync) {
-						r.sync->printed.store(true, std::memory_order_release);
-						void* addr = r.sync->coro_handle.exchange(nullptr, std::memory_order_acq_rel);
-						if (addr) std::coroutine_handle<>::from_address(addr).resume();
-					}
+				} else {
+					if (r.sync) r.sync->complete();
 					allocated_memory.fetch_sub(r.allocated_bytes, std::memory_order_relaxed);
 					r.sync.reset();
 					disk_batch.push_back(std::move(r));
 				}
 			}
-
 			if (!disk_batch.empty()) {
-
 				std::vector<char> ram_buf;
 				ram_buf.reserve(65536);
-				std::uint32_t count = static_cast<std::uint32_t>(disk_batch.size());
-				append_to_buf(ram_buf, &count, sizeof(count));
-				for (const auto& r : disk_batch) serialize_record_to_memory(ram_buf, r);
+				const std::uint32_t count = static_cast<std::uint32_t>(disk_batch.size());
+				append_bytes(ram_buf, &count, sizeof(count));
+				for (const auto& r : disk_batch) serialize_record(ram_buf, r);
 
 				active_writers.fetch_add(1, std::memory_order_acq_rel);
-				while (reset_in_progress.load(std::memory_order_acquire)) {
-					std::this_thread::yield();
-				}
-
-				std::uint64_t payload_size = ram_buf.size();
-				std::uint64_t my_offset = file_write_pos.fetch_add(payload_size, std::memory_order_acq_rel);
+				while (reset_in_progress.load(std::memory_order_acquire)) std::this_thread::yield();
+				const std::uint64_t payload_size = ram_buf.size();
+				const std::uint64_t my_offset = file_write_pos.fetch_add(payload_size, std::memory_order_acq_rel);
 
 				std::fstream out(spill_filename, std::ios::in | std::ios::out | std::ios::binary);
 				if (!out) {
@@ -815,82 +564,43 @@ namespace utils {
 					create_file.close();
 					out.open(spill_filename, std::ios::in | std::ios::out | std::ios::binary);
 				}
-
 				if (out) {
-					out.seekp(my_offset);
-					out.write(ram_buf.data(), ram_buf.size());
+					out.seekp(static_cast<std::streamoff>(my_offset));
+					out.write(ram_buf.data(), static_cast<std::streamsize>(ram_buf.size()));
 					out.flush();
-					out.close();
 				}
-
-				while (committed_write_pos.load(std::memory_order_acquire) != my_offset) {
-					std::this_thread::yield();
-				}
+				while (committed_write_pos.load(std::memory_order_acquire) != my_offset) std::this_thread::yield();
 				committed_write_pos.store(my_offset + payload_size, std::memory_order_release);
 				active_writers.fetch_sub(1, std::memory_order_release);
 
-				enqueue_internal(
-					&std::cout,
-					std::format(">>> [Spill Worker C1] Spilled {} logs concurrently to single file.\n", count)
-				);
+				enqueue_internal(&std::cout, std::format(">>> [Spill Worker] Spilled {} logs.\n", count));
 			}
-
 			is_spilling.store(false, std::memory_order_release);
-			int expected = 0;
-			if (work_available.compare_exchange_strong(
-				expected, 1, std::memory_order_release, std::memory_order_relaxed
-			)) {
-				work_available.notify_one();
-			}
+			notify_epoch(work_epoch_);
 		}
 
 		bool replay_next_batch() {
-			std::uint64_t cur_read = file_read_pos.load(std::memory_order_acquire);
-			std::uint64_t cur_committed = committed_write_pos.load(std::memory_order_acquire);
-
-			if (cur_read >= cur_committed) {
-				try_recycle_spill_file();
-				return false;
-			}
-
+			const std::uint64_t cur_read = file_read_pos.load(std::memory_order_acquire);
+			const std::uint64_t cur_committed = committed_write_pos.load(std::memory_order_acquire);
+			if (cur_read >= cur_committed) { try_recycle_spill_file(); return false; }
 			std::ifstream in(spill_filename, std::ios::binary);
 			if (!in) return false;
-
-			in.seekg(cur_read);
+			in.seekg(static_cast<std::streamoff>(cur_read));
 			std::uint32_t count = 0;
 			in.read(reinterpret_cast<char*>(&count), sizeof(count));
 			if (!in || count == 0) return false;
-
 			std::vector<LogRecord> replayed;
 			replayed.reserve(count);
-			for (std::uint32_t i = 0; i < count; ++i) {
-				replayed.push_back(deserialize_record(in));
-			}
-
-			std::uint64_t new_read_pos = in.tellg();
-			in.close();
-
-			file_read_pos.store(new_read_pos, std::memory_order_release);
-
+			for (std::uint32_t i = 0; i < count; ++i) replayed.push_back(deserialize_record(in));
+			file_read_pos.store(static_cast<std::uint64_t>(in.tellg()), std::memory_order_release);
 			for (auto& item : replayed) {
-				std::size_t footprint = calculate_record_footprint(item, 0);
+				const std::size_t footprint = calculate_record_footprint(item);
 				item.allocated_bytes = footprint;
 				allocated_memory.fetch_add(footprint, std::memory_order_relaxed);
 				replay_queue.push(std::move(item));
 			}
-
-			enqueue_internal(
-				&std::cout,
-				std::format(">>> [Replay Worker C2] Replayed {} logs concurrently from single file.\n", replayed.size())
-			);
-
-			int expected = 0;
-			if (work_available.compare_exchange_strong(
-				expected, 1, std::memory_order_release, std::memory_order_relaxed
-			)) {
-				work_available.notify_one();
-			}
-
+			enqueue_internal(&std::cout, std::format(">>> [Replay Worker] Replayed {} logs.\n", replayed.size()));
+			notify_epoch(work_epoch_);
 			try_recycle_spill_file();
 			return true;
 		}
@@ -899,15 +609,12 @@ namespace utils {
 			if (file_read_pos.load(std::memory_order_acquire) >= committed_write_pos.load(std::memory_order_acquire)
 				&& file_write_pos.load(std::memory_order_acquire) == committed_write_pos.load(std::memory_order_acquire)
 				&& active_writers.load(std::memory_order_acquire) == 0) {
-
 				bool expected = false;
 				if (reset_in_progress.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-					if (active_writers.load(std::memory_order_acquire) == 0 &&
-						file_read_pos.load(std::memory_order_acquire) >= file_write_pos.load(std::memory_order_acquire)) {
-
+					if (active_writers.load(std::memory_order_acquire) == 0
+						&& file_read_pos.load(std::memory_order_acquire) >= file_write_pos.load(std::memory_order_acquire)) {
 						std::ofstream trunc_file(spill_filename, std::ios::binary | std::ios::trunc);
 						trunc_file.close();
-
 						file_read_pos.store(0, std::memory_order_release);
 						committed_write_pos.store(0, std::memory_order_release);
 						file_write_pos.store(0, std::memory_order_release);
@@ -918,70 +625,42 @@ namespace utils {
 		}
 
 		void output_records(std::vector<LogRecord>& ordered_batch) {
-			auto cached_cout = cout_color_.load(std::memory_order_acquire),
-				cached_cerr = cerr_color_.load(std::memory_order_acquire);
-			std::string cached_cout_color = cached_cout ? *cached_cout : "",
-				cached_cerr_color = cached_cerr ? *cached_cerr : "";
-
-			bool flush_cout = false,
-				flush_cerr = false,
-				p_loc = print_source_location_.load(std::memory_order_relaxed);
-			const char* reset = "\033[0m";
-			PostPrintFunc post_print_callback = post_print_func_.load(std::memory_order_relaxed);
-
-			static thread_local std::string print_buffer;
-			auto& buf = print_buffer;
+			const auto cached_cout = cout_color_.take();
+			const auto cached_cerr = cerr_color_.take();
+			const std::string_view cout_c = cached_cout ? std::string_view(*cached_cout) : std::string_view{};
+			const std::string_view cerr_c = cached_cerr ? std::string_view(*cached_cerr) : std::string_view{};
+			bool flush_cout = false, flush_cerr = false;
+			const bool p_loc = print_source_location_.load(std::memory_order_relaxed);
+			const PostPrintFunc post_cb = post_print_func_.load(std::memory_order_relaxed);
+			static thread_local std::string buf;
 
 			for (auto& item : ordered_batch) {
-				std::size_t bytes_to_free = item.allocated_bytes;
-				bool is_internal = item.loc.file_name.empty();
-				std::ostream* target_os = item.os;
-
-				if (target_os) {
+				const std::size_t bytes_to_free = item.allocated_bytes;
+				const bool is_internal = item.loc.file_name.empty();
+				std::ostream* os = item.os;
+				if (os) {
 					buf.clear();
-					const std::string& current_color = (target_os == &std::cout)
-						? cached_cout_color
-						: ((target_os == &std::cerr) ? cached_cerr_color : "");
-					bool use_color = !current_color.empty();
-
-					if (use_color) buf.append(current_color);
+					const std::string_view color = (os == &std::cout) ? cout_c : ((os == &std::cerr) ? cerr_c : std::string_view{});
+					const bool use_color = !color.empty();
+					if (use_color) buf.append(color);
 					if (!is_internal && !item.prefix.empty()) buf.append(item.prefix);
 					if (!is_internal && p_loc) {
-						std::format_to(
-							std::back_inserter(buf),
-							"[{}:{}:{} {}] ",
-							item.loc.file_name, item.loc.line, item.loc.column, item.loc.function_name
-						);
+						std::format_to(std::back_inserter(buf), "[{}:{}:{} {}] ",
+							item.loc.file_name, item.loc.line, item.loc.column, item.loc.function_name);
 					}
 					buf.append(item.message);
-					if (use_color) buf.append(reset);
-
+					if (use_color) buf.append("\033[0m");
 					if constexpr (strip_ansi_for_file_stream) {
-						const bool is_console_stream = (target_os == &std::cout) || (target_os == &std::cerr);
-						if (!is_console_stream) {
-							strip_ansi_sequences(buf);
-						}
+						if (os != &std::cout && os != &std::cerr) strip_ansi_sequences(buf);
 					}
-
-					target_os->write(buf.data(), buf.size());
-
-					if (item.sync) target_os->flush();
-					else {
-						if (target_os == &std::cout) flush_cout = true;
-						else if (target_os == &std::cerr) flush_cerr = true;
-						else target_os->flush();
-					}
+					os->write(buf.data(), static_cast<std::streamsize>(buf.size()));
+					if (item.sync) os->flush();
+					else if (os == &std::cout) flush_cout = true;
+					else if (os == &std::cerr) flush_cerr = true;
+					else os->flush();
 				}
-
-				if (post_print_callback && !is_internal) post_print_callback();
-
-				if (item.sync) {
-					item.sync->printed.store(true, std::memory_order_release);
-					item.sync->printed.notify_all();
-
-					void* addr = item.sync->coro_handle.exchange(nullptr, std::memory_order_acq_rel);
-					if (addr) std::coroutine_handle<>::from_address(addr).resume();
-				}
+				if (post_cb && !is_internal) post_cb();
+				if (item.sync) item.sync->complete();
 				allocated_memory.fetch_sub(bytes_to_free, std::memory_order_relaxed);
 			}
 			if (flush_cout) std::cout.flush();
@@ -990,83 +669,61 @@ namespace utils {
 
 		void reorder_and_output(std::vector<LogRecord>& records) {
 			for (auto& r : records) {
-				std::uint64_t seq = r.seq;
-				std::int64_t diff = static_cast<std::int64_t>(seq - next_print_seq);
+				const std::int64_t diff = static_cast<std::int64_t>(r.seq - next_print_seq);
 				if (diff >= 0) {
-					std::size_t offset = static_cast<std::size_t>(diff);
-					if (offset >= reorder_deque.size()) {
-						reorder_deque.resize(offset + 1);
-					}
+					const std::size_t offset = static_cast<std::size_t>(diff);
+					if (offset >= reorder_deque.size()) reorder_deque.resize(offset + 1);
 					reorder_deque[offset] = std::move(r);
 				}
 			}
 			records.clear();
-
-			std::vector<LogRecord> ordered_batch;
+			std::vector<LogRecord> ordered;
 			while (!reorder_deque.empty() && reorder_deque.front().has_value()) {
-				ordered_batch.push_back(std::move(*(reorder_deque.front())));
+				ordered.push_back(std::move(*reorder_deque.front()));
 				reorder_deque.pop_front();
-				next_print_seq++;
+				++next_print_seq;
 			}
-
-			if (!ordered_batch.empty()) output_records(ordered_batch);
+			if (!ordered.empty()) output_records(ordered);
 		}
 
 		bool drain_and_print() {
-			std::size_t consumer_chunk_size = 256, total_backlog = hot_queue.size() + replay_queue.size();
-			if (total_backlog > 2000) {
-				consumer_chunk_size = std::clamp(total_backlog / 8, std::size_t(256), std::size_t(1024));
-			}
-
+			std::size_t chunk_sz = 256;
+			const std::size_t backlog = hot_queue.size() + replay_queue.size();
+			if (backlog > 2000) chunk_sz = std::clamp(backlog / 8, std::size_t(256), std::size_t(1024));
 			if (!replay_queue.empty()) {
-				drain_chunk(replay_queue, batch, consumer_chunk_size);
-			}
-			else if (has_spilled_data() || is_spilling.load(std::memory_order_acquire)) {
-				if (has_spilled_data()) {
-					int expected = 0;
-					if (replay_needed.compare_exchange_strong(
-						expected, 1, std::memory_order_release, std::memory_order_relaxed
-					)) {
-						replay_needed.notify_one();
-					}
-				}
+				common::pop_chunk(replay_queue, batch, chunk_sz);
+			} else if (has_spilled_data() || is_spilling.load(std::memory_order_acquire)) {
+				if (has_spilled_data()) notify_epoch(replay_epoch_);
 				return false;
+			} else {
+				common::pop_chunk(hot_queue, batch, chunk_sz);
 			}
-			else {
-				drain_chunk(hot_queue, batch, consumer_chunk_size);
-			}
-
 			if (batch.empty()) return false;
 			reorder_and_output(batch);
 			return true;
 		}
 
 		void force_flush_remaining() {
-			while (replay_next_batch());
+			while (replay_next_batch()) {}
 			std::vector<LogRecord> remaining;
-			drain_all(replay_queue, remaining);
-			drain_all(hot_queue, remaining);
+			common::pop_all(replay_queue, remaining);
+			common::pop_all(hot_queue, remaining);
 			reorder_and_output(remaining);
 		}
 
 		common::mpmc_queue<LogRecord> hot_queue, replay_queue;
 		utils::lock_free_pid pid_controller;
-		std::atomic<int> work_available{ 0 }, spill_needed{ 0 }, replay_needed{ 0 };
+		std::atomic<std::uint64_t> work_epoch_{ 0 }, spill_epoch_{ 0 }, replay_epoch_{ 0 };
 		std::shared_ptr<async::thread_pool> crew_;
 		std::vector<LogRecord> batch;
 
 		std::atomic<std::uint64_t> file_write_pos{ 0 }, committed_write_pos{ 0 }, file_read_pos{ 0 };
 		std::atomic<int> active_writers{ 0 };
 		std::atomic<bool> reset_in_progress{ false };
-
 		const std::string spill_filename = "spill_buffer.bin";
 		std::atomic<std::uint64_t> allocated_memory{ 0 }, memory_budget_{ 0 }, low_watermark{ 0 }, high_watermark{ 0 }, critical_watermark{ 0 };
 
-		std::atomic<std::shared_ptr<std::string>>
-			cout_color_{ std::make_shared<std::string>("\033[93m") },
-			cerr_color_{ std::make_shared<std::string>("\033[91m") },
-			static_prefix_{ std::make_shared<std::string>("") };
-
+		common::split_ref_slot<std::string> cout_color_, cerr_color_, static_prefix_;
 		std::atomic<PrefixFunc> prefix_func_{ nullptr };
 		std::atomic<PostPrintFunc> post_print_func_{ nullptr };
 		std::atomic<bool> print_source_location_{ false }, is_spilling{ false };
@@ -1075,9 +732,8 @@ namespace utils {
 	};
 
 	struct async_print_access {
-		static log_awaiter enqueue(async_print& self, std::ostream* os, std::source_location loc,
-			std::string msg, sync_state_ptr sync_state) {
-			return self.enqueue(os, loc, std::move(msg), std::move(sync_state));
+		static log_future enqueue(async_print& self, std::ostream* os, std::source_location loc, std::string msg) {
+			return self.enqueue(os, loc, std::move(msg));
 		}
 	};
 
@@ -1086,107 +742,53 @@ namespace utils {
 
 	// @brief 把仅有 operator<< 的类型适配为可被 std::format 格式化。
 	export template <class T>
-	struct AsStream {
-		const T& v;
-	};
+	struct AsStream { const T& v; };
 
 	template <class T>
 	decltype(auto) wrap(const T& arg) {
 		if constexpr (requires { std::formatter<std::remove_cvref_t<T>, char>(); }) return arg;
-		else return AsStream<T>{arg};
+		else return AsStream<T>{ arg };
 	}
 
-	template <class... Args>
-	using mapped_string = std::basic_format_string<char, decltype(wrap(std::declval<Args>()))...>;
-
-	// @brief 格式串与源码位置打包，供 console 延迟格式化。
+	// @brief 格式串与源码位置打包。
 	export struct log_format {
 		std::string_view fmt;
 		std::source_location loc;
-
 		template <class S>
 			requires std::constructible_from<std::string_view, const S&>
-		consteval log_format(
-			const S& s,
-			std::source_location l = std::source_location::current()
-		) : fmt(s), loc(l) {
-		}
+		consteval log_format(const S& s, std::source_location l = std::source_location::current())
+			: fmt(s), loc(l) {}
 	};
 
-	template<class... Args>
-	auto format_to(mapped_string<Args...> fmt, Args&&... args) { return std::format(fmt, wrap(args)...); }
-
-	template<class... Args>
-	auto vformat_to(std::string_view fmt, Args&&... args) {
+	template <class... Args>
+	std::string vformat_to(std::string_view fmt, Args&&... args) {
 		return [](std::string_view f, auto&&... wargs) {
 			return std::vformat(f, std::make_format_args(wargs...));
-			}(fmt, wrap(args)...);
+		}(fmt, wrap(args)...);
 	}
 
-	inline void publish_suspension(log_future& future);
-
-	inline log_future log_coro_empty(std::ostream* os, std::source_location loc) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		async_print_access::enqueue(
-			async_print::get(), os, loc, "",
-			sync_state_ptr(promise->state));
-		co_await log_awaiter{ sync_state_ptr(promise->state) };
-	}
-
-	template <typename... Args>
-	log_future log_coro(std::ostream* os, log_format fl, Args&&... args) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		async_print_access::enqueue(
-			async_print::get(), os, fl.loc,
-			vformat_to(fl.fmt, std::forward<Args>(args)...),
-			sync_state_ptr(promise->state));
-		co_await log_awaiter{ sync_state_ptr(promise->state) };
-	}
-
-	// @brief 向指定流异步格式化打印。
+	// @brief 向指定流异步格式化打印（零协程开销）。
 	export template <typename... Args>
 	log_future console(std::ostream& os, log_format fl, Args&&... args) {
-		log_future future = log_coro(&os, fl, std::forward<Args>(args)...);
-		publish_suspension(future);
-		return future;
+		return async_print_access::enqueue(async_print::get(), &os, fl.loc,
+			vformat_to(fl.fmt, std::forward<Args>(args)...));
 	}
 
 	// @brief 向 std::cout 异步格式化打印。
 	export template <class... Args>
 	log_future console(log_format fl, Args&&... args) {
-		log_future future = log_coro(&std::cout, fl, std::forward<Args>(args)...);
-		publish_suspension(future);
-		return future;
+		return async_print_access::enqueue(async_print::get(), &std::cout, fl.loc,
+			vformat_to(fl.fmt, std::forward<Args>(args)...));
 	}
 
 	// @brief 向 std::cout 异步打印空消息。
 	export inline log_future console(std::source_location loc = std::source_location::current()) {
-		log_future future = log_coro_empty(&std::cout, loc);
-		publish_suspension(future);
-		return future;
+		return async_print_access::enqueue(async_print::get(), &std::cout, loc, "");
 	}
 
 	// @brief 向指定流异步打印空消息。
 	export inline log_future console(std::ostream& os, std::source_location loc = std::source_location::current()) {
-		log_future future = log_coro_empty(&os, loc);
-		publish_suspension(future);
-		return future;
-	}
-
-	inline void publish_suspension(log_future& future) {
-		const sync_state_ptr& state = future.state();
-		if (!state) return;
-		if (!state->suspended.load(std::memory_order_acquire)) return;
-
-		void* handle = state->pending_handle.exchange(nullptr, std::memory_order_acq_rel);
-		if (handle == nullptr) return;
-
-		state->coro_handle.store(handle, std::memory_order_release);
-		if (state->printed.load(std::memory_order_acquire)) {
-			if (state->coro_handle.exchange(nullptr, std::memory_order_acq_rel) == handle) {
-				std::coroutine_handle<>::from_address(handle).resume();
-			}
-		}
+		return async_print_access::enqueue(async_print::get(), &os, loc, "");
 	}
 }
 
@@ -1196,11 +798,10 @@ namespace std {
 		constexpr auto parse(auto& ctx) { return ctx.begin(); }
 		auto format(const utils::AsStream<T>& s, auto& ctx) const {
 			static thread_local std::ostringstream format_stream;
-			auto& os = format_stream;
-			os.str("");
-			os.clear();
-			os << s.v;
-			return ranges::copy(os.str(), ctx.out()).out;
+			format_stream.str("");
+			format_stream.clear();
+			format_stream << s.v;
+			return ranges::copy(format_stream.str(), ctx.out()).out;
 		}
 	};
 }
@@ -1406,6 +1007,38 @@ void test_console_cout_overloads() {
 	aver::verify(true, "std::cout 与显式 std::cout 重载均可调用并等待");
 }
 
+// @brief 并发读写颜色属性（split_ref_slot）与超量突发日志 spill_batch 不挂死。
+void test_concurrent_color_and_spill_burst() {
+	log_guard guard;
+	std::atomic<bool> stop{ false };
+	std::thread color_writer([&] {
+		for (int i = 0; i < 400; ++i) {
+			utils::log().cout_color = (i & 1) ? "\033[32m" : "\033[33m";
+			utils::log().cerr_color = (i & 1) ? "\033[31m" : "\033[35m";
+		}
+		stop.store(true, std::memory_order_release);
+	});
+	std::thread color_reader([&] {
+		while (!stop.load(std::memory_order_acquire)) {
+			const std::string c1 = utils::log().cout_color;
+			const std::string c2 = utils::log().cerr_color;
+			aver::verify(c1.size() <= 16 && c2.size() <= 16, "并发颜色字符串无损坏");
+		}
+	});
+	color_writer.join();
+	color_reader.join();
+
+	std::ostringstream sink;
+	std::vector<utils::log_future> futures;
+	constexpr std::size_t kBurst = 256;
+	futures.reserve(kBurst);
+	for (std::size_t i = 0; i < kBurst; ++i) {
+		futures.push_back(utils::console(sink, "burst={}", i));
+	}
+	for (auto& f : futures) f.wait();
+	aver::verify(sink.str().find("burst=255") != std::string::npos, "突发日志全部刷新且无挂死");
+}
+
 // @brief console 模块自测入口。
 export void run() {
 	test_usage_units();
@@ -1415,6 +1048,7 @@ export void run() {
 	test_log_format_and_future();
 	test_post_print_callback();
 	test_console_cout_overloads();
+	test_concurrent_color_and_spill_burst();
 }
 
 } // namespace console

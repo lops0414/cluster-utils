@@ -1,28 +1,16 @@
-// @brief utils.primitives —— 底层并发原语：16 字节原子、双端无锁 MPMC 队列与 PMR 内存池。
-export module utils.primitives;
+// @brief utils.primitives —— 底层并发原语：atomic16、双端无锁 mpmc_queue、PMR 内存池与 DCAS 分片引用槽。
+module;
 
 #if defined(_MSC_VER)
-#if defined(_M_X64) || defined(_M_IX86)
-extern "C" void _mm_pause(void);
-#pragma intrinsic(_mm_pause)
+#include <intrin.h>
 #endif
-#if defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC)
-extern "C" unsigned char _InterlockedCompareExchange128(
-	volatile long long* destination, long long exchangeHigh, long long exchangeLow,
-	long long* comparandResult);
-#pragma intrinsic(_InterlockedCompareExchange128)
-#endif
-#if defined(_M_ARM64) || defined(_M_ARM64EC)
-extern "C" void __yield(void);
-#pragma intrinsic(__yield)
-#endif
-#endif
+
+export module utils.primitives;
 
 import std;
 import utils.aver;
 
 namespace common {
-
 
 	// @brief 队列内部计数、自旋让步与测试缝 hook。
 	namespace queue_detail {
@@ -33,7 +21,6 @@ namespace common {
 		using push_hook = void (*)();
 
 		inline std::atomic<push_hook> g_push_hook{ nullptr };
-
 		inline std::atomic<push_hook> g_writing_hook{ nullptr };
 		inline std::atomic<push_hook> g_filled_hook{ nullptr };
 
@@ -59,7 +46,6 @@ namespace common {
 	}
 
 	// @brief 16 字节原子的后端选择与平台原语。
-	// 平台差异只在 #if 中收口，atomic16 本体用 if constexpr 分派。
 	namespace atomic16_detail {
 
 		enum class backend_kind {
@@ -91,8 +77,6 @@ namespace common {
 		static_assert(sizeof(raw128) == 16, "raw128 必须为 16 字节");
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64) || defined(_M_ARM64EC))
-		// MSVC 通道：x64 为 lock cmpxchg16b，ARM64 为 ldaxp/stlxp 指令序列；
-		// CAS 读回同一值，要求存储位于可写内存（value_ 为 mutable）。
 		inline raw128 msvc_load_raw(raw128& v) noexcept {
 			long long comparand[2]{ 0, 0 };
 			::_InterlockedCompareExchange128(
@@ -113,16 +97,12 @@ namespace common {
 			return exchanged;
 		}
 #else
-		// 非 MSVC 后端占位：if constexpr 不会实例化，仅保证名字可查。
 		inline raw128 msvc_load_raw(raw128&) noexcept { return raw128{}; }
 		inline bool msvc_cas_raw(raw128&, raw128&, raw128) noexcept { return false; }
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER) \
 	&& defined(__SIZEOF_INT128__) && (defined(__x86_64__) || defined(__i386__))
-		// GCC x86-64 通道：__atomic / std::atomic 对 16 字节会落到 libatomic，
-		// 只有 __sync 会内联 cmpxchg16b；第一个参数必须带 volatile，value_ 是 mutable，
-		// 因此这里不需要 const_cast。
 		inline raw128 sync_load_raw(raw128& v) noexcept {
 			return __sync_val_compare_and_swap(
 				reinterpret_cast<volatile raw128*>(&v), raw128{ 0 }, raw128{ 0 });
@@ -139,12 +119,8 @@ namespace common {
 #endif
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && defined(__SIZEOF_INT128__)
-		// AArch64 通道：__atomic_* 在 LSE 下生成 casp，基线 ARMv8 生成 ldaxp/stlxp 循环；
-		// 内存序直接取 std::memory_order 的枚举值（与 GCC/Clang 的 __ATOMIC_* 编号一致）。
 		inline raw128 builtin_load_raw(raw128& v, [[maybe_unused]] int order) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
-			// GCC AArch64：__atomic_load_n(16B) 会落到 libatomic 的 __atomic_load_16，
-			// 与 CAS 走的 helper/casp 通道不一致。这里用 CAS 读回同一值（同 MSVC / GCC x64）。
 			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
 			return __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
 #else
@@ -153,8 +129,6 @@ namespace common {
 		}
 		inline void builtin_store_raw(raw128& v, raw128 desired, [[maybe_unused]] int order) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
-			// GCC AArch64：__atomic_store_n(16B) 同样落到 libatomic；走 CAS 循环保持
-			// load/store/CAS 三条操作共用同一条无锁 CAS 通道。
 			auto* ptr = reinterpret_cast<volatile raw128*>(&v);
 			raw128 expected = __sync_val_compare_and_swap(ptr, raw128{}, raw128{});
 			while (!__sync_bool_compare_and_swap(ptr, expected, desired)) {
@@ -167,9 +141,6 @@ namespace common {
 		inline bool builtin_cas_raw(raw128& v, raw128& expected, raw128 desired,
 			bool weak, int success, int failure) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
-			// GCC AArch64：weak 的 16 字节 CAS 会落到 libatomic 的
-			// __atomic_compare_exchange_16；strong 结果满足 weak 的语义（允许但
-			// 不要求伪失败），并且 LSE 下能内联成 casp。
 			weak = false;
 #endif
 			return __atomic_compare_exchange_n(&v, &expected, desired, weak, success, failure);
@@ -183,7 +154,6 @@ namespace common {
 
 	// @brief MPMC 队列的编译期后端信息与节点生命周期统计。
 	export struct mpmc_stats {
-
 #if defined(_MSC_VER) && defined(_M_X64)
 		static constexpr bool uses_cmpxchg16b_intrinsic = true;
 #else
@@ -231,7 +201,6 @@ namespace common {
 		queue_detail::g_filled_hook.store(after_filled, std::memory_order_relaxed);
 	}
 
-
 	// @brief atomic16 的类型约束：16 字节、16 字节对齐且 trivially copyable。
 	export template <typename T>
 	concept atomic16_compatible =
@@ -239,23 +208,14 @@ namespace common {
 		alignof(T) == 16 &&
 		std::is_trivially_copyable_v<T>;
 
-	// @brief 16 字节原子的跨平台统一封装。
-	// 后端在编译期从 MSVC intrinsic / GCC __sync / AArch64 __atomic / std::atomic_ref 中选定，
-	// 方法体只用 if constexpr 分派；底层经 raw128 与 T 用 std::bit_cast 互转。
-	// 注意：CAS 读回式 load() 要求存储位于可写内存（不能是只读段）。
+	// @brief 16 字节原子的跨平台统一封装（编译期分派，零锁）。
 	export template <atomic16_compatible T>
 	class atomic16 {
 		using kind = atomic16_detail::backend_kind;
 		using raw = atomic16_detail::raw128;
 
-		struct traits {
-			static constexpr raw make_storage(T value) noexcept {
-				return std::bit_cast<raw>(value);
-			}
-			static constexpr T from_storage(raw value) noexcept {
-				return std::bit_cast<T>(value);
-			}
-		};
+		static constexpr raw to_raw(T v) noexcept { return std::bit_cast<raw>(v); }
+		static constexpr T from_raw(raw v) noexcept { return std::bit_cast<T>(v); }
 
 		// mutable：const 成员 load() 也能把 &value_ 交给 CAS/__atomic，无需 const_cast。
 		alignas(16) mutable raw value_{};
@@ -265,10 +225,8 @@ namespace common {
 		static constexpr bool is_always_lock_free =
 			backend != kind::std_atomic_ref || std::atomic_ref<raw>::is_always_lock_free;
 
-		// 零原子开销的初始化：直接写入底层存储，不经过 load()+CAS 自旋。
 		constexpr atomic16() noexcept = default;
-		constexpr atomic16(T desired) noexcept
-			: value_(traits::make_storage(desired)) {}
+		constexpr atomic16(T desired) noexcept : value_(to_raw(desired)) {}
 
 		[[nodiscard]] T load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
 			raw snapshot{};
@@ -281,69 +239,63 @@ namespace common {
 			} else {
 				snapshot = std::atomic_ref<raw>(value_).load(order);
 			}
-			return traits::from_storage(snapshot);
+			return from_raw(snapshot);
 		}
 
 		void store(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
 			if constexpr (backend == kind::aarch64_atomic) {
-				atomic16_detail::builtin_store_raw(
-					value_, traits::make_storage(desired), static_cast<int>(order));
+				atomic16_detail::builtin_store_raw(value_, to_raw(desired), static_cast<int>(order));
 			} else if constexpr (backend == kind::std_atomic_ref) {
-				std::atomic_ref<raw>(value_).store(traits::make_storage(desired), order);
+				std::atomic_ref<raw>(value_).store(to_raw(desired), order);
 			} else {
 				T expected = load(std::memory_order_relaxed);
-				while (!compare_exchange_weak(expected, desired)) {
-				}
+				while (!compare_exchange_weak(expected, desired, order, std::memory_order_relaxed)) {}
 			}
 		}
 
 		bool compare_exchange_strong(T& expected, T desired,
 			std::memory_order success = std::memory_order_seq_cst,
 			std::memory_order failure = std::memory_order_seq_cst) noexcept {
-			raw expected_raw = traits::make_storage(expected);
-			const raw desired_raw = traits::make_storage(desired);
-			bool exchanged = false;
+			raw er = to_raw(expected);
+			const raw dr = to_raw(desired);
+			bool ok = false;
 			if constexpr (backend == kind::msvc_intrinsic) {
-				exchanged = atomic16_detail::msvc_cas_raw(value_, expected_raw, desired_raw);
+				ok = atomic16_detail::msvc_cas_raw(value_, er, dr);
 			} else if constexpr (backend == kind::gnu_sync) {
-				exchanged = atomic16_detail::sync_cas_raw(value_, expected_raw, desired_raw);
+				ok = atomic16_detail::sync_cas_raw(value_, er, dr);
 			} else if constexpr (backend == kind::aarch64_atomic) {
-				exchanged = atomic16_detail::builtin_cas_raw(value_, expected_raw, desired_raw,
-					false, static_cast<int>(success), static_cast<int>(failure));
+				ok = atomic16_detail::builtin_cas_raw(
+					value_, er, dr, false, static_cast<int>(success), static_cast<int>(failure));
 			} else {
-				exchanged = std::atomic_ref<raw>(value_).compare_exchange_strong(
-					expected_raw, desired_raw, success, failure);
+				ok = std::atomic_ref<raw>(value_).compare_exchange_strong(er, dr, success, failure);
 			}
-			if (!exchanged) expected = traits::from_storage(expected_raw);
-			return exchanged;
+			if (!ok) expected = from_raw(er);
+			return ok;
 		}
 
 		bool compare_exchange_weak(T& expected, T desired,
 			std::memory_order success = std::memory_order_seq_cst,
 			std::memory_order failure = std::memory_order_seq_cst) noexcept {
 			if constexpr (backend == kind::aarch64_atomic) {
-				raw expected_raw = traits::make_storage(expected);
-				const raw desired_raw = traits::make_storage(desired);
-				const bool exchanged = atomic16_detail::builtin_cas_raw(value_, expected_raw, desired_raw,
-					true, static_cast<int>(success), static_cast<int>(failure));
-				if (!exchanged) expected = traits::from_storage(expected_raw);
-				return exchanged;
+				raw er = to_raw(expected);
+				const raw dr = to_raw(desired);
+				const bool ok = atomic16_detail::builtin_cas_raw(
+					value_, er, dr, true, static_cast<int>(success), static_cast<int>(failure));
+				if (!ok) expected = from_raw(er);
+				return ok;
 			} else if constexpr (backend == kind::std_atomic_ref) {
-				raw expected_raw = traits::make_storage(expected);
-				const raw desired_raw = traits::make_storage(desired);
-				const bool exchanged = std::atomic_ref<raw>(value_).compare_exchange_weak(
-					expected_raw, desired_raw, success, failure);
-				if (!exchanged) expected = traits::from_storage(expected_raw);
-				return exchanged;
+				raw er = to_raw(expected);
+				const raw dr = to_raw(desired);
+				const bool ok = std::atomic_ref<raw>(value_).compare_exchange_weak(er, dr, success, failure);
+				if (!ok) expected = from_raw(er);
+				return ok;
 			} else {
 				return compare_exchange_strong(expected, desired, success, failure);
 			}
 		}
 	};
 
-	// @brief 双端无锁 MPMC 队列：pop() 从 head FIFO 推出，pop_tail() 从 tail LIFO 窃取。
-	// 内存序：发布/领取用 release/acquire，可能触发删除的引用计数递减用 acq_rel，
-	// 纯自增用 relaxed，仅用于重试判定的 CAS 失败分支用 relaxed。
+	// @brief 双端无锁 MPMC 队列：内联元素存储、单指令双引用计数、缓存行隔离、就地回收。
 	export template <typename T>
 	class mpmc_queue {
 	private:
@@ -352,7 +304,6 @@ namespace common {
 		// @brief 带 32 位槽位 tag 的 16 字节 CAS 节点指针，用于识别 ABA。
 		struct alignas(16) counted_node_ptr {
 			int external_count{ 0 };
-
 			std::uint32_t tag{ 0 };
 			node* ptr{ nullptr };
 		};
@@ -362,18 +313,15 @@ namespace common {
 
 		using counted_node_ptr_atomic = atomic16<counted_node_ptr>;
 
-		struct node_counter {
+		// 单指令双引用计数打包：高 16 位存外部计数器数，低 48 位存带偏置的内部引用计数。
+		static constexpr std::int64_t kExtUnit = std::int64_t(1) << 48;
+		static constexpr std::int64_t kBias = std::int64_t(1) << 47;
 
-			std::uint64_t internal_count : 56 { 0 };
-			std::uint64_t external_counters : 8 { 0 };
-		};
-
-		// @brief 槽位七态状态机。
+		// @brief 槽位六态状态机。
 		enum class slot_state : std::uint8_t {
 			empty,
 			writing,
 			filled,
-			linking,
 			taken_head,
 			taken_tail,
 			retiring,
@@ -382,13 +330,14 @@ namespace common {
 		class node_pin;
 		class slot_lease;
 
-		// @brief 队列节点：数据指针、前后槽位与状态。
+		// @brief 队列节点：内联元素存储、前后槽位、偏置计数与状态。
 		struct node {
-			std::atomic<T*> data{ nullptr };
-			std::atomic<node_counter> count{ node_counter{ 0, 2 } };
+			std::atomic<std::int64_t> count{ 2 * kExtUnit + kBias };
 			counted_node_ptr_atomic next;
 			counted_node_ptr_atomic prev;
 			std::atomic<slot_state> state{ slot_state::empty };
+			bool has_value{ false };
+			alignas(T) std::byte storage[sizeof(T)];
 
 			node() noexcept {
 				queue_detail::g_live_nodes.fetch_add(1, std::memory_order_relaxed);
@@ -397,21 +346,33 @@ namespace common {
 			node(const node&) = delete;
 			node& operator=(const node&) = delete;
 			~node() {
+				if (has_value) {
+					std::destroy_at(data_ptr());
+					has_value = false;
+				}
 				queue_detail::g_live_nodes.fetch_sub(1, std::memory_order_relaxed);
 			}
-		private:
-			friend class node_pin;
-			friend class slot_lease;
+
+			[[nodiscard]] T* data_ptr() noexcept {
+				return std::launder(reinterpret_cast<T*>(storage));
+			}
+
+			template <typename U>
+			void construct_value(U&& value) {
+				std::construct_at(data_ptr(), std::forward<U>(value));
+				has_value = true;
+			}
+
+			[[nodiscard]] std::optional<T> extract_value() noexcept(std::is_nothrow_move_constructible_v<T>) {
+				T* p = data_ptr();
+				std::optional<T> out(std::move(*p));
+				std::destroy_at(p);
+				has_value = false;
+				return out;
+			}
+
 			void release_ref() noexcept {
-				node_counter old_counter = count.load(std::memory_order_relaxed);
-				node_counter new_counter;
-				do {
-					new_counter = old_counter;
-					--new_counter.internal_count;
-				} while (!count.compare_exchange_strong(
-					old_counter, new_counter,
-					std::memory_order_acq_rel, std::memory_order_relaxed));
-				if (!new_counter.internal_count && !new_counter.external_counters) {
+				if (count.fetch_sub(1, std::memory_order_acq_rel) - 1 == kBias) {
 					if constexpr (!queue_detail::keep_nodes) delete this;
 				}
 			}
@@ -437,44 +398,21 @@ namespace common {
 			old_counter.external_count = new_counter.external_count;
 		}
 
-		static void free_external_counter(counted_node_ptr& old_node_ptr) noexcept {
+		static void free_external_counter(counted_node_ptr& old_node_ptr, int pin_delta) noexcept {
 			node* const ptr = old_node_ptr.ptr;
-			int const count_increase = old_node_ptr.external_count - 2;
-			node_counter old_counter = ptr->count.load(std::memory_order_relaxed);
-			node_counter new_counter;
-			do {
-				new_counter = old_counter;
-				--new_counter.external_counters;
-				new_counter.internal_count += count_increase;
-			} while (!ptr->count.compare_exchange_strong(
-				old_counter, new_counter,
-				std::memory_order_acq_rel, std::memory_order_relaxed));
-			if (!new_counter.internal_count && !new_counter.external_counters) {
+			const std::int64_t delta =
+				static_cast<std::int64_t>(old_node_ptr.external_count - pin_delta) - kExtUnit;
+			if (ptr->count.fetch_add(delta, std::memory_order_acq_rel) + delta == kBias) {
 				if constexpr (!queue_detail::keep_nodes) delete ptr;
 			}
 		}
 
 		static void add_external_counter_ref(node* n) noexcept {
-			node_counter old_counter = n->count.load(std::memory_order_relaxed);
-			node_counter new_counter;
-			do {
-				new_counter = old_counter;
-				++new_counter.external_counters;
-			} while (!n->count.compare_exchange_strong(
-				old_counter, new_counter,
-				std::memory_order_relaxed, std::memory_order_relaxed));
+			n->count.fetch_add(kExtUnit, std::memory_order_relaxed);
 		}
 
 		static void remove_external_counter_ref(node* n) noexcept {
-			node_counter old_counter = n->count.load(std::memory_order_relaxed);
-			node_counter new_counter;
-			do {
-				new_counter = old_counter;
-				--new_counter.external_counters;
-			} while (!n->count.compare_exchange_strong(
-				old_counter, new_counter,
-				std::memory_order_acq_rel, std::memory_order_relaxed));
-			if (!new_counter.internal_count && !new_counter.external_counters) {
+			if (n->count.fetch_sub(kExtUnit, std::memory_order_acq_rel) - kExtUnit == kBias) {
 				if constexpr (!queue_detail::keep_nodes) delete n;
 			}
 		}
@@ -490,19 +428,15 @@ namespace common {
 			}
 			node_pin(const node_pin&) = delete;
 			node_pin& operator=(const node_pin&) = delete;
-			node_pin(node_pin&&) = delete;
-			node_pin& operator=(node_pin&&) = delete;
-
 			~node_pin() { abandon(); }
 
 			[[nodiscard]] node* get() const noexcept { return pinned_; }
 			node* operator->() const noexcept { return pinned_; }
-			[[nodiscard]] counted_node_ptr& value() noexcept { return value_; }
 
 			bool cas_replace(counted_node_ptr_atomic& slot, node* new_ptr,
 				counted_node_ptr& out_old) noexcept {
 				counted_node_ptr expected = value_;
-				counted_node_ptr desired = make_slot(new_ptr, 1, pinned_tag_ + 1);
+				const counted_node_ptr desired = make_slot(new_ptr, 1, pinned_tag_ + 1);
 				for (;;) {
 					if (slot.compare_exchange_strong(
 						expected, desired,
@@ -512,19 +446,17 @@ namespace common {
 						return true;
 					}
 					if (expected.ptr != pinned_ || expected.tag != pinned_tag_) {
-
 						if (node* const p = std::exchange(pinned_, nullptr)) {
 							p->release_ref();
 						}
 						return false;
 					}
-
 				}
 			}
 
 			[[nodiscard]] bool stale() const noexcept {
 				if (pinned_ == nullptr) return true;
-				counted_node_ptr v = slot_->load(std::memory_order_relaxed);
+				const counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 				return v.ptr != pinned_ || v.tag != pinned_tag_;
 			}
 
@@ -538,8 +470,8 @@ namespace common {
 
 			void abandon() noexcept {
 				if (node* const p = std::exchange(pinned_, nullptr)) {
+					counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 					for (;;) {
-						counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 						if (v.ptr != p || v.tag != pinned_tag_) {
 							p->release_ref();
 							return;
@@ -565,8 +497,8 @@ namespace common {
 		class slot_lease {
 		public:
 			explicit slot_lease(counted_node_ptr_atomic& slot) noexcept : slot_(&slot) {
+				counted_node_ptr v = slot.load(std::memory_order_relaxed);
 				for (;;) {
-					counted_node_ptr v = slot.load(std::memory_order_relaxed);
 					if (v.ptr == nullptr) {
 						slot_ = nullptr;
 						return;
@@ -590,12 +522,10 @@ namespace common {
 
 			void release() noexcept {
 				if (slot_ == nullptr) return;
-				if (target_ != nullptr) {
-					node* const t = target_;
+				if (node* const t = std::exchange(target_, nullptr)) {
+					counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 					for (;;) {
-						counted_node_ptr v = slot_->load(std::memory_order_relaxed);
 						if (v.ptr != t || v.tag != tag_) {
-
 							t->release_ref();
 							break;
 						}
@@ -609,35 +539,19 @@ namespace common {
 					}
 				}
 				slot_ = nullptr;
-				target_ = nullptr;
 			}
 
-			static void clear(counted_node_ptr_atomic& slot, node* expected_ptr) noexcept {
+			// 单 DCAS 清空调用方仍保活的槽位指针并结算外部计数。
+			static void clear_owned(counted_node_ptr_atomic& slot, node* expected_ptr) noexcept {
+				counted_node_ptr cur = slot.load(std::memory_order_relaxed);
 				for (;;) {
-					counted_node_ptr v = slot.load(std::memory_order_relaxed);
-					if (v.ptr != expected_ptr) return;
-					counted_node_ptr pinned = v;
-					++pinned.external_count;
-					if (!slot.compare_exchange_weak(
-						v, pinned,
-						std::memory_order_acquire, std::memory_order_relaxed)) {
-						continue;
-					}
-					const std::uint32_t my_tag = v.tag;
-					for (;;) {
-						counted_node_ptr cur = slot.load(std::memory_order_relaxed);
-						if (cur.ptr != expected_ptr || cur.tag != my_tag) {
-							expected_ptr->release_ref();
-							return;
-						}
-						counted_node_ptr nullv = make_slot(nullptr, 0, cur.tag + 1);
-						counted_node_ptr expected = cur;
-						if (slot.compare_exchange_strong(
-							expected, nullv,
-							std::memory_order_acq_rel, std::memory_order_relaxed)) {
-							free_external_counter(cur);
-							return;
-						}
+					if (cur.ptr != expected_ptr) return;
+					const counted_node_ptr nullv = make_slot(nullptr, 0, cur.tag + 1);
+					if (slot.compare_exchange_weak(
+						cur, nullv,
+						std::memory_order_acq_rel, std::memory_order_relaxed)) {
+						free_external_counter(cur, 1);
+						return;
 					}
 				}
 			}
@@ -647,65 +561,14 @@ namespace common {
 			std::uint32_t tag_{ 0 };
 		};
 
-		static void prepare_new_prev(node* q, node* p) noexcept {
-			add_external_counter_ref(p);
-			q->prev.store(make_slot(p, 1, 1), std::memory_order_release);
-		}
-		static void undo_new_prev(node* q, node* p) noexcept {
-			slot_lease::clear(q->prev, p);
-		}
-
 		static void spin_backoff(unsigned& spins) noexcept {
 			if ((spins++ & 0x3FFu) != 0) queue_detail::cpu_relax();
 			else std::this_thread::yield();
 		}
 
-		void advance_tail_from(node* current, node* next) noexcept {
-			for (;;) {
-				node_pin pin(tail);
-				if (pin.get() != current) {
-					pin.abandon();
-					return;
-				}
-				counted_node_ptr old_tail{};
-				if (pin.cas_replace(tail, next, old_tail)) {
-					free_external_counter(old_tail);
-					return;
-				}
-
-			}
-		}
-
-		node* finish_linking(node* ptr, node* candidate) noexcept {
-			prepare_new_prev(candidate, ptr);
-			counted_node_ptr slot_val = ptr->next.load(std::memory_order_acquire);
-			node* succ = nullptr;
-			bool linked = false;
-			for (;;) {
-				if (slot_val.ptr != nullptr) {
-					succ = slot_val.ptr;
-					break;
-				}
-				counted_node_ptr desired = make_slot(candidate, 1, slot_val.tag + 1);
-				if (ptr->next.compare_exchange_weak(
-					slot_val, desired,
-					std::memory_order_acq_rel, std::memory_order_acquire)) {
-					succ = candidate;
-					linked = true;
-					break;
-				}
-			}
-			if (!linked) {
-				undo_new_prev(candidate, ptr);
-			}
-			advance_tail_from(ptr, succ);
-			ptr->state.store(slot_state::filled, std::memory_order_release);
-			return linked ? nullptr : candidate;
-		}
-
-		counted_node_ptr_atomic head;
-		counted_node_ptr_atomic tail;
-		std::atomic<std::int64_t> m_size{ 0 };
+		alignas(64) counted_node_ptr_atomic head;
+		alignas(64) counted_node_ptr_atomic tail;
+		alignas(64) std::atomic<std::int64_t> m_size{ 0 };
 
 	public:
 		// @brief 16 字节 CAS 是否编译期无锁。
@@ -722,19 +585,17 @@ namespace common {
 		mpmc_queue& operator=(const mpmc_queue&) = delete;
 
 		~mpmc_queue() {
-			while (pop()) {
-			}
+			while (pop()) {}
 			if constexpr (!queue_detail::keep_nodes) {
 				delete head.load(std::memory_order_relaxed).ptr;
 			}
 		}
 
-		// @brief 从 tail 端压入一个元素。
+		// @brief 从 tail 端压入一个元素（零额外元素堆分配）。
 		template <typename U>
 			requires std::constructible_from<T, U&&>
 		void push(U&& value) {
-			std::unique_ptr<T> new_data = std::make_unique<T>(std::forward<U>(value));
-			std::unique_ptr<node> spare;
+			std::unique_ptr<node> spare = std::make_unique<node>();
 			unsigned spins = 0;
 			node_pin tail_pin(tail);
 			for (;;) {
@@ -749,77 +610,46 @@ namespace common {
 					if (auto hook = queue_detail::g_writing_hook.load(std::memory_order_relaxed)) {
 						hook();
 					}
-					ptr->data.store(new_data.get(), std::memory_order_relaxed);
+					try {
+						ptr->construct_value(std::forward<U>(value));
+					}
+					catch (...) {
+						ptr->state.store(slot_state::empty, std::memory_order_release);
+						throw;
+					}
+					node* const next_node = spare.release();
+					add_external_counter_ref(ptr);
+					next_node->prev.store(make_slot(ptr, 1, 1), std::memory_order_release);
+					const std::uint32_t next_tag = ptr->next.load(std::memory_order_relaxed).tag;
+					ptr->next.store(make_slot(next_node, 1, next_tag + 1), std::memory_order_release);
+
+					counted_node_ptr old_tail{};
+					while (!tail_pin.cas_replace(tail, next_node, old_tail)) {
+						tail_pin.rebind();
+					}
+					free_external_counter(old_tail, 2);
 					m_size.fetch_add(1, std::memory_order_relaxed);
 					ptr->state.store(slot_state::filled, std::memory_order_release);
 					if (auto hook = queue_detail::g_filled_hook.load(std::memory_order_relaxed)) {
 						hook();
 					}
-
-					if (!spare) spare.reset(new node);
-					slot_state link_expected = slot_state::filled;
-					if (!ptr->state.compare_exchange_strong(
-						link_expected, slot_state::linking,
-						std::memory_order_acq_rel, std::memory_order_relaxed)) {
-						new_data.release();
-						return;
-					}
-					if (finish_linking(ptr, spare.get()) == nullptr) {
-						spare.release();
-					}
-					new_data.release();
 					return;
 				}
-
-				if (expected == slot_state::writing) {
-
-					spin_backoff(spins);
-					continue;
-				}
-				if (expected == slot_state::linking) {
-
-					if ((spins & 0x3Fu) == 0 && tail_pin.stale()) {
-						tail_pin.rebind();
-					}
-					spin_backoff(spins);
-					continue;
-				}
-				if (expected == slot_state::filled) {
-
-					if (tail_pin.stale()) {
-						tail_pin.rebind();
-						continue;
-					}
-
-					if (!spare) spare.reset(new node);
-					slot_state link_expected = slot_state::filled;
-					if (ptr->state.compare_exchange_strong(
-						link_expected, slot_state::linking,
-						std::memory_order_acq_rel, std::memory_order_relaxed)) {
-						if (finish_linking(ptr, spare.get()) == nullptr) {
-							spare.release();
-						}
-						continue;
-					}
-					spin_backoff(spins);
-					continue;
-				}
-
 				if (tail_pin.stale()) {
 					tail_pin.rebind();
 					continue;
 				}
 				spin_backoff(spins);
-				continue;
 			}
 		}
 
-		// @brief 从 head 端推出元素（FIFO）；队列真空时返回 nullptr。
-		[[nodiscard]] std::unique_ptr<T> pop() {
+		// @brief 从 head 端推出元素（FIFO）；队列真空时返回 std::nullopt。
+		[[nodiscard]] std::optional<T> pop() {
 			unsigned spins = 0;
 			for (;;) {
 				node_pin pin(head);
 				node* const ptr = pin.get();
+				// acquire 保证当 at_tail == false 时，prev/next 与写入状态可见。
 				const bool at_tail = (ptr == tail.load(std::memory_order_acquire).ptr);
 				const slot_state st = ptr->state.load(std::memory_order_acquire);
 
@@ -830,82 +660,74 @@ namespace common {
 						std::memory_order_acq_rel, std::memory_order_relaxed)) {
 						continue;
 					}
-
-					counted_node_ptr next = ptr->next.load(std::memory_order_acquire);
+					const counted_node_ptr next = ptr->next.load(std::memory_order_acquire);
+					std::optional<T> res = ptr->extract_value();
 					if (next.ptr == nullptr) {
-
-						T* const res = ptr->data.exchange(nullptr, std::memory_order_relaxed);
 						ptr->state.store(slot_state::empty, std::memory_order_release);
 						m_size.fetch_sub(1, std::memory_order_relaxed);
-						return std::unique_ptr<T>(res);
+						return res;
 					}
-					T* const res = ptr->data.exchange(nullptr, std::memory_order_relaxed);
-
-					slot_lease::clear(next.ptr->prev, ptr);
+					slot_lease::clear_owned(next.ptr->prev, ptr);
 					counted_node_ptr old_head{};
 					if (pin.cas_replace(head, next.ptr, old_head)) {
-						free_external_counter(old_head);
+						free_external_counter(old_head, 2);
 					}
 					m_size.fetch_sub(1, std::memory_order_relaxed);
-					return std::unique_ptr<T>(res);
+					return res;
 				}
 				if (at_tail && st == slot_state::empty) {
-					return nullptr;
+					return std::nullopt;
 				}
-
 				spin_backoff(spins);
 			}
 		}
 
-		// @brief 从 tail 端窃取最新元素（LIFO）；在途写入或空时返回 nullptr。
-		[[nodiscard]] std::unique_ptr<T> pop_tail() {
+		// @brief 从 tail 端窃取最新元素（LIFO）；在途写入或空时返回 std::nullopt。
+		[[nodiscard]] std::optional<T> pop_tail() {
 			node_pin tail_pin(tail);
 			node* const t = tail_pin.get();
 			slot_state expected_t = slot_state::empty;
 			if (!t->state.compare_exchange_strong(
 				expected_t, slot_state::retiring,
 				std::memory_order_acq_rel, std::memory_order_relaxed)) {
-				return nullptr;
+				return std::nullopt;
 			}
 
 			slot_lease prev_lease(t->prev);
 			node* const p = prev_lease.get();
 			if (p == nullptr) {
 				t->state.store(slot_state::empty, std::memory_order_release);
-				return nullptr;
+				return std::nullopt;
 			}
 			slot_state expected_p = slot_state::filled;
 			if (!p->state.compare_exchange_strong(
 				expected_p, slot_state::taken_tail,
 				std::memory_order_acq_rel, std::memory_order_relaxed)) {
 				t->state.store(slot_state::empty, std::memory_order_release);
-				return nullptr;
+				return std::nullopt;
 			}
 
 			add_external_counter_ref(p);
 
 			counted_node_ptr old_tail{};
 			if (!tail_pin.cas_replace(tail, p, old_tail)) {
-
 				remove_external_counter_ref(p);
 				slot_state exp_p = slot_state::taken_tail;
 				p->state.compare_exchange_strong(exp_p, slot_state::filled,
 					std::memory_order_acq_rel, std::memory_order_relaxed);
 				t->state.store(slot_state::empty, std::memory_order_release);
-				return nullptr;
+				return std::nullopt;
 			}
 
-			slot_lease::clear(p->next, t);
-
+			slot_lease::clear_owned(p->next, t);
 			prev_lease.release();
-			slot_lease::clear(t->prev, p);
+			slot_lease::clear_owned(t->prev, p);
+			free_external_counter(old_tail, 2);
 
-			free_external_counter(old_tail);
-
-			T* const res = p->data.exchange(nullptr, std::memory_order_relaxed);
+			std::optional<T> res = p->extract_value();
 			p->state.store(slot_state::empty, std::memory_order_release);
 			m_size.fetch_sub(1, std::memory_order_relaxed);
-			return std::unique_ptr<T>(res);
+			return res;
 		}
 
 		[[nodiscard]] std::size_t size() const noexcept {
@@ -918,7 +740,7 @@ namespace common {
 	};
 
 	// @brief 批量 pop 最多 chunk_size 个元素到 chunk。
-	template <typename T>
+	export template <typename T>
 	void pop_chunk(mpmc_queue<T>& queue, std::vector<T>& chunk,
 		std::size_t chunk_size = 256) {
 		for (std::size_t count = 0; count < chunk_size; ++count) {
@@ -929,7 +751,7 @@ namespace common {
 	}
 
 	// @brief 排空队列到 batch。
-	template <typename T>
+	export template <typename T>
 	void pop_all(mpmc_queue<T>& queue, std::vector<T>& batch) {
 		while (auto item = queue.pop()) batch.push_back(std::move(*item));
 	}
@@ -940,7 +762,7 @@ namespace common {
 		"Clang 需要 -mcx16 或 -march=x86-64-v2 及以上");
 #endif
 
-	// @brief 基于 mpmc_queue 的 PMR 内存池（28 档 size class，32 块一批）。
+	// @brief 基于无锁 Vyukov 环形快路径 + mpmc_queue 溢出的 PMR 内存池（28 档，O(1) 映射）。
 	export class mpmc_pool_resource final : public std::pmr::unsynchronized_pool_resource {
 	public:
 		static constexpr std::size_t max_supported_alignment = alignof(std::max_align_t);
@@ -956,14 +778,8 @@ namespace common {
 
 		explicit mpmc_pool_resource(
 			std::pmr::memory_resource* upstream = std::pmr::get_default_resource())
-			: std::pmr::unsynchronized_pool_resource(
-				std::pmr::pool_options{}, upstream)
-			, upstream_(upstream ? upstream : std::pmr::get_default_resource())
-		{
-			for (std::size_t i = 0; i < num_classes; ++i) {
-				free_lists_[i] = std::make_unique<free_list>();
-			}
-		}
+			: std::pmr::unsynchronized_pool_resource(std::pmr::pool_options{}, upstream)
+			, upstream_(upstream ? upstream : std::pmr::get_default_resource()) {}
 
 		~mpmc_pool_resource() override { release(); }
 
@@ -972,7 +788,8 @@ namespace common {
 
 		void release() {
 			for (std::size_t i = 0; i < num_classes; ++i) {
-				while (free_lists_[i]->pop()) {
+				if (bucket* b = buckets_[i].exchange(nullptr, std::memory_order_acq_rel)) {
+					delete b;
 				}
 			}
 			while (auto c = chunks_.pop()) {
@@ -981,92 +798,498 @@ namespace common {
 		}
 
 		[[nodiscard]] std::size_t free_count(std::size_t i) const noexcept {
-			return i < num_classes ? free_lists_[i]->size() : 0;
+			if (i >= num_classes) return 0;
+			const bucket* b = buckets_[i].load(std::memory_order_acquire);
+			return b ? (b->ring.approx_size() + b->overflow.size()) : 0;
 		}
 		[[nodiscard]] bool queue_is_lock_free() const noexcept {
 			return mpmc_queue<allocated_chunk>::is_lock_free();
 		}
 
+		// @brief 非虚快路径分配：避开 PMR 虚调用开销。
+		[[nodiscard]] void* allocate_fast(std::size_t bytes, std::size_t alignment) {
+			if (bytes == 0) bytes = 1;
+			std::size_t idx = 0;
+			if (alignment > max_supported_alignment || !find_class(bytes, idx)) {
+				return upstream_->allocate(bytes, alignment);
+			}
+			bucket& b = get_bucket(idx);
+			if (void* p = b.pop()) return p;
+			refill(idx, b);
+			if (void* p = b.pop()) return p;
+			return upstream_->allocate(bytes, alignment);
+		}
+
+		// @brief 非虚快路径释放：避开 PMR 虚调用开销。
+		void deallocate_fast(void* p, std::size_t bytes, std::size_t alignment) {
+			if (p == nullptr) return;
+			if (bytes == 0) bytes = 1;
+			std::size_t idx = 0;
+			if (alignment > max_supported_alignment || !find_class(bytes, idx)) {
+				upstream_->deallocate(p, bytes, alignment);
+				return;
+			}
+			get_bucket(idx).push(p);
+		}
+
 	private:
-		using free_list = mpmc_queue<void*>;
+		static constexpr std::size_t ring_capacity = 1024;
+		static constexpr std::size_t ring_mask = ring_capacity - 1;
+
+		struct ptr_ring {
+			struct cell {
+				std::atomic<std::size_t> seq;
+				void* ptr;
+			};
+			cell cells[ring_capacity];
+			alignas(64) std::atomic<std::size_t> head{ 0 };
+			alignas(64) std::atomic<std::size_t> tail{ 0 };
+
+			ptr_ring() noexcept {
+				for (std::size_t i = 0; i < ring_capacity; ++i) {
+					cells[i].seq.store(i, std::memory_order_relaxed);
+					cells[i].ptr = nullptr;
+				}
+			}
+
+			bool try_push(void* p) noexcept {
+				std::size_t pos = head.load(std::memory_order_relaxed);
+				for (;;) {
+					cell& c = cells[pos & ring_mask];
+					const std::size_t seq = c.seq.load(std::memory_order_acquire);
+					const auto diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos);
+					if (diff == 0) {
+						if (head.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+							c.ptr = p;
+							c.seq.store(pos + 1, std::memory_order_release);
+							return true;
+						}
+					} else if (diff < 0) {
+						return false;
+					} else {
+						pos = head.load(std::memory_order_relaxed);
+					}
+				}
+			}
+
+			void* try_pop() noexcept {
+				std::size_t pos = tail.load(std::memory_order_relaxed);
+				for (;;) {
+					cell& c = cells[pos & ring_mask];
+					const std::size_t seq = c.seq.load(std::memory_order_acquire);
+					const auto diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos + 1);
+					if (diff == 0) {
+						if (tail.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+							void* p = c.ptr;
+							c.seq.store(pos + ring_capacity, std::memory_order_release);
+							return p;
+						}
+					} else if (diff < 0) {
+						return nullptr;
+					} else {
+						pos = tail.load(std::memory_order_relaxed);
+					}
+				}
+			}
+
+			[[nodiscard]] std::size_t approx_size() const noexcept {
+				const std::size_t h = head.load(std::memory_order_acquire);
+				const std::size_t t = tail.load(std::memory_order_acquire);
+				return h > t ? h - t : 0;
+			}
+		};
+
+		struct bucket {
+			ptr_ring ring;
+			mpmc_queue<void*> overflow;
+
+			void push(void* p) {
+				if (!ring.try_push(p)) {
+					overflow.push(p);
+				}
+			}
+
+			void* pop() noexcept {
+				if (void* p = ring.try_pop()) {
+					return p;
+				}
+				if (auto p = overflow.pop()) {
+					return *p;
+				}
+				return nullptr;
+			}
+		};
 
 		struct allocated_chunk {
 			void* ptr;
 			std::size_t bytes;
 		};
 
-		static bool find_class(std::size_t bytes, std::size_t& idx,
-			std::size_t& block_size) noexcept {
-			for (std::size_t i = 0; i < num_classes; ++i) {
-				if (bytes <= size_classes[i]) {
-					idx = i;
-					block_size = size_classes[i];
-					return true;
-				}
+		bucket& get_bucket(std::size_t idx) {
+			bucket* b = buckets_[idx].load(std::memory_order_acquire);
+			if (b != nullptr) return *b;
+			auto* fresh = new bucket();
+			bucket* expected = nullptr;
+			if (buckets_[idx].compare_exchange_strong(
+				expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+				return *fresh;
+			}
+			delete fresh;
+			return *expected;
+		}
+
+		// O(1) size-class 索引映射。
+		static bool find_class(std::size_t bytes, std::size_t& idx) noexcept {
+			if (bytes == 0) {
+				idx = 0;
+				return true;
+			}
+			if (bytes <= 128) {
+				idx = (bytes - 1) >> 4;
+				return true;
+			}
+			if (bytes <= 4096) {
+				const std::size_t b = bytes - 1;
+				const int msb = static_cast<int>(std::bit_width(b)) - 1;
+				idx = static_cast<std::size_t>((msb - 5) * 4) + ((b >> (msb - 2)) & 3u);
+				return true;
 			}
 			return false;
 		}
 
-		void* try_pop(std::size_t idx) noexcept {
-			for (int i = 0; i < 4; ++i) {
-				auto item = free_lists_[idx]->pop();
-				if (item) return *item;
-			}
-			return nullptr;
-		}
-
-		void refill(std::size_t idx) {
+		void refill(std::size_t idx, bucket& b) {
 			const std::size_t block_size = size_classes[idx];
 			const std::size_t chunk_bytes = block_size * chunks_per_refill;
 			void* chunk = upstream_->allocate(chunk_bytes, max_supported_alignment);
 			chunks_.push(allocated_chunk{ chunk, chunk_bytes });
 			char* cursor = static_cast<char*>(chunk);
 			for (std::size_t i = 0; i < chunks_per_refill; ++i) {
-				free_lists_[idx]->push(cursor + i * block_size);
+				b.push(cursor + i * block_size);
 			}
 		}
 
 		void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-			if (bytes == 0) bytes = 1;
-			if (alignment > max_supported_alignment) {
-				return upstream_->allocate(bytes, alignment);
-			}
-			std::size_t idx = 0, block_size = 0;
-			if (!find_class(bytes, idx, block_size)) {
-				return upstream_->allocate(bytes, alignment);
-			}
-			if (void* p = try_pop(idx)) return p;
-			refill(idx);
-			if (void* p = try_pop(idx)) return p;
-			return upstream_->allocate(bytes, alignment);
+			return allocate_fast(bytes, alignment);
 		}
 
 		void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
-			if (p == nullptr) return;
-			if (alignment > max_supported_alignment) {
-				upstream_->deallocate(p, bytes, alignment);
-				return;
-			}
-			std::size_t idx = 0, block_size = 0;
-			if (!find_class(bytes, idx, block_size)) {
-				upstream_->deallocate(p, bytes, alignment);
-				return;
-			}
-			free_lists_[idx]->push(p);
+			deallocate_fast(p, bytes, alignment);
 		}
 
-		std::unique_ptr<free_list> free_lists_[num_classes];
+		std::atomic<bucket*> buckets_[num_classes]{};
 		mpmc_queue<allocated_chunk> chunks_;
 		std::pmr::memory_resource* upstream_;
 	};
 
-	// @brief 获取进程级默认 mpmc 内存池资源。
-	inline std::pmr::memory_resource* get_mpmc_default_resource() {
+	// @brief 获取进程级默认 mpmc 内存池实例（支持非虚快路径）。
+	export inline mpmc_pool_resource& default_mpmc_pool_resource() {
 		static mpmc_pool_resource res;
-		return &res;
+		return res;
 	}
 
-}
+	// @brief 获取进程级默认 mpmc 内存池资源。
+	inline std::pmr::memory_resource* get_mpmc_default_resource() {
+		return &default_mpmc_pool_resource();
+	}
+
+	// @brief 16 字节 DCAS 分片引用槽通用常量。
+	inline constexpr std::int64_t kSplitRefClosed = std::int64_t(1) << 56;
+	inline constexpr std::uint64_t kSplitRefMaxExternal = std::uint64_t(1) << 48;
+
+	// @brief 通用 16 字节 DCAS 分片引用槽：支持自定义节点与析构器，归零即就地销毁。
+	// Node 须包含 `std::atomic<std::int64_t> state{ 0 };`。
+	export template <typename Node, typename Deleter = std::default_delete<Node>>
+	class split_ptr_slot {
+	public:
+		struct alignas(16) ref_word {
+			Node* ptr = nullptr;
+			std::uint64_t external = 0;
+		};
+		static_assert(sizeof(ref_word) == 16 && alignof(ref_word) == 16);
+
+		split_ptr_slot() noexcept = default;
+		split_ptr_slot(const split_ptr_slot&) = delete;
+		split_ptr_slot& operator=(const split_ptr_slot&) = delete;
+		~split_ptr_slot() noexcept { reset(); }
+
+		[[nodiscard]] Node* raw() const noexcept {
+			return slot_.load(std::memory_order_acquire).ptr;
+		}
+
+		// 单 DCAS 认领引用；仅在外部计数达 2^48 时退回转移至节点 state 防溢出。
+		[[nodiscard]] Node* acquire() const noexcept {
+			ref_word cur = slot_.load(std::memory_order_acquire);
+			for (;;) {
+				if (cur.ptr == nullptr) return nullptr;
+				ref_word next{ cur.ptr, cur.external + 1 };
+				if (slot_.compare_exchange_weak(
+					cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					if (next.external >= kSplitRefMaxExternal) [[unlikely]] {
+						Node* const node = next.ptr;
+						node->state.fetch_add(1, std::memory_order_acq_rel);
+						ref_word snap = slot_.load(std::memory_order_acquire);
+						for (;;) {
+							if (snap.ptr == node && snap.external > 0) {
+								if (slot_.compare_exchange_weak(
+									snap, ref_word{ node, snap.external - 1 },
+									std::memory_order_acq_rel, std::memory_order_relaxed)) {
+									break;
+								}
+								continue;
+							}
+							release(node);
+							break;
+						}
+						return node;
+					}
+					return next.ptr;
+				}
+			}
+		}
+
+		// 单原子递减释放；最后一个引用归零时立即就地删除节点。
+		static void release(Node* node) noexcept {
+			if (node == nullptr) return;
+			const std::int64_t after = node->state.fetch_sub(1, std::memory_order_acq_rel) - 1;
+			if (after == kSplitRefClosed) {
+				Deleter{}(node);
+			}
+		}
+
+		// 单次 DCAS 交换槽位指针并清空外部计数，返回旧字供调用方合并结算。
+		[[nodiscard]] ref_word exchange_raw(Node* next) noexcept {
+			ref_word expected = slot_.load(std::memory_order_acquire);
+			const ref_word desired{ next, 0 };
+			while (!slot_.compare_exchange_weak(
+				expected, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+			return expected;
+		}
+
+		// 结算被换下的旧槽位字；无外部与内部引用时走零 RMW 直接回收快路径。
+		static void retire_word(ref_word old) noexcept {
+			if (old.ptr == nullptr) return;
+			if (old.external == 0 && old.ptr->state.load(std::memory_order_acquire) == 0) {
+				Deleter{}(old.ptr);
+				return;
+			}
+			const std::int64_t delta = static_cast<std::int64_t>(old.external) + kSplitRefClosed;
+			const std::int64_t after = old.ptr->state.fetch_add(delta, std::memory_order_acq_rel) + delta;
+			if (after == kSplitRefClosed) {
+				Deleter{}(old.ptr);
+			}
+		}
+
+		void publish(Node* next) noexcept {
+			retire_word(exchange_raw(next));
+		}
+
+		void reset() noexcept { publish(nullptr); }
+
+	private:
+		mutable atomic16<ref_word> slot_{};
+	};
+
+	// @brief split_ref_slot 节点：值与内部引用计数同块分配。
+	export template <typename T>
+	struct split_ref_node {
+		T value;
+		std::atomic<std::int64_t> state{ 0 };
+
+		template <typename... Args>
+		explicit split_ref_node(std::int64_t initial_state, Args&&... args)
+			: value(std::forward<Args>(args)...), state(initial_state) {}
+	};
+
+	// @brief 节点池化回收器：立即析构并归还至进程级无锁内存池。
+	export template <typename T>
+	struct split_ref_node_deleter {
+		void operator()(split_ref_node<T>* node) const noexcept {
+			if (node == nullptr) return;
+			node->~split_ref_node<T>();
+			default_mpmc_pool_resource().deallocate_fast(
+				node, sizeof(split_ref_node<T>), alignof(split_ref_node<T>));
+		}
+	};
+
+	// @brief 不可变快照零拷贝租约：析构立即递减计数并在归零时就地销毁。
+	export template <typename T>
+	class split_ref_lease {
+		using node_t = split_ref_node<T>;
+		using slot_impl_t = split_ptr_slot<node_t, split_ref_node_deleter<T>>;
+		node_t* node_{ nullptr };
+
+		template <typename>
+		friend class split_ref_slot;
+
+		explicit split_ref_lease(node_t* n) noexcept : node_(n) {}
+
+	public:
+		split_ref_lease() noexcept = default;
+		split_ref_lease(const split_ref_lease&) = delete;
+		split_ref_lease& operator=(const split_ref_lease&) = delete;
+
+		split_ref_lease(split_ref_lease&& other) noexcept
+			: node_(std::exchange(other.node_, nullptr)) {}
+
+		split_ref_lease& operator=(split_ref_lease&& other) noexcept {
+			if (this != &other) {
+				reset();
+				node_ = std::exchange(other.node_, nullptr);
+			}
+			return *this;
+		}
+
+		~split_ref_lease() noexcept { reset(); }
+
+		void reset() noexcept {
+			if (node_t* n = std::exchange(node_, nullptr)) {
+				slot_impl_t::release(n);
+			}
+		}
+
+		// @brief 克隆一份共享租约（仅单次 relaxed 自增，零 DCAS）。
+		[[nodiscard]] split_ref_lease clone() const noexcept {
+			if (node_ == nullptr) return {};
+			node_->state.fetch_add(1, std::memory_order_relaxed);
+			return split_ref_lease(node_);
+		}
+
+		[[nodiscard]] bool valid() const noexcept { return node_ != nullptr; }
+		[[nodiscard]] bool Valid() const noexcept { return node_ != nullptr; }
+		explicit operator bool() const noexcept { return node_ != nullptr; }
+		[[nodiscard]] const T& value() const noexcept { return node_->value; }
+		[[nodiscard]] const T& Value() const noexcept { return node_->value; }
+		[[nodiscard]] const T& operator*() const noexcept { return node_->value; }
+		[[nodiscard]] const T* operator->() const noexcept { return &node_->value; }
+	};
+
+	// @brief 基于 16 字节 DCAS 的不可变值快照槽：单次 DCAS 认领、池化分配、归零就地析构。
+	export template <typename T>
+	class split_ref_slot {
+		using node_t = split_ref_node<T>;
+		using deleter_t = split_ref_node_deleter<T>;
+		using slot_impl_t = split_ptr_slot<node_t, deleter_t>;
+		slot_impl_t slot_;
+
+		template <typename... Args>
+		static node_t* make_node(std::int64_t initial_state, Args&&... args) {
+			auto& pool = default_mpmc_pool_resource();
+			void* raw = pool.allocate_fast(sizeof(node_t), alignof(node_t));
+			try {
+				return ::new (raw) node_t(initial_state, std::forward<Args>(args)...);
+			} catch (...) {
+				pool.deallocate_fast(raw, sizeof(node_t), alignof(node_t));
+				throw;
+			}
+		}
+
+	public:
+		using lease_type = split_ref_lease<T>;
+		using Lease = lease_type;
+
+		split_ref_slot() noexcept = default;
+		split_ref_slot(const split_ref_slot&) = delete;
+		split_ref_slot& operator=(const split_ref_slot&) = delete;
+
+		template <typename... Args>
+		void emplace(Args&&... args) {
+			slot_.publish(make_node(0, std::forward<Args>(args)...));
+		}
+
+		void store(const T& value) { emplace(value); }
+		void store(T&& value) { emplace(std::move(value)); }
+		void Store(const T& value) { emplace(value); }
+		void Store(T&& value) { emplace(std::move(value)); }
+
+		// 发布新节点同时返回一份已持有的初始租约（写者免一次额外拷贝与 DCAS）。
+		template <typename... Args>
+		[[nodiscard]] lease_type publish_with_lease(Args&&... args) {
+			auto* node = make_node(1, std::forward<Args>(args)...);
+			slot_.publish(node);
+			return lease_type(node);
+		}
+
+		// 单次合并替换：新节点同步发布给槽位与调用方租约，旧节点无并发读者时零 RMW 就地回收。
+		template <typename... Args>
+		void publish_replace(lease_type& held, Args&&... args) {
+			auto* next = make_node(1, std::forward<Args>(args)...);
+			const auto old = slot_.exchange_raw(next);
+			node_t* prev_held = std::exchange(held.node_, next);
+			if (old.ptr == prev_held && old.ptr != nullptr) {
+				if (old.external == 0 && old.ptr->state.load(std::memory_order_acquire) == 1) {
+					deleter_t{}(old.ptr);
+					return;
+				}
+				const std::int64_t delta = static_cast<std::int64_t>(old.external) - 1 + kSplitRefClosed;
+				const std::int64_t after = old.ptr->state.fetch_add(delta, std::memory_order_acq_rel) + delta;
+				if (after == kSplitRefClosed) {
+					deleter_t{}(old.ptr);
+				}
+				return;
+			}
+			slot_impl_t::retire_word(old);
+			if (prev_held != nullptr) {
+				slot_impl_t::release(prev_held);
+			}
+		}
+
+		[[nodiscard]] lease_type take() const noexcept {
+			return lease_type(slot_.acquire());
+		}
+		[[nodiscard]] lease_type Take() const noexcept { return take(); }
+
+		[[nodiscard]] bool load(T& out) const {
+			lease_type l = take();
+			if (!l) return false;
+			out = *l;
+			return true;
+		}
+		[[nodiscard]] bool Load(T& out) const { return load(out); }
+
+		[[nodiscard]] T copy() const {
+			lease_type l = take();
+			return l ? *l : T{};
+		}
+		[[nodiscard]] T Copy() const { return copy(); }
+
+		void reset() noexcept { slot_.reset(); }
+		void Reset() noexcept { slot_.reset(); }
+	};
+
+	// @brief 基于 std::atomic::wait 的三态轻量互斥锁：无争用纯用户态零内核调用。
+	export class atomic_lock {
+		static constexpr std::uint32_t kUnlocked = 0;
+		static constexpr std::uint32_t kLocked = 1;
+		static constexpr std::uint32_t kContended = 2;
+		std::atomic<std::uint32_t> state_{ kUnlocked };
+
+	public:
+		// @brief 加锁。
+		void lock() noexcept {
+			std::uint32_t expected = kUnlocked;
+			if (state_.compare_exchange_strong(expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed)) {
+				return;
+			}
+			for (;;) {
+				if (expected == kContended || state_.compare_exchange_strong(expected, kContended, std::memory_order_relaxed, std::memory_order_relaxed)) {
+					state_.wait(kContended, std::memory_order_acquire);
+				}
+				expected = kUnlocked;
+				if (state_.compare_exchange_strong(expected, kContended, std::memory_order_acquire, std::memory_order_relaxed)) {
+					return;
+				}
+			}
+		}
+
+		// @brief 解锁。
+		void unlock() noexcept {
+			if (state_.exchange(kUnlocked, std::memory_order_release) == kContended) {
+				state_.notify_one();
+			}
+		}
+	};
+
+} // namespace common
 
 namespace Test {
 namespace primitives {
@@ -1157,8 +1380,8 @@ void test_queue_backend_and_stats() {
 void test_queue_fifo_lifo() {
 	common::mpmc_queue<int> q;
 	aver::verify(q.empty() && q.size() == 0, "新队列为空");
-	aver::verify(q.pop() == nullptr, "空队列 pop 返回 nullptr");
-	aver::verify(q.pop_tail() == nullptr, "空队列 pop_tail 返回 nullptr");
+	aver::verify(!q.pop(), "空队列 pop 返回空");
+	aver::verify(!q.pop_tail(), "空队列 pop_tail 返回空");
 
 	q.push(1);
 	q.push(2);
@@ -1172,7 +1395,7 @@ void test_queue_fifo_lifo() {
 	auto middle = q.pop();
 	aver::verify(middle && *middle == 2, "剩余元素 2 由 pop 推出");
 	aver::verify(q.empty(), "推出全部元素后队列为空");
-	aver::verify(q.pop() == nullptr, "再次 pop 返回 nullptr");
+	aver::verify(!q.pop(), "再次 pop 返回空");
 }
 
 // @brief 移动语义与仅移动类型入队。
@@ -1413,7 +1636,7 @@ void test_queue_pop_tail_lifo_order() {
 		auto item = q.pop_tail();
 		aver::verify(item && *item == expect, "pop_tail 呈 LIFO 顺序");
 	}
-	aver::verify(q.empty() && q.pop_tail() == nullptr, "全部窃取后队列为空");
+	aver::verify(q.empty() && !q.pop_tail(), "全部窃取后队列为空");
 }
 
 // @brief PMR 内存池：分配/回收复用、对齐回退、大块回退与释放。
@@ -1464,6 +1687,85 @@ void test_pool_default_resource() {
 	resource->deallocate(p, 48, 16);
 }
 
+// @brief split_ref_slot：DCAS 租约保活、publish_replace、clone、就地即时析构与并发读写。
+void test_split_ref_slot() {
+	std::weak_ptr<int> weak;
+	common::split_ref_lease<std::shared_ptr<int>> lease;
+	{
+		common::split_ref_slot<std::shared_ptr<int>> slot;
+		auto p = std::make_shared<int>(99);
+		weak = p;
+		slot.store(std::move(p));
+		lease = slot.take();
+		aver::verify(lease && **lease == 99, "租约可读");
+		auto cloned = lease.clone();
+		aver::verify(cloned && **cloned == 99, "clone 共享同一节点");
+		slot.store(std::make_shared<int>(123));
+		aver::verify(!weak.expired(), "旧租约保活旧节点");
+		cloned.reset();
+		aver::verify(!weak.expired(), "仍持原租约时旧节点存活");
+	}
+	aver::verify(!weak.expired(), "槽析构后旧租约仍保活");
+	lease.reset();
+	aver::verify(weak.expired(), "最后租约释放后旧节点立即析构");
+
+	// publish_replace 单次合并替换并即时回收旧节点。
+	common::split_ref_slot<std::shared_ptr<int>> rslot;
+	std::weak_ptr<int> rw1;
+	auto held = rslot.publish_with_lease(std::make_shared<int>(10));
+	rw1 = *held;
+	auto reader = rslot.take();
+	rslot.publish_replace(held, std::make_shared<int>(20));
+	aver::verify(**held == 20 && !rw1.expired(), "读租约保活被替换旧节点");
+	reader.reset();
+	aver::verify(rw1.expired(), "读租约释放后被替换旧节点立即析构");
+
+	// 并发读写压力：无 UAF 与计数错乱。
+	common::split_ref_slot<int> cslot;
+	cslot.store(0);
+	std::atomic<bool> stop{ false };
+	std::thread writer([&] {
+		for (int i = 1; i <= 5000; ++i) cslot.store(i);
+		stop.store(true, std::memory_order_release);
+	});
+	std::vector<std::thread> readers;
+	for (int r = 0; r < 3; ++r) {
+		readers.emplace_back([&] {
+			int last = -1;
+			while (!stop.load(std::memory_order_acquire)) {
+				auto l = cslot.take();
+				if (l) {
+					aver::verify(*l >= last, "并发租约值单调不退化");
+					last = *l;
+				}
+			}
+		});
+	}
+	writer.join();
+	for (auto& th : readers) th.join();
+	aver::verify(cslot.copy() == 5000, "并发读写结束后终值准确");
+}
+
+// @brief atomic_lock：无争用加解锁与多线程竞争互斥正确性。
+void test_atomic_lock() {
+	common::atomic_lock lock;
+	{
+		std::lock_guard<common::atomic_lock> guard(lock);
+	}
+	int shared = 0;
+	std::vector<std::thread> ths;
+	for (int t = 0; t < 4; ++t) {
+		ths.emplace_back([&] {
+			for (int i = 0; i < 5000; ++i) {
+				std::lock_guard<common::atomic_lock> guard(lock);
+				++shared;
+			}
+		});
+	}
+	for (auto& th : ths) th.join();
+	aver::verify(shared == 20000, "atomic_lock 4 线程互斥计数精确");
+}
+
 // @brief primitives 模块自测入口。
 export void run() {
 	reset_hooks();
@@ -1476,6 +1778,8 @@ export void run() {
 	test_queue_pop_tail_lifo_order();
 	test_pool_resource_basic();
 	test_pool_default_resource();
+	test_split_ref_slot();
+	test_atomic_lock();
 	test_queue_multithread_stress();
 	test_queue_produce_consume_concurrent();
 	test_queue_produce_consume_pop_tail();

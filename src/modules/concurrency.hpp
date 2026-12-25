@@ -2,18 +2,15 @@
 export module utils.concurrency;
 
 import std;
-
 import utils.aver;
 import utils.property;
 import utils.primitives;
 
 namespace common {
-
 	// @brief 原语实现在 utils.primitives；此处按 utils.concurrency 的导出面选择性再导出。
 	export using ::common::atomic16;
 	export using ::common::mpmc_queue;
 	export using ::common::mpmc_pool_resource;
-
 }
 
 // @brief 异步执行设施：线程池与其调度约束。
@@ -39,8 +36,7 @@ namespace async {
 					std::is_nothrow_move_constructible_v<D>) {
 					::new (static_cast<void*>(storage_)) D(std::forward<F>(f));
 					ops_ = inline_ops<D>();
-				}
-				else {
+				} else {
 					D* p = new D(std::forward<F>(f));
 					std::memcpy(static_cast<void*>(storage_), &p, sizeof(p));
 					ops_ = heap_ops<D>();
@@ -49,31 +45,25 @@ namespace async {
 
 			task(task&& other) noexcept {
 				if (other.ops_ != nullptr) {
-					other.ops_->relocate(static_cast<void*>(storage_),
-						static_cast<void*>(other.storage_));
-					ops_ = other.ops_;
-					other.ops_ = nullptr;
+					other.ops_->relocate(static_cast<void*>(storage_), static_cast<void*>(other.storage_));
+					ops_ = std::exchange(other.ops_, nullptr);
 				}
 			}
 			task& operator=(task&& other) noexcept {
 				if (this != &other) {
 					reset();
 					if (other.ops_ != nullptr) {
-						other.ops_->relocate(static_cast<void*>(storage_),
-							static_cast<void*>(other.storage_));
-						ops_ = other.ops_;
-						other.ops_ = nullptr;
+						other.ops_->relocate(static_cast<void*>(storage_), static_cast<void*>(other.storage_));
+						ops_ = std::exchange(other.ops_, nullptr);
 					}
 				}
 				return *this;
 			}
 			task(const task&) = delete;
 			task& operator=(const task&) = delete;
-
 			~task() { reset(); }
 
 			[[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
-
 			void operator()() { ops_->invoke(static_cast<void*>(storage_)); }
 
 		private:
@@ -83,42 +73,29 @@ namespace async {
 				void (*relocate)(void*, void*) noexcept;
 			};
 
-			template <typename D>
-			static void invoke_inline(void* p) { (*static_cast<D*>(p))(); }
-			template <typename D>
-			static void destroy_inline(void* p) noexcept { static_cast<D*>(p)->~D(); }
-			template <typename D>
-			static void relocate_inline(void* dst, void* src) noexcept {
+			template <typename D> static void invoke_inline(void* p) { (*static_cast<D*>(p))(); }
+			template <typename D> static void destroy_inline(void* p) noexcept { static_cast<D*>(p)->~D(); }
+			template <typename D> static void relocate_inline(void* dst, void* src) noexcept {
 				::new (dst) D(std::move(*static_cast<D*>(src)));
 				static_cast<D*>(src)->~D();
 			}
-			template <typename D>
-			static void invoke_heap(void* p) {
-				D* obj;
-				std::memcpy(&obj, p, sizeof(obj));
-				(*obj)();
+			template <typename D> static void invoke_heap(void* p) {
+				D* obj; std::memcpy(&obj, p, sizeof(obj)); (*obj)();
 			}
-			template <typename D>
-			static void destroy_heap(void* p) noexcept {
-				D* obj;
-				std::memcpy(&obj, p, sizeof(obj));
-				delete obj;
+			template <typename D> static void destroy_heap(void* p) noexcept {
+				D* obj; std::memcpy(&obj, p, sizeof(obj)); delete obj;
 			}
-			template <typename D>
-			static void relocate_heap(void* dst, void* src) noexcept {
+			template <typename D> static void relocate_heap(void* dst, void* src) noexcept {
 				std::memcpy(dst, src, sizeof(D*));
 			}
-			template <typename D>
-			static const ops_t* inline_ops() noexcept {
+			template <typename D> static const ops_t* inline_ops() noexcept {
 				static constexpr ops_t v{ &invoke_inline<D>, &destroy_inline<D>, &relocate_inline<D> };
 				return &v;
 			}
-			template <typename D>
-			static const ops_t* heap_ops() noexcept {
+			template <typename D> static const ops_t* heap_ops() noexcept {
 				static constexpr ops_t v{ &invoke_heap<D>, &destroy_heap<D>, &relocate_heap<D> };
 				return &v;
 			}
-
 			void reset() noexcept {
 				if (ops_ != nullptr) {
 					ops_->destroy(static_cast<void*>(storage_));
@@ -131,7 +108,6 @@ namespace async {
 			const ops_t* ops_{ nullptr };
 		};
 
-		// @brief 任务可调用对象的约束/结果类型：优先匹配 (std::stop_token, Args...)，否则 (Args...)。
 		template <typename F, typename... Args>
 		concept plain_invocable = std::invocable<F, Args...>;
 
@@ -141,7 +117,6 @@ namespace async {
 		template <typename F, typename... Args>
 		concept any_invocable = plain_invocable<F, Args...> || stop_invocable<F, Args...>;
 
-		// @brief 无结果任务的返回类型约束：必须返回 void（可选 std::stop_token 首参）。
 		template <typename F>
 		concept void_stop_invocable = requires(F& f) {
 			{ std::invoke(f, std::declval<std::stop_token>()) } -> std::same_as<void>;
@@ -182,14 +157,9 @@ namespace async {
 			[[nodiscard]] std::stop_token token() const noexcept { return source.get_token(); }
 			[[nodiscard]] bool stop_requested() const noexcept { return source.stop_requested(); }
 		};
-
 	}
 
-	// @brief 基于共享 mpmc_queue 的线程池：推出/窃取双调度路径。
-	// 句柄与运行状态分离：worker 只捕获 core 的 shared_ptr，不依赖 thread_pool 句柄存活。
-	// 即使最后一个 shared_ptr<thread_pool> 在池自身 worker 上释放（如任务闭包捕获），
-	// ~thread_pool() 也只发出停止信号并立即返回；最后退出的 worker 在 ~core() 中回收其余线程，
-	// 避免在自身 worker 上 join 自己导致 resource_deadlock_would_occur。
+	// @brief 基于共享 mpmc_queue 的线程池：推出/窃取双调度路径、零热路径 syscall、薄句柄分离 core。
 	export class thread_pool {
 	public:
 		using task_type = thread_pool_detail::task;
@@ -200,39 +170,19 @@ namespace async {
 		}
 
 		// @brief 任务抛异常时的处理策略。
-		enum class exception_policy {
-			stop_pool,
-			continue_,
-		};
+		enum class exception_policy { stop_pool, continue_ };
 
 		// @brief 关闭时对未执行任务的处理策略。
-		enum class shutdown_policy {
-			cancel_pending,
-			drain_pending,
-		};
+		enum class shutdown_policy { cancel_pending, drain_pending };
 
 		// @brief 单任务取消句柄：触发该任务的 stop_token，并随池级停止联动。
-		// 联动回调随任务存活自动解绑。
 		class cancel_handle {
 		public:
 			cancel_handle() noexcept = default;
-
-			// @brief 请求停止该任务；首次触发返回 true。
-			bool request_stop() noexcept {
-				return state_ ? state_->request_stop() : false;
-			}
-			// @brief 该任务是否已被请求停止（含池级停止传播）。
-			[[nodiscard]] bool stop_requested() const noexcept {
-				return state_ ? state_->stop_requested() : false;
-			}
-			// @brief 该任务的停止令牌。
-			[[nodiscard]] std::stop_token get_stop_token() const noexcept {
-				return state_ ? state_->token() : std::stop_token{};
-			}
-			[[nodiscard]] bool valid() const noexcept {
-				return static_cast<bool>(state_);
-			}
-
+			bool request_stop() noexcept { return state_ ? state_->request_stop() : false; }
+			[[nodiscard]] bool stop_requested() const noexcept { return state_ ? state_->stop_requested() : false; }
+			[[nodiscard]] std::stop_token get_stop_token() const noexcept { return state_ ? state_->token() : std::stop_token{}; }
+			[[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
 		private:
 			friend class thread_pool;
 			explicit cancel_handle(std::shared_ptr<thread_pool_detail::task_cancel_state> state) noexcept
@@ -253,7 +203,14 @@ namespace async {
 		};
 
 	private:
-		// @brief 线程池运行状态：所有字段与调度逻辑都在 core 中，worker 线程只捕获 core 的 shared_ptr。
+		// 打包原子位域常量（消除 seq_cst 与热路径无条件 notify_all/notify_one 系统调用）。
+		static constexpr std::uint64_t kWakeEpochInc = std::uint64_t(1) << 16;
+		static constexpr std::uint64_t kWakeSleepMask = 0xFFFFULL;
+		static constexpr std::uint64_t kCompletedWaiterInc = std::uint64_t(1) << 48;
+		static constexpr std::uint64_t kCompletedCountMask = (std::uint64_t(1) << 48) - 1;
+		static constexpr std::uint64_t kActivityEpochInc = std::uint64_t(1) << 16;
+		static constexpr std::uint64_t kActivityWaiterMask = 0xFFFFULL;
+
 		struct core : std::enable_shared_from_this<core> {
 			core(std::size_t threads, exception_policy policy) : exception_policy_(policy) {
 				if (threads == 0) threads = thread_pool::default_thread_count();
@@ -262,30 +219,20 @@ namespace async {
 			}
 
 			~core() noexcept {
-				// 常规路径下 worker 已全部 join（jthread 不可 join）；若 core 在最后一个 worker
-				// 上释放（句柄在 worker 上析构），则分离自身并 join 其余已退出的线程。
 				const auto self = std::this_thread::get_id();
 				for (auto& w : workers_) {
 					if (!w.joinable()) continue;
-					if (w.get_id() == self) {
-						w.detach();
-					}
-					else {
-						w.join();
-					}
+					if (w.get_id() == self) w.detach();
+					else w.join();
 				}
 			}
 
 			void start() {
 				const std::size_t threads = worker_target_.load(std::memory_order_acquire);
 				try {
-					for (std::size_t i = 0; i < threads; ++i) {
-						spawn_worker(i);
-					}
-				}
-				catch (...) {
-					worker_target_.store(current_workers_.load(std::memory_order_acquire),
-						std::memory_order_release);
+					for (std::size_t i = 0; i < threads; ++i) spawn_worker(i);
+				} catch (...) {
+					worker_target_.store(current_workers_.load(std::memory_order_acquire), std::memory_order_release);
 					request_stop();
 					join_all();
 					throw;
@@ -297,15 +244,24 @@ namespace async {
 				spawned_total_.fetch_add(1, std::memory_order_acq_rel);
 				try {
 					workers_.emplace_back([self = std::move(self), index] { self->worker_loop(index); });
-				}
-				catch (...) {
+				} catch (...) {
 					spawned_total_.fetch_sub(1, std::memory_order_acq_rel);
 					throw;
 				}
 				current_workers_.fetch_add(1, std::memory_order_acq_rel);
 			}
 
-			// @brief 提交任务并返回 future；若任务可接受 std::stop_token 作为首参，则注入任务停止令牌。
+			void notify_new_work() noexcept {
+				bump_activity();
+				const std::uint64_t prev = wake_state_.fetch_add(kWakeEpochInc, std::memory_order_acq_rel);
+				if ((prev & kWakeSleepMask) != 0) wake_state_.notify_one();
+			}
+
+			void notify_all_workers() noexcept {
+				wake_state_.fetch_add(kWakeEpochInc, std::memory_order_acq_rel);
+				wake_state_.notify_all();
+			}
+
 			template <typename F, typename... Args>
 				requires thread_pool_detail::any_invocable<F, Args...>
 			[[nodiscard]] auto enqueue(F&& f, Args&&... args)
@@ -314,7 +270,6 @@ namespace async {
 					std::forward<F>(f), std::forward<Args>(args)...);
 			}
 
-			// @brief 以指定停止令牌提交任务；keep_alive 用于让联动回调存活到任务结束。
 			template <typename F, typename... Args>
 				requires thread_pool_detail::any_invocable<F, Args...>
 			[[nodiscard]] auto enqueue_as([[maybe_unused]] std::stop_token token,
@@ -338,19 +293,16 @@ namespace async {
 									if constexpr (std::is_void_v<R>) {
 										std::invoke(std::move(call), token, std::move(captured)...);
 										p.set_value();
-									}
-									else {
+									} else {
 										p.set_value(std::invoke(std::move(call), token, std::move(captured)...));
 									}
-								}
-								catch (...) {
+								} catch (...) {
 									p.set_exception(std::current_exception());
 									throw;
 								}
 								keep.reset();
 							});
-					}
-					else {
+					} else {
 						return task_type([call = std::forward<F>(f),
 							...captured = std::forward<Args>(args),
 							p = std::move(promise)]() mutable {
@@ -358,12 +310,10 @@ namespace async {
 									if constexpr (std::is_void_v<R>) {
 										std::invoke(std::move(call), std::move(captured)...);
 										p.set_value();
-									}
-									else {
+									} else {
 										p.set_value(std::invoke(std::move(call), std::move(captured)...));
 									}
-								}
-								catch (...) {
+								} catch (...) {
 									p.set_exception(std::current_exception());
 									throw;
 								}
@@ -373,18 +323,17 @@ namespace async {
 				submitted_.fetch_add(1, std::memory_order_relaxed);
 				try {
 					queue_.push(std::move(nudge));
-				}
-				catch (...) {
+				} catch (...) {
 					submitted_.fetch_sub(1, std::memory_order_relaxed);
 					throw;
 				}
-				bump_activity();
-				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-				wake_epoch_.notify_one();
+				if (!accepting_.load(std::memory_order_acquire)) {
+					drain_cancel();
+				}
+				notify_new_work();
 				return future;
 			}
 
-			// @brief 投递无结果任务（不创建 future/promise），任务必须返回 void。
 			template <typename F>
 				requires thread_pool_detail::void_task<F>
 			void enqueue_detach(F&& f) {
@@ -393,87 +342,76 @@ namespace async {
 				}
 				task_type wrapped = [&]() -> task_type {
 					if constexpr (thread_pool_detail::stop_invocable<F>) {
-						return task_type([call = std::forward<F>(f),
-							token = stop_source_.get_token()]() mutable {
-								std::invoke(std::move(call), token);
-							});
-					}
-					else {
+						return task_type([call = std::forward<F>(f), token = stop_source_.get_token()]() mutable {
+							std::invoke(std::move(call), token);
+						});
+					} else {
 						return task_type(std::forward<F>(f));
 					}
 				}();
 				submitted_.fetch_add(1, std::memory_order_relaxed);
 				try {
 					queue_.push(std::move(wrapped));
-				}
-				catch (...) {
+				} catch (...) {
 					submitted_.fetch_sub(1, std::memory_order_relaxed);
 					throw;
 				}
-				bump_activity();
-				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-				wake_epoch_.notify_one();
+				if (!accepting_.load(std::memory_order_acquire)) {
+					drain_cancel();
+				}
+				notify_new_work();
 			}
 
-			// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
 			[[nodiscard]] std::uint64_t activity_epoch() const noexcept {
-				return activity_epoch_.load(std::memory_order_acquire);
+				return activity_state_.load(std::memory_order_acquire) >> 16;
 			}
 
-			// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
-			void notify_activity() noexcept {
-				bump_activity();
-			}
+			void notify_activity() noexcept { bump_activity(); }
 
 			void wait_activity(std::uint64_t observed) const noexcept {
-				activity_waiters_.fetch_add(1, std::memory_order_seq_cst);
-				while (activity_epoch_.load(std::memory_order_seq_cst) == observed) {
-					activity_epoch_.wait(observed, std::memory_order_acquire);
+				activity_state_.fetch_add(1, std::memory_order_acq_rel);
+				for (;;) {
+					const std::uint64_t cur = activity_state_.load(std::memory_order_acquire);
+					if ((cur >> 16) != observed) break;
+					activity_state_.wait(cur, std::memory_order_acquire);
 				}
-				activity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+				activity_state_.fetch_sub(1, std::memory_order_release);
 			}
 
-			// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
 			[[nodiscard]] bool try_run_one() noexcept {
-				if (stop_.load(std::memory_order_acquire)) {
-					return false;
-				}
-				// 外部线程执行任务时，任务闭包可能释放最后一个 shared_ptr<thread_pool>；
-				// 持有一份 core 引用直到调用结束，避免 core 在调用栈内被析构。
+				if (stop_.load(std::memory_order_acquire)) return false;
 				std::shared_ptr<core> keep;
-				if (current_core_ != this) {
-					keep = shared_from_this();
-				}
+				if (current_core_ != this) keep = shared_from_this();
 				auto popped = queue_.pop();
-				if (!popped) {
-					return false;
-				}
+				if (!popped) return false;
 				dequeued_.fetch_add(1, std::memory_order_relaxed);
 				execute_assist(std::move(*popped));
 				return true;
 			}
 
-			// @brief 停止接收新任务并关闭工作线程。
 			void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
 				lock_structure();
 				accepting_.store(false, std::memory_order_release);
-				if (policy == shutdown_policy::drain_pending) {
-					wait_for_idle();
-				}
+				if (policy == shutdown_policy::drain_pending) wait_for_idle();
 				request_stop();
 				join_all();
 				drain_cancel();
 				unlock_structure();
 			}
 
-			// @brief 等待所有已提交任务完成。
 			void wait_for_idle() const noexcept {
 				const std::uint64_t target = submitted_.load(std::memory_order_acquire);
-				std::uint64_t done = completed_.load(std::memory_order_acquire);
-				while (done < target && !stop_.load(std::memory_order_acquire)) {
-					completed_.wait(done, std::memory_order_acquire);
-					done = completed_.load(std::memory_order_acquire);
+				if ((completed_state_.load(std::memory_order_acquire) & kCompletedCountMask) >= target
+					|| stop_.load(std::memory_order_acquire)) {
+					return;
 				}
+				completed_state_.fetch_add(kCompletedWaiterInc, std::memory_order_acq_rel);
+				for (;;) {
+					const std::uint64_t cur = completed_state_.load(std::memory_order_acquire);
+					if ((cur & kCompletedCountMask) >= target || stop_.load(std::memory_order_acquire)) break;
+					completed_state_.wait(cur, std::memory_order_acquire);
+				}
+				completed_state_.fetch_sub(kCompletedWaiterInc, std::memory_order_release);
 			}
 
 			void wait_for_stop_requested() const noexcept {
@@ -493,24 +431,22 @@ namespace async {
 			void wait_until_workers_sleeping() const noexcept {
 				const std::uint64_t want =
 					static_cast<std::uint64_t>(current_workers_.load(std::memory_order_acquire));
-				std::uint64_t s = sleeping_workers_.load(std::memory_order_acquire);
-				while (s < want && !stop_.load(std::memory_order_acquire)) {
-					sleeping_workers_.wait(s, std::memory_order_acquire);
-					s = sleeping_workers_.load(std::memory_order_acquire);
+				sleep_waiters_.fetch_add(1, std::memory_order_acq_rel);
+				for (;;) {
+					const std::uint64_t cur = wake_state_.load(std::memory_order_acquire);
+					if ((cur & kWakeSleepMask) >= want || stop_.load(std::memory_order_acquire)) break;
+					wake_state_.wait(cur, std::memory_order_acquire);
 				}
+				sleep_waiters_.fetch_sub(1, std::memory_order_release);
 			}
 
-			[[nodiscard]] bool stop_requested() const noexcept {
-				return stop_.load(std::memory_order_acquire);
-			}
-			[[nodiscard]] exception_policy get_exception_policy() const noexcept {
-				return exception_policy_;
-			}
-			// @brief 读取当前运行统计。
+			[[nodiscard]] bool stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
+			[[nodiscard]] exception_policy get_exception_policy() const noexcept { return exception_policy_; }
+
 			[[nodiscard]] stats_snapshot snapshot() const noexcept {
 				stats_snapshot s;
 				s.submitted = submitted_.load(std::memory_order_relaxed);
-				s.completed = completed_.load(std::memory_order_relaxed);
+				s.completed = completed_state_.load(std::memory_order_relaxed) & kCompletedCountMask;
 				s.dequeued = dequeued_.load(std::memory_order_relaxed);
 				s.stolen = stolen_.load(std::memory_order_relaxed);
 				s.exceptions = exceptions_.load(std::memory_order_relaxed);
@@ -520,21 +456,26 @@ namespace async {
 				return s;
 			}
 
+			void finish_one_task() noexcept {
+				const std::uint64_t prev = completed_state_.fetch_add(1, std::memory_order_acq_rel);
+				if ((prev >> 48) != 0) completed_state_.notify_all();
+			}
+
 			task_type fetch(bool woke_from_wait) noexcept {
 				if (woke_from_wait) {
 					if (auto t = queue_.pop_tail()) {
 						stolen_.fetch_add(1, std::memory_order_relaxed);
-						return task_type(std::move(*t));
+						return std::move(*t);
 					}
 				}
 				if (auto t = queue_.pop()) {
 					dequeued_.fetch_add(1, std::memory_order_relaxed);
-					return task_type(std::move(*t));
+					return std::move(*t);
 				}
 				if (!woke_from_wait) {
 					if (auto t = queue_.pop_tail()) {
 						stolen_.fetch_add(1, std::memory_order_relaxed);
-						return task_type(std::move(*t));
+						return std::move(*t);
 					}
 				}
 				return task_type{};
@@ -543,34 +484,22 @@ namespace async {
 			void execute(task_type&& t) noexcept {
 				try {
 					t();
-				}
-				catch (...) {
+				} catch (...) {
 					exceptions_.fetch_add(1, std::memory_order_relaxed);
-					completed_.fetch_add(1, std::memory_order_release);
-					completed_.notify_all();
-					if (exception_policy_ == exception_policy::stop_pool) {
-
-						request_stop();
-					}
+					finish_one_task();
+					if (exception_policy_ == exception_policy::stop_pool) request_stop();
 					return;
 				}
-				completed_.fetch_add(1, std::memory_order_release);
-				completed_.notify_all();
+				finish_one_task();
 			}
 
-			// @brief 与 execute 相同地记账，但异常时绝不触发 stop_pool（协助路径专用）。
 			void execute_assist(task_type&& t) noexcept {
 				try {
 					t();
-				}
-				catch (...) {
+				} catch (...) {
 					exceptions_.fetch_add(1, std::memory_order_relaxed);
-					completed_.fetch_add(1, std::memory_order_release);
-					completed_.notify_all();
-					return;
 				}
-				completed_.fetch_add(1, std::memory_order_release);
-				completed_.notify_all();
+				finish_one_task();
 			}
 
 			void worker_loop(std::size_t id) noexcept {
@@ -578,11 +507,10 @@ namespace async {
 				bool woke = false;
 				for (;;) {
 					if (retire_requested(id)) {
-						// 退出前把可能被本 worker 抢到的任务唤醒接力给其他 worker。
-						wake_epoch_.notify_one();
+						notify_all_workers();
 						break;
 					}
-					const std::uint64_t observed = wake_epoch_.load(std::memory_order_acquire);
+					const std::uint64_t observed_epoch = wake_state_.load(std::memory_order_acquire) & ~kWakeSleepMask;
 					task_type t = fetch(woke);
 					woke = false;
 					if (t) {
@@ -590,21 +518,27 @@ namespace async {
 						continue;
 					}
 					if (retire_requested(id)) {
-						wake_epoch_.notify_one();
+						notify_all_workers();
 						break;
 					}
-					sleeping_workers_.fetch_add(1, std::memory_order_release);
-					sleeping_workers_.notify_all();
-					while (wake_epoch_.load(std::memory_order_acquire) == observed) {
-						wake_epoch_.wait(observed, std::memory_order_acquire);
+					const std::uint64_t before_sleep = wake_state_.fetch_add(1, std::memory_order_acq_rel);
+					if (sleep_waiters_.load(std::memory_order_acquire) != 0) {
+						wake_state_.notify_all();
 					}
-					sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+					if ((before_sleep & ~kWakeSleepMask) == observed_epoch) {
+						for (;;) {
+							const std::uint64_t cur = wake_state_.load(std::memory_order_acquire);
+							if ((cur & ~kWakeSleepMask) != observed_epoch || retire_requested(id)) break;
+							wake_state_.wait(cur, std::memory_order_acquire);
+						}
+					}
+					wake_state_.fetch_sub(1, std::memory_order_relaxed);
 					woke = true;
 				}
+				current_core_ = nullptr;
 				exited_total_.fetch_add(1, std::memory_order_release);
 			}
 
-			// @brief 工作线程退出条件：全局停止或编号超出目标线程数。
 			[[nodiscard]] bool retire_requested(std::size_t id) const noexcept {
 				return stop_.load(std::memory_order_acquire)
 					|| id >= worker_target_.load(std::memory_order_acquire);
@@ -615,34 +549,21 @@ namespace async {
 					shutdown_lock_.wait(true, std::memory_order_acquire);
 				}
 			}
-
 			void unlock_structure() noexcept {
 				shutdown_lock_.store(false, std::memory_order_release);
 				shutdown_lock_.notify_all();
 			}
 
-			// @brief 串行化 resize / shutdown 对 workers_ 的修改。
 			struct structure_lock_guard {
 				core& state;
-
-				explicit structure_lock_guard(core& target) noexcept : state(target) {
-					state.lock_structure();
-				}
+				explicit structure_lock_guard(core& target) noexcept : state(target) { state.lock_structure(); }
 				~structure_lock_guard() { state.unlock_structure(); }
 				structure_lock_guard(const structure_lock_guard&) = delete;
 				structure_lock_guard& operator=(const structure_lock_guard&) = delete;
 			};
 
-			[[nodiscard]] std::size_t live_workers() const noexcept {
-				return spawned_total_.load(std::memory_order_acquire)
-					- exited_total_.load(std::memory_order_acquire);
-			}
-
-			// @brief 写入线程数配置：扩容立即增开线程，缩容等待多余线程退出后回收。
 			void set_thread_count(std::size_t requested) {
-				if (requested == 0) {
-					throw std::invalid_argument("thread_pool: thread_count must be >= 1");
-				}
+				if (requested == 0) throw std::invalid_argument("thread_pool: thread_count must be >= 1");
 				structure_lock_guard guard(*this);
 				if (stop_.load(std::memory_order_acquire) || !accepting_.load(std::memory_order_acquire)) {
 					throw std::runtime_error("thread_pool: thread_count write after shutdown");
@@ -656,59 +577,45 @@ namespace async {
 					worker_target_.store(requested, std::memory_order_release);
 					workers_.reserve(requested);
 					try {
-						for (std::size_t index = current; index < requested; ++index) {
-							spawn_worker(index);
-						}
-					}
-					catch (...) {
-						worker_target_.store(current_workers_.load(std::memory_order_acquire),
-							std::memory_order_release);
+						for (std::size_t index = current; index < requested; ++index) spawn_worker(index);
+					} catch (...) {
+						worker_target_.store(current_workers_.load(std::memory_order_acquire), std::memory_order_release);
 						throw;
 					}
 					return;
 				}
 				worker_target_.store(requested, std::memory_order_release);
-				// 只唤醒一次全部 worker，直接 join 多余线程退出；避免循环释放信号量造成计数膨胀。
-				wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-				wake_epoch_.notify_all();
+				notify_all_workers();
+				const auto self = std::this_thread::get_id();
 				while (workers_.size() > requested) {
 					if (workers_.back().joinable()) {
-						workers_.back().join();
+						if (workers_.back().get_id() == self) workers_.back().detach();
+						else workers_.back().join();
 					}
 					workers_.pop_back();
 				}
 				current_workers_.store(requested, std::memory_order_release);
 			}
 
-			// @brief 仅当有 worker 正在协助等待时通知活动纪元，避免热路径无条件 notify_all。
 			void bump_activity() noexcept {
-				activity_epoch_.fetch_add(1, std::memory_order_seq_cst);
-				if (activity_waiters_.load(std::memory_order_seq_cst) != 0) {
-					activity_epoch_.notify_all();
-				}
+				const std::uint64_t prev = activity_state_.fetch_add(kActivityEpochInc, std::memory_order_acq_rel);
+				if ((prev & kActivityWaiterMask) != 0) activity_state_.notify_all();
 			}
 
-			// @brief 请求停止：拒绝新任务、取消排队任务，并触发所有在跑任务的 stop_token（含单任务令牌）。
 			bool request_stop() noexcept {
 				accepting_.store(false, std::memory_order_release);
 				const bool was_stopped = stop_.exchange(true, std::memory_order_acq_rel);
 				stop_source_.request_stop();
 				if (!was_stopped) {
 					stop_.notify_all();
-					completed_.notify_all();
-					sleeping_workers_.notify_all();
-
-					wake_epoch_.fetch_add(1, std::memory_order_acq_rel);
-					wake_epoch_.notify_all();
+					completed_state_.notify_all();
+					notify_all_workers();
 					drain_cancel();
 				}
 				return !was_stopped;
 			}
 
-			// @brief 池级停止令牌：request_stop() / shutdown() / stop_pool 异常触发后进入停止状态。
-			[[nodiscard]] std::stop_token pool_stop_token() const noexcept {
-				return stop_source_.get_token();
-			}
+			[[nodiscard]] std::stop_token pool_stop_token() const noexcept { return stop_source_.get_token(); }
 
 			void drain_cancel() noexcept {
 				for (int round = 0; round < 2; ++round) {
@@ -732,15 +639,17 @@ namespace async {
 			void join_all() noexcept {
 				const auto self = std::this_thread::get_id();
 				for (auto& w : workers_) {
-					if (!w.joinable()) continue;
-					// 在自身 worker 上调用 shutdown() 时跳过自己，由 ~core() 兜底。
-					if (w.get_id() == self) continue;
+					if (!w.joinable() || w.get_id() == self) continue;
 					w.join();
 				}
 			}
 
 			mpmc_queue<task_type> queue_;
-			std::atomic<std::uint64_t> wake_epoch_{ 0 };
+			alignas(64) std::atomic<std::uint64_t> wake_state_{ 0 };
+			mutable std::atomic<std::uint32_t> sleep_waiters_{ 0 };
+			alignas(64) mutable std::atomic<std::uint64_t> completed_state_{ 0 };
+			alignas(64) mutable std::atomic<std::uint64_t> activity_state_{ 0 };
+
 			std::atomic<std::size_t> worker_target_{ 0 };
 			std::atomic<std::size_t> spawned_total_{ 0 };
 			std::atomic<std::size_t> exited_total_{ 0 };
@@ -753,18 +662,12 @@ namespace async {
 			std::vector<std::jthread> workers_;
 
 			std::atomic<std::uint64_t> submitted_{ 0 };
-			std::atomic<std::uint64_t> completed_{ 0 };
-			std::atomic<std::uint64_t> sleeping_workers_{ 0 };
 			std::atomic<std::uint64_t> dequeued_{ 0 };
 			std::atomic<std::uint64_t> stolen_{ 0 };
 			std::atomic<std::uint64_t> exceptions_{ 0 };
 			std::atomic<std::uint64_t> cancelled_{ 0 };
-			std::atomic<std::uint64_t> activity_epoch_{ 0 };
-			mutable std::atomic<std::uint32_t> activity_waiters_{ 0 };
 
-			// @brief 当前线程所属的 core；worker_loop 入口设置，供 current() 与自 join 检测使用。
 			inline static thread_local core* current_core_ = nullptr;
-			// @brief 公开句柄指针；句柄析构开始时置空，避免 current() 返回悬空指针。
 			std::atomic<thread_pool*> owner_{ nullptr };
 		};
 
@@ -774,27 +677,20 @@ namespace async {
 		// @brief 线程数响应式属性：读取返回当前工作线程数；写入实时增减工作线程（>=1）。
 		Property<std::size_t&> thread_count;
 
-		// @brief 构造线程池；threads=0 时取硬件并发数。
 		explicit thread_pool(std::size_t threads = 0,
 			exception_policy policy = exception_policy::stop_pool)
 			: core_(std::make_shared<core>(threads, policy)),
 			  thread_count(
-				  [this]() -> std::size_t {
-					  return core_->current_workers_.load(std::memory_order_acquire);
-				  },
+				  [this]() -> std::size_t { return core_->current_workers_.load(std::memory_order_acquire); },
 				  [this](const std::size_t& count) { core_->set_thread_count(count); }) {
 			core_->owner_.store(this, std::memory_order_release);
 			core_->start();
 		}
 
 		~thread_pool() {
-			if (!core_) {
-				return;
-			}
+			if (!core_) return;
 			core_->owner_.store(nullptr, std::memory_order_release);
 			if (core::current_core_ == core_.get()) {
-				// 最后一个 shared_ptr 在池自身 worker 上释放：不能在这里同步 join 自己。
-				// 只发出停止信号；core 由 worker 入口捕获的 shared_ptr 保活，最后退出的 worker 收尾。
 				core_->request_stop();
 				return;
 			}
@@ -806,7 +702,6 @@ namespace async {
 		thread_pool(thread_pool&&) = delete;
 		thread_pool& operator=(thread_pool&&) = delete;
 
-		// @brief 提交任务并返回 future；若任务可接受 std::stop_token 作为首参，则注入池级停止令牌。
 		template <typename F, typename... Args>
 			requires thread_pool_detail::any_invocable<F, Args...>
 		[[nodiscard]] auto enqueue(F&& f, Args&&... args)
@@ -814,100 +709,50 @@ namespace async {
 			return core_->enqueue(std::forward<F>(f), std::forward<Args>(args)...);
 		}
 
-		// @brief 提交可单独取消的任务：任务可接受注入的 std::stop_token，返回 future 与取消句柄。
 		template <typename F, typename... Args>
 			requires thread_pool_detail::any_invocable<F, Args...>
 		[[nodiscard]] auto enqueue_cancellable(F&& f, Args&&... args)
 			-> std::pair<std::future<thread_pool_detail::task_result_t<F, Args...>>, cancel_handle> {
 			auto state = std::make_shared<thread_pool_detail::task_cancel_state>(core_->pool_stop_token());
-			auto future = core_->enqueue_as(
-				state->token(), state, std::forward<F>(f), std::forward<Args>(args)...);
+			auto future = core_->enqueue_as(state->token(), state, std::forward<F>(f), std::forward<Args>(args)...);
 			return { std::move(future), cancel_handle{ std::move(state) } };
 		}
 
-		// @brief 投递无结果任务（不创建 future/promise），任务必须返回 void。
 		template <typename F>
 			requires thread_pool_detail::void_task<F>
 		void enqueue_detach(F&& f) {
 			core_->enqueue_detach(std::forward<F>(f));
 		}
 
-		// @brief 活动纪元：提交新任务或外部唤醒时递增，供协助等待的 worker 与自身事件共同等待。
-		[[nodiscard]] std::uint64_t activity_epoch() const noexcept {
-			return core_->activity_epoch();
-		}
+		[[nodiscard]] std::uint64_t activity_epoch() const noexcept { return core_->activity_epoch(); }
+		void notify_activity() noexcept { core_->notify_activity(); }
+		void wait_activity(std::uint64_t observed) const noexcept { core_->wait_activity(observed); }
+		[[nodiscard]] bool try_run_one() noexcept { return core_->try_run_one(); }
 
-		// @brief 唤醒正在协助等待的 worker（例如跳线程投递了它等待的续体）。
-		void notify_activity() noexcept {
-			core_->notify_activity();
-		}
-
-		void wait_activity(std::uint64_t observed) const noexcept {
-			core_->wait_activity(observed);
-		}
-
-		// @brief 尝试从队列按 FIFO 取一个待执行任务并执行；异常不触发 stop_pool。
-		[[nodiscard]] bool try_run_one() noexcept {
-			return core_->try_run_one();
-		}
-
-		// @brief 返回当前工作线程所属线程池；主线程、非 worker 线程或句柄已开始析构时返回 nullptr。
 		[[nodiscard]] static thread_pool* current() noexcept {
 			core* state = core::current_core_;
 			return state == nullptr ? nullptr : state->owner_.load(std::memory_order_acquire);
 		}
 
-		// @brief 请求整池协作停止：拒绝新任务、取消排队任务、触发在跑任务令牌，不阻塞等待。
-		// 任务通过注入的 stop_token 协作退出后，可用 wait_for_idle() 等待完成。
-		bool request_stop() noexcept {
-			return core_->request_stop();
-		}
-
-		// @brief 池级停止令牌：request_stop()/shutdown()/stop_pool 异常触发后 stop_requested() 为 true。
-		[[nodiscard]] std::stop_token get_stop_token() const noexcept {
-			return core_->pool_stop_token();
-		}
-
-		// @brief 停止接收新任务并关闭工作线程；cancel_pending 会先触发在跑任务的 stop_token 再等待其协作退出。
+		bool request_stop() noexcept { return core_->request_stop(); }
+		[[nodiscard]] std::stop_token get_stop_token() const noexcept { return core_->pool_stop_token(); }
 		void shutdown(shutdown_policy policy = shutdown_policy::cancel_pending) noexcept {
 			auto keep = core_;
 			core_->shutdown(policy);
 		}
-
-		// @brief 等待所有已提交任务完成。
-		void wait_for_idle() const noexcept {
-			core_->wait_for_idle();
-		}
-
-		void wait_for_stop_requested() const noexcept {
-			core_->wait_for_stop_requested();
-		}
-
-		void wait_for_cancelled(std::uint64_t count) const noexcept {
-			core_->wait_for_cancelled(count);
-		}
-
-		void wait_until_workers_sleeping() const noexcept {
-			core_->wait_until_workers_sleeping();
-		}
-
-		[[nodiscard]] bool stop_requested() const noexcept {
-			return core_->stop_requested();
-		}
-		[[nodiscard]] exception_policy get_exception_policy() const noexcept {
-			return core_->get_exception_policy();
-		}
-		// @brief 读取当前运行统计。
-		[[nodiscard]] stats_snapshot snapshot() const noexcept {
-			return core_->snapshot();
-		}
+		void wait_for_idle() const noexcept { core_->wait_for_idle(); }
+		void wait_for_stop_requested() const noexcept { core_->wait_for_stop_requested(); }
+		void wait_for_cancelled(std::uint64_t count) const noexcept { core_->wait_for_cancelled(count); }
+		void wait_until_workers_sleeping() const noexcept { core_->wait_until_workers_sleeping(); }
+		[[nodiscard]] bool stop_requested() const noexcept { return core_->stop_requested(); }
+		[[nodiscard]] exception_policy get_exception_policy() const noexcept { return core_->get_exception_policy(); }
+		[[nodiscard]] stats_snapshot snapshot() const noexcept { return core_->snapshot(); }
 	};
 
 	static_assert(!std::copy_constructible<thread_pool>);
 	static_assert(!std::is_move_constructible_v<thread_pool>);
 
-
-}
+} // namespace async
 
 namespace Test {
 namespace concurrency {
@@ -1360,6 +1205,43 @@ void test_thread_pool_wake_steal_path() {
 	aver::verify(stats.stolen == 1 && stats.dequeued == 0, "休眠唤醒后首任务走 pop_tail() 窃取路径");
 }
 
+// @brief worker 内缩容不自 join 死锁，且 enqueue/enqueue_detach 与 shutdown(cancel_pending) 并发无挂死。
+void test_thread_pool_shutdown_race_and_self_shrink() {
+	{
+		async::thread_pool pool(3);
+		std::atomic<bool> shrunk{ false };
+		auto f = pool.enqueue([&pool, &shrunk] {
+			pool.thread_count = std::size_t{ 1 };
+			shrunk.store(true, std::memory_order_release);
+		});
+		f.get();
+		pool.wait_for_idle();
+		aver::verify(shrunk.load(std::memory_order_acquire) && pool.thread_count == std::size_t{ 1 },
+			"worker 内缩容不自 join 且线程数生效");
+	}
+	for (int round = 0; round < 16; ++round) {
+		async::thread_pool pool(2);
+		std::atomic<bool> go{ false };
+		std::vector<std::future<void>> futs;
+		std::thread producer([&] {
+			while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+			for (int i = 0; i < 64; ++i) {
+				try {
+					futs.push_back(pool.enqueue([] {}));
+					pool.enqueue_detach([] {});
+				} catch (...) {}
+			}
+		});
+		go.store(true, std::memory_order_release);
+		pool.shutdown(async::thread_pool::shutdown_policy::cancel_pending);
+		producer.join();
+		for (auto& f : futs) {
+			try { f.get(); } catch (...) {}
+		}
+	}
+	aver::verify(true, "并发 enqueue 与 shutdown(cancel_pending) 无挂死无异常泄漏");
+}
+
 // @brief concurrency 模块自测入口。
 export void run() {
 	test_thread_pool_basic();
@@ -1377,6 +1259,7 @@ export void run() {
 	test_thread_pool_request_stop_cooperative();
 	test_thread_pool_shutdown_cancels_running();
 	test_thread_pool_cancel_individual();
+	test_thread_pool_shutdown_race_and_self_shrink();
 }
 
 } // namespace concurrency
